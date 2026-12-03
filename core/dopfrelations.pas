@@ -462,10 +462,19 @@ var
   RelObj: TObject;
   RelList: TObjectList;
   J: Integer;
+  K: string;
 begin
-  // First save the main entity
+  // First save the main entity. TdGTable always populates PrimaryKeys with
+  // the default key, so decide by the entity's key value instead: an unset
+  // key (empty or 0) is a new row to insert, any other value is an update.
   if FTable.PrimaryKeys.Count > 0 then
-    Modify(AEntity)
+  begin
+    K := GetKeyPropValue(AEntity, FTable.PrimaryKeys[0]);
+    if (K = '') or (K = '0') then
+      Add(AEntity)
+    else
+      Modify(AEntity);
+  end
   else
     Add(AEntity);
 
