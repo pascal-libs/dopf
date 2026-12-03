@@ -39,3 +39,8 @@ lib/
 *.app/
 *.conf
 demos/relations/relations_demo.sqlite3
+
+# Local working files (never commit)
+.zcode/
+AGENTS.md
+ROADMAP.md
