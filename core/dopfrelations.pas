@@ -146,7 +146,7 @@ type
 implementation
 
 uses
-  TypInfo, Variants, dOpfTableRegistry, DB
+  TypInfo, Variants, dOpfTableRegistry, DB, dSqlBuilder
   ;
 
 { TdRelationInfo }
@@ -286,6 +286,7 @@ var
   TempEntity: TObject;
   RelatedList: TObjectList;
   ConditionSQL: string;
+  ParamName: string;
 
 begin
   if not IsRelationalEntity(AEntity) then
@@ -319,11 +320,11 @@ begin
       rtOneToOne, rtManyToOne:
         begin
           // Creating SQL to search for a related record
-          ConditionSQL := Format('SELECT * FROM %s WHERE %s = :%s',
-            [TargetTableName, RelInfo.ForeignKey, RelInfo.ForeignKey]);
+          ConditionSQL := TdRelationSelectBuilder.BuildSelect(TargetTableName, RelInfo.ForeignKey);
+          ParamName := TdRelationSelectBuilder.SelectParamName(RelInfo.ForeignKey);
 
           TempQuery.SQL.Text := ConditionSQL;
-          TempQuery.Params.CreateParam(ftUnknown, RelInfo.ForeignKey, ptInput).AsString := LocalKeyValue;
+          TempQuery.Params.CreateParam(ftUnknown, ParamName, ptInput).AsString := LocalKeyValue;
           TempQuery.Open;
 
           if not TempQuery.IsEmpty then
@@ -337,12 +338,12 @@ begin
 
       rtOneToMany:
         begin
-          ConditionSQL := Format('SELECT * FROM %s WHERE %s = :%s ORDER BY id',
-            [TargetTableName, RelInfo.ForeignKey, RelInfo.ForeignKey]);
+          ConditionSQL := TdRelationSelectBuilder.BuildSelect(TargetTableName, RelInfo.ForeignKey, True);
+          ParamName := TdRelationSelectBuilder.SelectParamName(RelInfo.ForeignKey);
 
           TempQuery.SQL.Text := ConditionSQL;
-          TempQuery.Params.CreateParam(ftUnknown, RelInfo.ForeignKey, ptInput);
-          TempQuery.Params.ParamByName(RelInfo.ForeignKey).Value := LocalKeyValue;
+          TempQuery.Params.CreateParam(ftUnknown, ParamName, ptInput);
+          TempQuery.Params.ParamByName(ParamName).Value := LocalKeyValue;
 
           TempQuery.Open;
 
@@ -365,17 +366,13 @@ begin
       rtManyToMany:
         begin
           // Для Many-to-Many
-          ConditionSQL := Format(
-            'SELECT t.* FROM %s t ' +
-            'INNER JOIN %s m ON t.id = m.%s ' +
-            'WHERE m.%s = :%s ' +
-            'ORDER BY t.id',
-            [TargetTableName, RelInfo.MappingTable,
-             RelInfo.ForeignKey, RelInfo.LocalKey + '_id', RelInfo.LocalKey + '_id']);
+          ConditionSQL := TdRelationSelectBuilder.BuildJoinSelect(TargetTableName, RelInfo.MappingTable,
+            RelInfo.ForeignKey, RelInfo.LocalKey);
+          ParamName := TdRelationSelectBuilder.JoinParamName(RelInfo.LocalKey);
 
           TempQuery.SQL.Text := ConditionSQL;
-          TempQuery.Params.CreateParam(ftUnknown, RelInfo.LocalKey + '_id', ptInput);
-          TempQuery.Params.ParamByName(RelInfo.LocalKey + '_id').Value := LocalKeyValue;
+          TempQuery.Params.CreateParam(ftUnknown, ParamName, ptInput);
+          TempQuery.Params.ParamByName(ParamName).Value := LocalKeyValue;
 
           TempQuery.Open;
 
