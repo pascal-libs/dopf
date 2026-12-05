@@ -51,6 +51,8 @@ procedure dSetParams(APropList: PPropList; const APropCount: Integer;
 procedure dSetParams(AObject: TObject; AParams: TParams;
   const ANulls: Boolean = False; const AUseUtf8: Boolean = False); overload;
 function GetKeyPropValue(AObject: TObject; const APropName: string): string;
+procedure SetKeyPropValue(AObject: TObject; const APropName: string;
+  const AValue: Int64);
 
 implementation
 
@@ -71,6 +73,22 @@ begin
     else
       // fallback for any cases
       Result := EmptyStr;
+  end;
+end;
+
+procedure SetKeyPropValue(AObject: TObject; const APropName: string;
+  const AValue: Int64);
+var
+  PropInfo: PPropInfo;
+begin
+  // symmetric to GetKeyPropValue: integer keys only, string/UUID keys
+  // are managed by the caller
+  PropInfo := GetPropInfo(AObject, APropName);
+  if PropInfo = nil then
+    Exit;
+  case PropInfo^.PropType^.Kind of
+    tkInteger, tkInt64, tkQWord:
+      SetInt64Prop(AObject, PropInfo, AValue);
   end;
 end;
 

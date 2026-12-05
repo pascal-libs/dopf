@@ -224,6 +224,7 @@ type
     procedure Post; virtual;
     procedure Execute; virtual;
     function RowsAffected: Int64; virtual;
+    function GetLastInsertId: Int64; virtual;
     function Locate(const AKeyFields: string;const AKeyValues: Variant;
       const AOptions: TLocateOptions = []): Boolean; virtual;
     function Param(const AName: string): TParam; virtual;
@@ -315,6 +316,7 @@ type
     procedure Post;
     procedure Execute;
     function RowsAffected: Int64;
+    function GetLastInsertId: Int64;
     function Locate(const AKeyFields: string;const AKeyValues: Variant;
       const AOptions: TLocateOptions = []): Boolean;
     function Param(const AName: string): TParam;
@@ -1193,6 +1195,14 @@ begin
   NotImplementedError;
 end;
 
+function TdQueryBroker.GetLastInsertId: Int64;
+begin
+  // Neutral contract: a broker that cannot report a DB-generated key
+  // returns 0 instead of raising, so TdGOpf.Add keeps working with any
+  // custom broker - the key property is then left untouched.
+  Result := 0;
+end;
+
 function TdQueryBroker.RowsAffected: Int64;
 begin
   Result := 0;
@@ -1951,6 +1961,12 @@ begin
   Result := FBroker.RowsAffected;
 end;
 
+function TdGQuery.GetLastInsertId: Int64;
+begin
+  CheckBroker;
+  Result := FBroker.GetLastInsertId;
+end;
+
 function TdGQuery.Locate(const AKeyFields: string; const AKeyValues: Variant;
   const AOptions: TLocateOptions): Boolean;
 begin
@@ -2289,6 +2305,7 @@ procedure TdGOpf.Add(AEntity: T3; const AIgnorePrimaryKeys: Boolean);
 var
   S: string = '';
   B: TInsertBuilder;
+  NewId: Int64;
 begin
   CheckEntity(AEntity);
   B := TInsertBuilder.Create(nil);
@@ -2300,6 +2317,15 @@ begin
     SetSql(S);
     SetParams(AEntity);
     FQuery.Execute;
+    // The row is in: when the insert omitted the primary key, read the
+    // DB-generated key back into the entity. 0 means the broker cannot
+    // report it (unsupported driver or custom broker) - value untouched.
+    if AIgnorePrimaryKeys and (FTable.PrimaryKeys.Count > 0) then
+    begin
+      NewId := FQuery.GetLastInsertId;
+      if NewId <> 0 then
+        SetKeyPropValue(AEntity, FTable.PrimaryKeys[0], NewId);
+    end;
     DoUpdated(AEntity);
   finally
     B.Free;

@@ -150,6 +150,10 @@ begin
     Person.Name := 'New Person';
     AddOrdersRelation(Person);
     FOpf.SaveWithRelations(Person);
+    // The insert omitted the key: the database generated one and the
+    // entity received it (the key children will reference, stage 7+)
+    AssertTrue('Generated key assigned after SaveWithRelations',
+      Person.Id > 0);
   finally
     Person.Free;
   end;
