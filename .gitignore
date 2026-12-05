@@ -38,6 +38,7 @@ lib/
 # Application bundle for Mac OS
 *.app/
 *.conf
+demos/relations/relations_demo.sqlite3
 
 # Local working files (never commit)
 .zcode/

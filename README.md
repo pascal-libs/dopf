@@ -31,6 +31,34 @@ Add: Adds a new record to the database.
 Modify: Updates an existing record based on the entity's ID.
 Remove: Deletes a record identified by the entity's ID.
 
+### Generated primary keys
+`Add` with the default parameters does not send the entity's key to the
+database. After the INSERT, dOPF reads the key the database generated back
+into the entity's first primary key property (`Table.PrimaryKeys[0]`, `id`
+by default). Previously the key property stayed 0 after `Add`; it is now
+filled.
+
+```pascal
+opf.Entity.Name := 'Waldir';
+opf.Add;
+WriteLn('New Id: ', opf.Entity.Id);
+```
+
+Call `Add(False)` to insert an explicitly chosen key — dOPF then leaves the
+entity's key untouched. Only integer keys (`Integer`/`Int64`) are filled
+automatically; string keys (UUIDs and the like) remain the caller's
+responsibility. When the broker cannot report a key (an unsupported driver
+or a custom broker), nothing is written either.
+
+Driver support (SQLdb broker, classified by `ConnectorType`):
+
+| Database | Statement used |
+|---|---|
+| SQLite | `select last_insert_rowid()` |
+| MySQL / MariaDB | `select LAST_INSERT_ID()` |
+| PostgreSQL | `select lastval()` — when the INSERT touched no sequence, the key is simply not reported |
+| others | not reported, entity key left untouched |
+
 ### Entities:
 Individual records are represented as instances of `TPerson`.
 Multiple records can be stored in a collection (Topf.TEntities), which is iterated using `for..in`.
@@ -75,6 +103,7 @@ var
   i: TPerson;
   pers: Topf.TEntities;
   opf: Topf;
+  waldirId, anonId: Int64;
 begin
   opf := Topf.Create(con, 'person');
   pers := Topf.TEntities.Create;
@@ -86,25 +115,25 @@ begin
       WriteLn('Done.');
 
       WriteLn('Add Waldir');
-      opf.Entity.Id := 1001;
       opf.Entity.Name := 'Waldir';
-      opf.Add(False);
-      WriteLn('Done.');
+      opf.Add; // the database generates the key, the entity receives it
+      waldirId := opf.Entity.Id;
+      WriteLn('Done. Id = ', waldirId);
 
       WriteLn('Add Anonymous');
-      opf.Entity.Id := 1000;
       opf.Entity.Name := 'Anonymous';
-      opf.Add(False);
-      WriteLn('Done.');
+      opf.Add;
+      anonId := opf.Entity.Id;
+      WriteLn('Done. Id = ', anonId);
 
       WriteLn('Modify name of Waldir to Waldir Paim');
-      opf.Entity.Id := 1001;
+      opf.Entity.Id := waldirId;
       opf.Entity.Name := 'Waldir Paim';
       opf.Modify;
       WriteLn('Done.');
 
       WriteLn('Remove Anonymous');
-      opf.Entity.Id := 1000;
+      opf.Entity.Id := anonId;
       opf.Remove;
       WriteLn('Done.');
 
@@ -115,7 +144,7 @@ begin
     end;
 
     WriteLn('Get Waldir Paim');
-    opf.Entity.Id := 1001;
+    opf.Entity.Id := waldirId;
     if opf.Get then
       WriteLn(opf.Entity.Id, ', ', opf.Entity.Name)
     else

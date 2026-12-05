@@ -120,6 +120,8 @@ type
     procedure Post; override;
     procedure Execute; override;
     function RowsAffected: Int64; override;
+    class function LastInsertIdSql(const AConnectorType: string): string;
+    function GetLastInsertId: Int64; override;
     function Locate(const AKeyFields: string;const AKeyValues: Variant;
       const AOptions: TLocateOptions = []): Boolean; override;
     function Param(const AName: string): TParam; override;
@@ -654,6 +656,59 @@ end;
 function TdSQLdbQueryBroker.RowsAffected: Int64;
 begin
   Result := FQuery.RowsAffected;
+end;
+
+class function TdSQLdbQueryBroker.LastInsertIdSql(
+  const AConnectorType: string): string;
+var
+  T: string;
+begin
+  // The registered ConnectorType of fcl-db is driver dependent and MySQL
+  // even carries the server version ("MySQL 5.7"), so classify by keyword.
+  // An empty result means the driver has no statement to report the key.
+  T := LowerCase(AConnectorType);
+  if Pos('sqlite', T) > 0 then
+    Result := 'select last_insert_rowid()'
+  else if (Pos('mysql', T) > 0) or (Pos('mariadb', T) > 0) then
+    Result := 'select LAST_INSERT_ID()'
+  else if Pos('postgres', T) > 0 then
+    Result := 'select lastval()'
+  else
+    Result := '';
+end;
+
+function TdSQLdbQueryBroker.GetLastInsertId: Int64;
+var
+  Stmt: string;
+  Q: TSQLQuery;
+begin
+  // Runs on the same connection and transaction as the just executed
+  // INSERT, so it sees the row TdGOpf.Add inserted.
+  Result := 0;
+  if not Assigned(FCon) or not FCon.Connected then
+    Exit;
+  Stmt := LastInsertIdSql(FCon.ConnectorType);
+  if Stmt = '' then
+    Exit;
+  Q := TSQLQuery.Create(nil);
+  try
+    Q.DataBase := FCon;
+    Q.Transaction := FCon.Transaction;
+    Q.SQL.Text := Stmt;
+    Q.Open;
+    if not Q.EOF then
+      Result := Q.Fields[0].AsLargeInt;
+    Q.Close;
+  except
+    // PostgreSQL lastval() raises when the insert touched no sequence:
+    // report "no key" like the other drivers instead of failing a
+    // successful insert.
+    on E: EDatabaseError do
+      if Pos('lastval', Stmt) > 0 then
+        Result := 0
+      else
+        raise;
+  end;
 end;
 
 function TdSQLdbQueryBroker.Locate(const AKeyFields: string;

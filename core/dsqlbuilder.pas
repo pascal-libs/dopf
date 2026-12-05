@@ -107,6 +107,17 @@ type
       const AIgnoreProperties: Boolean = True; AFieldQuote: String = ''); override;
   end;
 
+  { TdRelationSelectBuilder - SELECT builder for relation queries }
+
+  TdRelationSelectBuilder = class(TdObject)
+  public
+    class function BuildSelect(const ATargetTable, AKeyColumn: string;
+      const AOrderById: Boolean = False): string;
+    class function BuildJoinSelect(const ATargetTable, AMappingTable, AForeignKey, ALocalKey: string): string;
+    class function SelectParamName(const AKeyColumn: string): string;
+    class function JoinParamName(const ALocalKey: string): string;
+  end;
+
 var
   dDefaultPrimaryKeyName: ShortString = 'id';
 
@@ -351,6 +362,47 @@ begin
     CheckTableName;
     ASQL := 'DELETE FROM ' + FTable.Name + ' WHERE ' + PS;
   end;
+end;
+
+{ TdRelationSelectBuilder }
+
+class function TdRelationSelectBuilder.SelectParamName(const AKeyColumn: string): string;
+begin
+  Result := AKeyColumn;
+end;
+
+class function TdRelationSelectBuilder.JoinParamName(const ALocalKey: string): string;
+begin
+  // The mapping table holds the local side under <localkey>_id (core convention).
+  Result := ALocalKey + '_id';
+end;
+
+class function TdRelationSelectBuilder.BuildSelect(const ATargetTable, AKeyColumn: string;
+  const AOrderById: Boolean): string;
+begin
+  if Trim(ATargetTable) = '' then
+    raise EdSqlBuilder.Create('Table name must not be empty.');
+  if Trim(AKeyColumn) = '' then
+    raise EdSqlBuilder.Create('Key column must not be empty.');
+  Result := 'SELECT * FROM ' + ATargetTable + ' WHERE ' + AKeyColumn + ' = :' + AKeyColumn;
+  if AOrderById then
+    Result := Result + ' ORDER BY id';
+end;
+
+class function TdRelationSelectBuilder.BuildJoinSelect(const ATargetTable, AMappingTable, AForeignKey,
+  ALocalKey: string): string;
+begin
+  if Trim(ATargetTable) = '' then
+    raise EdSqlBuilder.Create('Table name must not be empty.');
+  if Trim(AMappingTable) = '' then
+    raise EdSqlBuilder.Create('Mapping table must not be empty.');
+  if Trim(AForeignKey) = '' then
+    raise EdSqlBuilder.Create('Foreign key must not be empty.');
+  if Trim(ALocalKey) = '' then
+    raise EdSqlBuilder.Create('Local key must not be empty.');
+  Result := 'SELECT t.* FROM ' + ATargetTable + ' t INNER JOIN ' + AMappingTable + ' m ' +
+    'ON t.id = m.' + AForeignKey + ' WHERE m.' + JoinParamName(ALocalKey) +
+    ' = :' + JoinParamName(ALocalKey) + ' ORDER BY t.id';
 end;
 
 end.
