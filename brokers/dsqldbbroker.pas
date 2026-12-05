@@ -692,22 +692,26 @@ begin
     Exit;
   Q := TSQLQuery.Create(nil);
   try
-    Q.DataBase := FCon;
-    Q.Transaction := FCon.Transaction;
-    Q.SQL.Text := Stmt;
-    Q.Open;
-    if not Q.EOF then
-      Result := Q.Fields[0].AsLargeInt;
-    Q.Close;
-  except
-    // PostgreSQL lastval() raises when the insert touched no sequence:
-    // report "no key" like the other drivers instead of failing a
-    // successful insert.
-    on E: EDatabaseError do
-      if Pos('lastval', Stmt) > 0 then
-        Result := 0
-      else
-        raise;
+    try
+      Q.DataBase := FCon;
+      Q.Transaction := FCon.Transaction;
+      Q.SQL.Text := Stmt;
+      Q.Open;
+      if not Q.EOF then
+        Result := Q.Fields[0].AsLargeInt;
+      Q.Close;
+    except
+      // PostgreSQL lastval() raises when the insert touched no sequence:
+      // report "no key" like the other drivers instead of failing a
+      // successful insert.
+      on E: EDatabaseError do
+        if Pos('lastval', Stmt) > 0 then
+          Result := 0
+        else
+          raise;
+    end;
+  finally
+    Q.Free;
   end;
 end;
 
