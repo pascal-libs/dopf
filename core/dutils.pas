@@ -20,6 +20,12 @@ interface
 uses
   dClasses, DB, SysUtils, TypInfo;
 
+type
+  { Resolved mapping of query fields to entity properties: one RTTI entry
+    per field, nil where the field has no matching published property.
+    Built once per query and then reused for every row. }
+  TdFieldProps = array of PPropInfo;
+
 const
   dNullParam: string = 'null';
   dNullStr: string = '';
@@ -37,7 +43,11 @@ const
 procedure dParameterizeSQL(var ASql: string; AParams: TParams;
   const ANulls: Boolean = False);
 procedure dGetFields(AObject: TObject; AFields: TFields;
-  const ANulls: Boolean = False; const AUseUtf8: Boolean = False);
+  const ANulls: Boolean = False; const AUseUtf8: Boolean = False); overload;
+procedure dGetFields(AObject: TObject; AFields: TFields;
+  const AResolved: TdFieldProps; const ANulls: Boolean = False;
+  const AUseUtf8: Boolean = False); overload;
+function dResolveFields(AClass: TClass; AFields: TFields): TdFieldProps;
 procedure dSetFields(APropList: PPropList; const APropCount: Integer;
   AObject: TObject; AFields: TFields; const ANulls: Boolean = False;
   const AUseUtf8: Boolean = False); overload;
@@ -192,7 +202,24 @@ begin
     end;
 end;
 
-procedure dGetFields(AObject: TObject; AFields: TFields; const ANulls: Boolean;
+function dResolveFields(AClass: TClass; AFields: TFields): TdFieldProps;
+var
+  I: Integer;
+begin
+  if not Assigned(AFields) then
+    raise EdException.Create('AFields must not be nil.');
+  Result := nil;
+  SetLength(Result, AFields.Count);
+  for I := 0 to Pred(AFields.Count) do
+    if Assigned(AClass) then
+      Result[I] := GetPropInfo(PTypeInfo(AClass.ClassInfo),
+        AFields[I].FieldName)
+    else
+      Result[I] := nil;
+end;
+
+procedure dGetFields(AObject: TObject; AFields: TFields;
+  const AResolved: TdFieldProps; const ANulls: Boolean;
   const AUseUtf8: Boolean);
 var
   I: Integer;
@@ -203,11 +230,14 @@ begin
     raise EdException.Create('AObject must not be nil.');
   if not Assigned(AFields) then
     raise EdException.Create('AFields must not be nil.');
+  if Length(AResolved) <> AFields.Count then
+    raise EdException.Create('AResolved must match the AFields count: ' +
+      'call dResolveFields for the same field list.');
   if ANulls then
     for I := 0 to Pred(AFields.Count) do
     begin
       F := AFields[I];
-      PI := GetPropInfo(PTypeInfo(AObject.ClassInfo), F.FieldName);
+      PI := AResolved[I];
       if not Assigned(PI) then
         Continue;
       case PI^.PropType^.Kind of
@@ -285,7 +315,7 @@ begin
     for I := 0 to Pred(AFields.Count) do
     begin
       F := AFields[I];
-      PI := GetPropInfo(PTypeInfo(AObject.ClassInfo), F.FieldName);
+      PI := AResolved[I];
       if not Assigned(PI) then
         Continue;
       case PI^.PropType^.Kind of
@@ -310,6 +340,19 @@ begin
         tkSet: SetSetProp(AObject, PI, F.AsString);
       end;
     end;
+end;
+
+procedure dGetFields(AObject: TObject; AFields: TFields; const ANulls: Boolean;
+  const AUseUtf8: Boolean);
+begin
+  // single-shot variant: resolve the fields against the class, then fill
+  // (row loops resolve once per query via dResolveFields instead)
+  if not Assigned(AObject) then
+    raise EdException.Create('AObject must not be nil.');
+  if not Assigned(AFields) then
+    raise EdException.Create('AFields must not be nil.');
+  dGetFields(AObject, AFields, dResolveFields(AObject.ClassType, AFields),
+    ANulls, AUseUtf8);
 end;
 
 procedure dSetFields(APropList: PPropList; const APropCount: Integer;
@@ -733,4 +776,3 @@ begin
 end;
 
 end.
-
