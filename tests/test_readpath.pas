@@ -33,6 +33,17 @@ type
   TPersonOpf = specialize TdGSQLdbEntityOpf<TPerson>;
   TPersonExtOpf = specialize TdGSQLdbEntityOpf<TPersonExt>;
 
+  { Counts the GetFields calls: List/Search/Find must keep dispatching the
+    fill through the public virtual method so that overrides (custom
+    hydration, conversion) run for every row, not only for single reads. }
+  TCountingPersonOpf = class(TPersonOpf)
+  private
+    FGetFieldsCalls: Integer;
+  public
+    procedure GetFields(AEntity: TObject); override;
+    property GetFieldsCalls: Integer read FGetFieldsCalls;
+  end;
+
   { TSqlMockConnectionBroker }
 
   TSqlMockConnectionBroker = class(TdConnectionBroker)
@@ -86,6 +97,7 @@ type
   published
     // resolved RTTI mapping in the read path
     procedure TestListMapsEveryRowThroughResolvedMapping;
+    procedure TestListDispatchesThroughVirtualGetFields;
     procedure TestMixedCaseColumnsMapped;
     procedure TestUnknownColumnSkipped;
     procedure TestTwoEntityClassesInterleaved;
@@ -117,6 +129,12 @@ var
 function TSqlMockConnectionBroker.GetConnection: TObject;
 begin
   Result := Self;
+end;
+
+procedure TCountingPersonOpf.GetFields(AEntity: TObject);
+begin
+  Inc(FGetFieldsCalls);
+  inherited GetFields(AEntity);
 end;
 
 constructor TSqlMockQueryBroker.Create;
@@ -242,6 +260,37 @@ begin
     end;
   finally
     Pers.Free;
+  end;
+end;
+
+procedure TTestReadPath.TestListDispatchesThroughVirtualGetFields;
+var
+  Opf: TCountingPersonOpf;
+  Pers: TPersonOpf.TEntities;
+  I: Integer;
+begin
+  // Codex review of this stage: the resolved-mapping optimization must not
+  // bypass the public virtual GetFields - collection reads and single reads
+  // have to behave the same for GetFields overrides
+  FCon.StartTransaction;
+  for I := 1 to 3 do
+  begin
+    FOpf.Entity.Name := 'row' + IntToStr(I);
+    FOpf.Add;
+  end;
+  FOpf.Apply;
+  Opf := TCountingPersonOpf.Create(FCon, 'person');
+  Pers := TPersonOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.List(Pers));
+    AssertEquals(3, Pers.Count);
+    // 3 row fills + the Entity fill of TdGEntityOpf.List - all through the
+    // override (before the fix only the Entity fill ran, the rows bypassed it)
+    AssertEquals(4, Opf.GetFieldsCalls);
+    AssertEquals('row1', Pers[0].Name);  // and the default fill still runs
+  finally
+    Pers.Free;
+    Opf.Free;
   end;
 end;
 

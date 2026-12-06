@@ -382,6 +382,12 @@ type
     FQuery: T2;
     FTable: TTable;
     FUpdateKind: TdOpfUpdateKind;
+    // Resolved field mapping for the running row loop: PopulateEntities
+    // sets it before the loop and restores it afterwards, so the virtual
+    // GetFields (and any override of it) fills every row through the
+    // mapping built once for the result set instead of re-resolving
+    // per row. nil outside row loops.
+    FResolvedFields: TdFieldProps;
     // cached write statements: SQL of a stable table configuration does not
     // change between calls, so Add/Modify/Remove reuse it instead of
     // rebuilding it (and a builder instance) on every call
@@ -2228,18 +2234,26 @@ end;
 procedure TdGOpf.PopulateEntities(AEntities: TEntities);
 var
   E: T3;
-  RP: TdFieldProps;
+  RP, Saved: TdFieldProps;
 begin
-  FQuery.First;
   // the field list is stable for the whole result set: resolve it against
-  // the entity class once, then fill every row through that mapping
+  // the entity class once, then let the virtual GetFields fill every row
+  // through that mapping - dispatch stays virtual, so GetFields overrides
+  // keep working as they did before the resolved-mapping optimization
   RP := dUtils.dResolveFields(T3, FQuery.Fields);
-  while not FQuery.EOF do
-  begin
-    E := T3.Create;
-    dUtils.dGetFields(E, FQuery.Fields, RP, FQuery.Nulls, FQuery.UseUtf8);
-    AEntities.Add(E);
-    FQuery.Next;
+  Saved := FResolvedFields;
+  FResolvedFields := RP;
+  try
+    FQuery.First;
+    while not FQuery.EOF do
+    begin
+      E := T3.Create;
+      GetFields(E);
+      AEntities.Add(E);
+      FQuery.Next;
+    end;
+  finally
+    FResolvedFields := Saved;
   end;
 end;
 
@@ -2269,7 +2283,14 @@ end;
 
 procedure TdGOpf.GetFields(AEntity: TObject);
 begin
-  dUtils.dGetFields(AEntity, FQuery.Fields, FQuery.Nulls, FQuery.UseUtf8);
+  // inside a PopulateEntities row loop the mapping is already resolved for
+  // the whole result set (see FResolvedFields); outside it, resolve on the
+  // fly - same behavior as before the optimization
+  if FResolvedFields <> nil then
+    dUtils.dGetFields(AEntity, FQuery.Fields, FResolvedFields, FQuery.Nulls,
+      FQuery.UseUtf8)
+  else
+    dUtils.dGetFields(AEntity, FQuery.Fields, FQuery.Nulls, FQuery.UseUtf8);
 end;
 
 function TdGOpf.Get(AEntity: T3; const AFillingObjectFilter: Boolean): Boolean;
