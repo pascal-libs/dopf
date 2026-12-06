@@ -382,10 +382,34 @@ type
     FQuery: T2;
     FTable: TTable;
     FUpdateKind: TdOpfUpdateKind;
+    // Resolved field mapping for the running row loop: PopulateEntities
+    // sets it before the loop and restores it afterwards, so the virtual
+    // GetFields (and any override of it) fills every row through the
+    // mapping built once for the result set instead of re-resolving
+    // per row. nil outside row loops.
+    FResolvedFields: TdFieldProps;
+    // cached write statements: SQL of a stable table configuration does not
+    // change between calls, so Add/Modify/Remove reuse it instead of
+    // rebuilding it (and a builder instance) on every call
+    FInsertSql: string;
+    FInsertIgnorePK: Boolean;
+    FInsertQuote: string;
+    FInsertVersion: Integer;
+    FUpdateSql: string;
+    FUpdateIgnorePK: Boolean;
+    FUpdateQuote: string;
+    FUpdateVersion: Integer;
+    FDeleteSql: string;
+    FDeleteIgnoreProps: Boolean;
+    FDeleteQuote: string;
+    FDeleteVersion: Integer;
     function GetNulls: Boolean;
     function GetUseUtf8: Boolean;
     procedure SetNulls(const AValue: Boolean);
     procedure SetUseUtf8(const AValue: Boolean);
+    procedure SetTable(AValue: TTable);
+    procedure InvalidateSqlCache;
+    procedure CheckBuilderTableName;
   protected
     function CreateTable: TTable; virtual;
     procedure FreeTable; virtual;
@@ -433,7 +457,7 @@ type
     procedure Discard; virtual;
     property Connection: T1 read FConnection;
     property Query: T2 read FQuery;
-    property Table: TTable read FTable write FTable;
+    property Table: TTable read FTable write SetTable;
     property Nulls: Boolean read GetNulls write SetNulls;
     property UseUtf8: Boolean read GetUseUtf8 write SetUseUtf8;
     property UpdateKind: TdOpfUpdateKind read FUpdateKind;
@@ -2116,6 +2140,32 @@ begin
   FreeAndNil(FTable);
 end;
 
+procedure TdGOpf.SetTable(AValue: TTable);
+begin
+  if FTable = AValue then
+    Exit;
+  FTable := AValue;
+  InvalidateSqlCache;
+end;
+
+procedure TdGOpf.InvalidateSqlCache;
+begin
+  // the cached statements belong to the current table configuration:
+  // a new table invalidates all of them at once (other changes, like
+  // IgnoredFields, are caught by Table.Version)
+  FInsertSql := '';
+  FUpdateSql := '';
+  FDeleteSql := '';
+end;
+
+procedure TdGOpf.CheckBuilderTableName;
+begin
+  // the class-function path bypasses Build, which raised this exact
+  // error for an empty table name (TdGSqlBuilder.CheckTableName)
+  if Trim(Table.Name) = '' then
+    raise EdSqlBuilder.Create('Table name must not be empty.');
+end;
+
 procedure TdGOpf.GetFieldNames(out AFieldNames: string);
 begin
   TSelectBuilder.MakeFields(FTable, AFieldNames, True, FFieldQuote);
@@ -2184,14 +2234,26 @@ end;
 procedure TdGOpf.PopulateEntities(AEntities: TEntities);
 var
   E: T3;
+  RP, Saved: TdFieldProps;
 begin
-  FQuery.First;
-  while not FQuery.EOF do
-  begin
-    E := T3.Create;
-    GetFields(E);
-    AEntities.Add(E);
-    FQuery.Next;
+  // the field list is stable for the whole result set: resolve it against
+  // the entity class once, then let the virtual GetFields fill every row
+  // through that mapping - dispatch stays virtual, so GetFields overrides
+  // keep working as they did before the resolved-mapping optimization
+  RP := dUtils.dResolveFields(T3, FQuery.Fields);
+  Saved := FResolvedFields;
+  FResolvedFields := RP;
+  try
+    FQuery.First;
+    while not FQuery.EOF do
+    begin
+      E := T3.Create;
+      GetFields(E);
+      AEntities.Add(E);
+      FQuery.Next;
+    end;
+  finally
+    FResolvedFields := Saved;
   end;
 end;
 
@@ -2221,7 +2283,14 @@ end;
 
 procedure TdGOpf.GetFields(AEntity: TObject);
 begin
-  dUtils.dGetFields(AEntity, FQuery.Fields, FQuery.Nulls, FQuery.UseUtf8);
+  // inside a PopulateEntities row loop the mapping is already resolved for
+  // the whole result set (see FResolvedFields); outside it, resolve on the
+  // fly - same behavior as before the optimization
+  if FResolvedFields <> nil then
+    dUtils.dGetFields(AEntity, FQuery.Fields, FResolvedFields, FQuery.Nulls,
+      FQuery.UseUtf8)
+  else
+    dUtils.dGetFields(AEntity, FQuery.Fields, FQuery.Nulls, FQuery.UseUtf8);
 end;
 
 function TdGOpf.Get(AEntity: T3; const AFillingObjectFilter: Boolean): Boolean;
@@ -2300,84 +2369,102 @@ begin
     PopulateEntities(AEntities);
 end;
 
-{$NOTES OFF}
 procedure TdGOpf.Add(AEntity: T3; const AIgnorePrimaryKeys: Boolean);
 var
-  S: string = '';
-  B: TInsertBuilder;
+  FS, PS: string;
   NewId: Int64;
 begin
   CheckEntity(AEntity);
-  B := TInsertBuilder.Create(nil);
-  try
-    FUpdateKind := ukAdd;
-    DoUpdating(AEntity);
-    B.SetTable(Table);
-    B.Build(S, AIgnorePrimaryKeys, FFieldQuote);
-    SetSql(S);
-    SetParams(AEntity);
-    FQuery.Execute;
-    // The row is in: when the insert omitted the primary key, read the
-    // DB-generated key back into the entity. 0 means the broker cannot
-    // report it (unsupported driver or custom broker) - value untouched.
-    if AIgnorePrimaryKeys and (FTable.PrimaryKeys.Count > 0) then
+  FUpdateKind := ukAdd;
+  DoUpdating(AEntity);
+  if (FInsertSql = '') or (FInsertIgnorePK <> AIgnorePrimaryKeys) or
+    (FInsertQuote <> FFieldQuote) or (FInsertVersion <> Table.Version) then
+  begin
+    FS := '';
+    PS := '';
+    if TInsertBuilder.MakeFields(Table, FS, PS, AIgnorePrimaryKeys, FFieldQuote) then
     begin
-      NewId := FQuery.GetLastInsertId;
-      if NewId <> 0 then
-        SetKeyPropValue(AEntity, FTable.PrimaryKeys[0], NewId);
-    end;
-    DoUpdated(AEntity);
-  finally
-    B.Free;
+      CheckBuilderTableName;
+      FInsertSql := 'INSERT INTO ' + Table.Name + ' (' + FS + ') ' +
+        'VALUES (' + PS + ')';
+    end
+    else
+      FInsertSql := '';
+    FInsertIgnorePK := AIgnorePrimaryKeys;
+    FInsertQuote := FFieldQuote;
+    FInsertVersion := Table.Version;
   end;
+  SetSql(FInsertSql);
+  SetParams(AEntity);
+  FQuery.Execute;
+  // The row is in: when the insert omitted the primary key, read the
+  // DB-generated key back into the entity. 0 means the broker cannot
+  // report it (unsupported driver or custom broker) - value untouched.
+  if AIgnorePrimaryKeys and (FTable.PrimaryKeys.Count > 0) then
+  begin
+    NewId := FQuery.GetLastInsertId;
+    if NewId <> 0 then
+      SetKeyPropValue(AEntity, FTable.PrimaryKeys[0], NewId);
+  end;
+  DoUpdated(AEntity);
 end;
-{$NOTES ON}
 
-{$NOTES OFF}
 procedure TdGOpf.Modify(AEntity: T3; const AIgnorePrimaryKeys: Boolean);
 var
-  S: string = '';
-  B: TUpdateBuilder;
+  FS, PS: string;
 begin
   CheckEntity(AEntity);
-  B := TUpdateBuilder.Create(nil);
-  try
-    FUpdateKind := ukModify;
-    DoUpdating(AEntity);
-    B.SetTable(Table);
-    B.Build(S, AIgnorePrimaryKeys, FFieldQuote);
-    SetSql(S);
-    SetParams(AEntity);
-    FQuery.Execute;
-    DoUpdated(AEntity);
-  finally
-    B.Free;
+  FUpdateKind := ukModify;
+  DoUpdating(AEntity);
+  if (FUpdateSql = '') or (FUpdateIgnorePK <> AIgnorePrimaryKeys) or
+    (FUpdateQuote <> FFieldQuote) or (FUpdateVersion <> Table.Version) then
+  begin
+    FS := '';
+    PS := '';
+    if TUpdateBuilder.MakeFields(Table, FS, PS, AIgnorePrimaryKeys, FFieldQuote) then
+    begin
+      CheckBuilderTableName;
+      FUpdateSql := 'UPDATE ' + Table.Name + ' SET ' + FS + ' WHERE ' + PS;
+    end
+    else
+      FUpdateSql := '';
+    FUpdateIgnorePK := AIgnorePrimaryKeys;
+    FUpdateQuote := FFieldQuote;
+    FUpdateVersion := Table.Version;
   end;
+  SetSql(FUpdateSql);
+  SetParams(AEntity);
+  FQuery.Execute;
+  DoUpdated(AEntity);
 end;
-{$NOTES ON}
 
-{$NOTES OFF}
 procedure TdGOpf.Remove(AEntity: T3; const AIgnoreProperties: Boolean);
 var
-  S: string = '';
-  B: TDeleteBuilder;
+  PS: string;
 begin
   CheckEntity(AEntity);
-  B := TDeleteBuilder.Create(nil);
-  try
-    FUpdateKind := ukRemove;
-    DoUpdating(AEntity);
-    B.SetTable(Table);
-    B.Build(S, AIgnoreProperties, FFieldQuote);
-    SetSql(S);
-    SetParams(AEntity);
-    FQuery.Execute;
-    DoUpdated(AEntity);
-  finally
-    B.Free;
+  FUpdateKind := ukRemove;
+  DoUpdating(AEntity);
+  if (FDeleteSql = '') or (FDeleteIgnoreProps <> AIgnoreProperties) or
+    (FDeleteQuote <> FFieldQuote) or (FDeleteVersion <> Table.Version) then
+  begin
+    PS := '';
+    if TDeleteBuilder.MakeParams(Table, PS, AIgnoreProperties, FFieldQuote) then
+    begin
+      CheckBuilderTableName;
+      FDeleteSql := 'DELETE FROM ' + Table.Name + ' WHERE ' + PS;
+    end
+    else
+      FDeleteSql := '';
+    FDeleteIgnoreProps := AIgnoreProperties;
+    FDeleteQuote := FFieldQuote;
+    FDeleteVersion := Table.Version;
   end;
+  SetSql(FDeleteSql);
+  SetParams(AEntity);
+  FQuery.Execute;
+  DoUpdated(AEntity);
 end;
-{$NOTES ON}
 
 procedure TdGOpf.Commit;
 begin

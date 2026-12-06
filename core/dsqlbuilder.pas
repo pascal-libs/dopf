@@ -25,6 +25,19 @@ type
 
   EdSqlBuilder = class(EdException);
 
+  { TdVersionStrings }
+
+  { String list that keeps a version counter in sync with its content:
+    TdGTable stamps table configuration changes for the SQL caches. }
+  TdVersionStrings = class(TStringList)
+  private
+    FVersion: PInteger;
+  public
+    constructor Create(AVersion: PInteger); reintroduce;
+  protected
+    procedure Changed; override;
+  end;
+
   { TdGTable }
 
   generic TdGTable<T> = class(TdObject)
@@ -35,12 +48,17 @@ type
     FName: string;
     FIgnoredFields: TStrings;
     FWatchedFields: Tstrings;
+    FVersion: Integer;
     procedure SetName(const AValue: string);
   public
     constructor Create; virtual;
     destructor Destroy; override;
     property PropCount: Integer read FPropCount;
     property PropList: PPropList read FPropList;
+    // Bumped on every change that affects the generated SQL: the table name
+    // and the content of the three lists. SQL caches compare it to drop
+    // stale statements.
+    property Version: Integer read FVersion;
   published
     property Name: string read FName write SetName;
     property PrimaryKeys: TStrings read FPrimaryKeys;
@@ -123,16 +141,32 @@ var
 
 implementation
 
+{ TdVersionStrings }
+
+constructor TdVersionStrings.Create(AVersion: PInteger);
+begin
+  inherited Create;
+  FVersion := AVersion;
+end;
+
+procedure TdVersionStrings.Changed;
+begin
+  inherited Changed;
+  // any content change can alter the generated SQL
+  if Assigned(FVersion) then
+    Inc(FVersion^);
+end;
+
 { TdGTable }
 
 constructor TdGTable.Create;
 begin
   inherited Create;
   FPropCount := GetPropList(PTypeInfo(T.ClassInfo), FPropList);
-  FPrimaryKeys := TStringList.Create;
+  FPrimaryKeys := TdVersionStrings.Create(@FVersion);
   FPrimaryKeys.Add(dDefaultPrimaryKeyName);
-  FIgnoredFields := TStringList.Create;    
-  FWatchedFields := TStringList.Create;
+  FIgnoredFields := TdVersionStrings.Create(@FVersion);
+  FWatchedFields := TdVersionStrings.Create(@FVersion);
 end;
 
 destructor TdGTable.Destroy;
@@ -152,6 +186,7 @@ begin
   if AValue <> FName then
   begin
     FName := LowerCase(AValue);
+    Inc(FVersion);
   end;
 end;
 
