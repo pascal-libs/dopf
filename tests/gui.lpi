@@ -49,6 +49,11 @@
               </Win32>
             </Options>
           </Linking>
+          <Other>
+            <CompilerMessages>
+              <IgnoredMessages idx6058="True" idx3124="True" idx3123="True"/>
+            </CompilerMessages>
+          </Other>
         </CompilerOptions>
       </Item>
       <Item Name="Release">
@@ -60,6 +65,7 @@
           </Target>
           <SearchPaths>
             <IncludeFiles Value="$(ProjOutDir)"/>
+            <OtherUnitFiles Value="..\core"/>
             <UnitOutputDirectory Value="lib\$(TargetCPU)-$(TargetOS)"/>
           </SearchPaths>
           <CodeGeneration>
@@ -114,6 +120,36 @@
         <Filename Value="test_insertbuilder.pas"/>
         <IsPartOfProject Value="True"/>
       </Unit>
+      <Unit>
+        <Filename Value="test_dopfrelations.pas"/>
+        <IsPartOfProject Value="True"/>
+        <UnitName Value="test_dOpfRelations"/>
+      </Unit>
+      <Unit>
+        <Filename Value="..\core\dopfrelations.pas"/>
+        <IsPartOfProject Value="True"/>
+        <UnitName Value="dOpfRelations"/>
+      </Unit>
+      <Unit>
+        <Filename Value="..\core\dopfrelationshelpers.pas"/>
+        <IsPartOfProject Value="True"/>
+        <UnitName Value="dOpfRelationsHelpers"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_dopftableregistry.pas"/>
+        <IsPartOfProject Value="True"/>
+        <UnitName Value="test_dOpfTableRegistry"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_dopfrelations_extended.pas"/>
+        <IsPartOfProject Value="True"/>
+        <UnitName Value="test_dOpfRelations_Extended"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_dopfrelationshelpers.pas"/>
+        <IsPartOfProject Value="True"/>
+        <UnitName Value="test_dOpfRelationsHelpers"/>
+      </Unit>
     </Units>
   </ProjectOptions>
   <CompilerOptions>
@@ -124,6 +160,7 @@
     </Target>
     <SearchPaths>
       <IncludeFiles Value="$(ProjOutDir)"/>
+      <OtherUnitFiles Value="..\core"/>
       <UnitOutputDirectory Value="lib\$(TargetCPU)-$(TargetOS)"/>
     </SearchPaths>
     <Linking>
@@ -149,10 +186,7 @@
         <Name Value="EFOpenError"/>
       </Item>
       <Item>
-        <Name Value="EdNotImplemented"/>
-      </Item>
-      <Item>
-        <Name Value="EdException"/>
+        <Name Value="EdOpf"/>
       </Item>
     </Exceptions>
   </Debugging>

@@ -13,11 +13,16 @@
         <OtherUnitFiles Value="..\core;..\brokers"/>
         <UnitOutputDirectory Value="lib\$(TargetCPU)-$(TargetOS)"/>
       </SearchPaths>
+      <Other>
+        <CompilerMessages>
+          <IgnoredMessages idx6058="True" idx3124="True" idx3123="True"/>
+        </CompilerMessages>
+      </Other>
     </CompilerOptions>
     <Description Value="Object Persistence Framework"/>
     <License Value="See the file LICENSE, included in this distribution, for details about the copyright."/>
     <Version Major="3" Minor="3"/>
-    <Files Count="6">
+    <Files Count="8">
       <Item1>
         <Filename Value="..\core\dclasses.pas"/>
         <UnitName Value="dClasses"/>
@@ -42,6 +47,14 @@
         <Filename Value="..\core\dsqlbuilder.pas"/>
         <UnitName Value="dSqlBuilder"/>
       </Item6>
+      <Item7>
+        <Filename Value="..\core\dopfrelations.pas"/>
+        <UnitName Value="dOpfRelations"/>
+      </Item7>
+      <Item8>
+        <Filename Value="..\core\dopftableregistry.pas"/>
+        <UnitName Value="dOpfTableRegistry"/>
+      </Item8>
     </Files>
     <CompatibilityMode Value="True"/>
     <RequiredPkgs Count="1">
