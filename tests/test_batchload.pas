@@ -380,7 +380,7 @@ begin
   Exec('create table orders (id integer primary key, personid integer)');
   Exec('create table users (id integer primary key, username varchar(100))');
   Exec('create table posts (id integer primary key, userid integer, title varchar(100))');
-  Exec('create table tags (id integer primary key, name varchar(100), d_owner_key integer)');
+  Exec('create table tags (id integer primary key, name varchar(100), d_owner_key integer, d_owner_key_extra integer)');
   // Column names match the published property names exactly (case apart):
   // the field mapping resolves property by column name, so person_id-style
   // snake_case columns would never fill PersonId. The mapping table's local
@@ -776,7 +776,7 @@ begin
   // named d_owner_key; a target entity publishing a property of the same
   // name must not receive the owner key instead of its row value
   Exec('insert into users (id, username) values (1, ''u1'')');
-  Exec('insert into tags (id, name, d_owner_key) values (1, ''sql'', 999)');
+  Exec('insert into tags (id, name, d_owner_key, d_owner_key_extra) values (1, ''sql'', 999, 777)');
   Exec('insert into user_tags (id_id, tagid) values (1, 1)');
   Opf := TBLUserExOpf.Create(FConnection, 'users');
   Users := TBLUserExOpf.TEntities.Create;
@@ -792,7 +792,8 @@ begin
     AssertEquals(1, Tag.Id);
     // the driver renames the target's own d_owner_key column and the
     // loader remaps it, so the property keeps the real row value (999),
-    // never the owner key (1) nor a default
+    // never the owner key (1) nor a default; the unrelated prefix-named
+    // column (d_owner_key_extra = 777) must not be remapped onto it
     AssertEquals('target property keeps its row value', 999, Tag.d_owner_key);
   finally
     Users.Free;

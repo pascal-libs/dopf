@@ -551,6 +551,31 @@ var
       end;
   end;
 
+  // True for the driver-generated duplicate names of the helper column
+  // (d_owner_key_1, d_owner_key_2, ...): SQLdb keeps the first occurrence
+  // under the plain name and appends an underscore with a number to the
+  // later ones. Prefix matches without a numeric suffix (d_owner_key_extra)
+  // are unrelated target columns and must not be remapped.
+  function IsRenamedHelperField(const AFieldName: string): Boolean;
+  var
+    S: string;
+    K: Integer;
+  begin
+    Result := False;
+    if Length(AFieldName) <= Length(dBatchOwnerKeyField) then
+      Exit;
+    if not SameText(Copy(AFieldName, 1, Length(dBatchOwnerKeyField)), dBatchOwnerKeyField) then
+      Exit;
+    S := Copy(AFieldName, Length(dBatchOwnerKeyField) + 1, MaxInt);
+    if (Length(S) < 2) or (S[1] <> '_') then
+      Exit;
+    Delete(S, 1, 1);
+    for K := 1 to Length(S) do
+      if not (S[K] in ['0'..'9']) then
+        Exit;
+    Result := True;
+  end;
+
 begin
   KeyCaseInsensitive := AKeyCaseInsensitive;
   if AEntities = nil then
@@ -749,17 +774,16 @@ begin
                   // fill (the owner key is not the row's data), but a
                   // same-named published property of the target must still
                   // receive its own row value: the driver renames the
-                  // target's duplicate column (<alias>_1, <alias>_2, ...)
-                  // while ours keeps the plain name, so remap that renamed
-                  // slot to the property.
+                  // target's duplicate column (d_owner_key_1, ...) while
+                  // ours keeps the plain name, so remap only those renamed
+                  // duplicates to the property.
                   HelperIdx := TempQuery.Fields.IndexOf(FkField);
                   Resolved[HelperIdx] := nil;
                   KeyProp := GetPropInfo(RelInfo.TargetClass, dBatchOwnerKeyField);
                   if KeyProp <> nil then
                     for I := 0 to TempQuery.Fields.Count - 1 do
-                      if (I <> HelperIdx) and SameText(
-                        Copy(TempQuery.Fields[I].FieldName, 1, Length(dBatchOwnerKeyField)),
-                        dBatchOwnerKeyField) then
+                      if (I <> HelperIdx) and
+                        IsRenamedHelperField(TempQuery.Fields[I].FieldName) then
                         Resolved[I] := KeyProp;
                 end;
 
