@@ -607,16 +607,27 @@ begin
                     RowOwnerKey := FkField.AsString;
                     if KeyMap.Find(RowOwnerKey, OwnerPos) then
                     begin
-                      OwnerEntity := T3(KeyMap.Objects[OwnerPos]);
-                      OwnerList := TObjectList(GetRelationalEntity(OwnerEntity).GetRelationValue(ARelationName));
-                      TempEntity := RelInfo.TargetClass.Create;
-                      try
-                        dGetFields(TempEntity, TempQuery.Fields, Resolved, FQuery.Nulls, FQuery.UseUtf8);
-                      except
-                        TempEntity.Free;
-                        raise;
+                      // Find lands on one entry of the equal-key block;
+                      // distinct owners may share a key value (a repeated
+                      // row in the list, a non-unique HasMany local key),
+                      // so walk to the block start and give every owner
+                      // in it its own filled instance.
+                      while (OwnerPos > 0) and (KeyMap[OwnerPos - 1] = RowOwnerKey) do
+                        Dec(OwnerPos);
+                      while (OwnerPos < KeyMap.Count) and (KeyMap[OwnerPos] = RowOwnerKey) do
+                      begin
+                        OwnerEntity := T3(KeyMap.Objects[OwnerPos]);
+                        OwnerList := TObjectList(GetRelationalEntity(OwnerEntity).GetRelationValue(ARelationName));
+                        TempEntity := RelInfo.TargetClass.Create;
+                        try
+                          dGetFields(TempEntity, TempQuery.Fields, Resolved, FQuery.Nulls, FQuery.UseUtf8);
+                        except
+                          TempEntity.Free;
+                          raise;
+                        end;
+                        OwnerList.Add(TempEntity);
+                        Inc(OwnerPos);
                       end;
-                      OwnerList.Add(TempEntity);
                     end;
                   end;
                   TempQuery.Next;

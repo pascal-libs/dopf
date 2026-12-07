@@ -102,6 +102,8 @@ type
     procedure TestBelongsToOneQuery;
     procedure TestEmptyRelationAndEmptyList;
     procedure TestManyToManyBatch;
+    // codex review of PR #15: owners sharing a local-key value
+    procedure TestSharedKeyOwnersAllGetRows;
   end;
 
 implementation
@@ -515,6 +517,48 @@ begin
     AssertTrue('shared row loads per owner', User1Tag1 <> User2Tag1);
   finally
     Users.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestBatchLoad.TestSharedKeyOwnersAllGetRows;
+var
+  Opf: TBLPersonOpf;
+  Persons: TBLPersonOpf.TEntities;
+  Twin: TBLPerson;
+  Orders: TObjectList;
+begin
+  // codex review of PR #15: two distinct entity instances with the same
+  // local-key value in one list must both receive the fetched rows, each
+  // with its own child instances (relation values are per-entity owned)
+  Exec('insert into persons (id, name) values (1, ''a'')');
+  Exec('insert into orders (id, personid) values (1, 1)');
+  Exec('insert into orders (id, personid) values (2, 1)');
+  Opf := TBLPersonOpf.Create(FConnection, 'persons');
+  Persons := TBLPersonOpf.TEntities.Create;
+  Twin := TBLPerson.Create;
+  try
+    AssertTrue(Opf.List(Persons));
+    AssertEquals(1, Persons.Count);
+    Twin.Id := Persons[0].Id;
+    Twin.Name := Persons[0].Name;
+    Persons.Add(Twin); // second owner, same key value
+
+    StartCounting;
+    Opf.LoadRelationForList(Persons, 'Orders');
+    AssertEquals('one IN query despite the duplicate key', 1, FQueries);
+
+    Orders := OrdersOf(Persons[0]);
+    AssertNotNull('first owner has orders', Orders);
+    AssertEquals(2, Orders.Count);
+
+    Orders := OrdersOf(Twin);
+    AssertNotNull('second owner has orders too', Orders);
+    AssertEquals(2, Orders.Count);
+    AssertTrue('independent child instances',
+      TBLOrder(OrdersOf(Persons[0])[0]) <> TBLOrder(Orders[0]));
+  finally
+    Persons.Free; // owns Twin as well
     Opf.Free;
   end;
 end;
