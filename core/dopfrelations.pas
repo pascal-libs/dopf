@@ -432,6 +432,7 @@ var
   RelInfo: TdRelationInfo;
   TargetTableName: string;
   KeyMap: TStringList;
+  UniqueKeys: TStringList;
   TempQuery: T2;
   Resolved: TdFieldProps;
   TempEntity: TObject;
@@ -453,12 +454,18 @@ begin
     raise EdOpf.CreateFmt('Maximum IN list size must be positive, got %d.', [AMaxInParams]);
 
   KeyMap := TStringList.Create;
+  UniqueKeys := TStringList.Create;
   try
     KeyMap.Sorted := True;
     // BelongsTo-style keys legitimately repeat: several owners referencing
     // one target row is the normal case, and every key occurrence is filled
     // (with its own instance, for its own owner) in the to-one branch below.
     KeyMap.Duplicates := dupAccept;
+    // The chunked queries take the deduplicated keys: a key that straddles
+    // an IN chunk boundary would otherwise be fetched (and re-appended to
+    // its owners) once per chunk it appears in.
+    UniqueKeys.Sorted := True;
+    UniqueKeys.Duplicates := dupIgnore;
 
     // Collect the participants: relational entities of the list that have
     // the requested relation, a local key value, and are not loaded yet.
@@ -482,6 +489,7 @@ begin
         Continue; // no key -> nothing to load, same as LoadRelation
 
       KeyMap.AddObject(RowOwnerKey, OwnerEntity);
+      UniqueKeys.Add(RowOwnerKey);
 
       // To-many owners get their list right away, so result rows can be
       // appended while streaming; owners without rows keep an empty list
@@ -504,11 +512,11 @@ begin
       TempQuery := T2.Create(FConnection);
       try
         ChunkStart := 0;
-        while ChunkStart < KeyMap.Count do
+        while ChunkStart < UniqueKeys.Count do
         begin
           ChunkSize := AMaxInParams;
-          if ChunkSize > KeyMap.Count - ChunkStart then
-            ChunkSize := KeyMap.Count - ChunkStart;
+          if ChunkSize > UniqueKeys.Count - ChunkStart then
+            ChunkSize := UniqueKeys.Count - ChunkStart;
 
           TempQuery.Close;
           TempQuery.Params.Clear;
@@ -523,7 +531,7 @@ begin
                 for I := ChunkStart to ChunkStart + ChunkSize - 1 do
                   TempQuery.Params.CreateParam(ftUnknown,
                     TdRelationSelectBuilder.SelectInParamName(RelInfo.ForeignKey, I - ChunkStart),
-                    ptInput).AsString := KeyMap[I];
+                    ptInput).AsString := UniqueKeys[I];
               end;
 
             rtOneToMany:
@@ -533,7 +541,7 @@ begin
                 for I := ChunkStart to ChunkStart + ChunkSize - 1 do
                   TempQuery.Params.CreateParam(ftUnknown,
                     TdRelationSelectBuilder.SelectInParamName(RelInfo.ForeignKey, I - ChunkStart),
-                    ptInput).AsString := KeyMap[I];
+                    ptInput).AsString := UniqueKeys[I];
               end;
 
             rtManyToMany:
@@ -544,7 +552,7 @@ begin
                 for I := ChunkStart to ChunkStart + ChunkSize - 1 do
                   TempQuery.Params.CreateParam(ftUnknown,
                     TdRelationSelectBuilder.SelectInParamName(LocalColumn, I - ChunkStart),
-                    ptInput).AsString := KeyMap[I];
+                    ptInput).AsString := UniqueKeys[I];
               end;
           end;
 
@@ -567,23 +575,33 @@ begin
                     [RelInfo.ForeignKey, ARelationName]);
                 for I := ChunkStart to ChunkStart + ChunkSize - 1 do
                 begin
+                  RowOwnerKey := UniqueKeys[I];
                   TempQuery.First;
                   RowFound := False;
                   while (not TempQuery.EOF) and (not RowFound) do
-                    if (not KeyField.IsNull) and (KeyField.AsString = KeyMap[I]) then
+                    if (not KeyField.IsNull) and (KeyField.AsString = RowOwnerKey) then
                       RowFound := True
                     else
                       TempQuery.Next;
-                  if RowFound then
+                  if RowFound and KeyMap.Find(RowOwnerKey, OwnerPos) then
                   begin
-                    TempEntity := RelInfo.TargetClass.Create;
-                    try
-                      dGetFields(TempEntity, TempQuery.Fields, Resolved, FQuery.Nulls, FQuery.UseUtf8);
-                    except
-                      TempEntity.Free;
-                      raise;
+                    // every owner carrying this key gets its own instance:
+                    // relation values are owned by their entity, sharing
+                    // one would double-free
+                    while (OwnerPos > 0) and (KeyMap[OwnerPos - 1] = RowOwnerKey) do
+                      Dec(OwnerPos);
+                    while (OwnerPos < KeyMap.Count) and (KeyMap[OwnerPos] = RowOwnerKey) do
+                    begin
+                      TempEntity := RelInfo.TargetClass.Create;
+                      try
+                        dGetFields(TempEntity, TempQuery.Fields, Resolved, FQuery.Nulls, FQuery.UseUtf8);
+                      except
+                        TempEntity.Free;
+                        raise;
+                      end;
+                      GetRelationalEntity(T3(KeyMap.Objects[OwnerPos])).SetRelationValue(ARelationName, TempEntity);
+                      Inc(OwnerPos);
                     end;
-                    GetRelationalEntity(T3(KeyMap.Objects[I])).SetRelationValue(ARelationName, TempEntity);
                   end;
                 end;
               end;
@@ -649,6 +667,7 @@ begin
     end;
   finally
     KeyMap.Free;
+    UniqueKeys.Free;
   end;
 end;
 

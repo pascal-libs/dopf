@@ -530,7 +530,9 @@ var
 begin
   // codex review of PR #15: two distinct entity instances with the same
   // local-key value in one list must both receive the fetched rows, each
-  // with its own child instances (relation values are per-entity owned)
+  // with its own child instances (relation values are per-entity owned).
+  // AMaxInParams=1 puts a chunk boundary inside the shared key: the key
+  // must be fetched once, not once per owner occurrence (codex round 2)
   Exec('insert into persons (id, name) values (1, ''a'')');
   Exec('insert into orders (id, personid) values (1, 1)');
   Exec('insert into orders (id, personid) values (2, 1)');
@@ -545,16 +547,20 @@ begin
     Persons.Add(Twin); // second owner, same key value
 
     StartCounting;
-    Opf.LoadRelationForList(Persons, 'Orders');
-    AssertEquals('one IN query despite the duplicate key', 1, FQueries);
+    Opf.LoadRelationForList(Persons, 'Orders', 1);
+    AssertEquals('deduped keys: one IN query despite the duplicate', 1, FQueries);
 
     Orders := OrdersOf(Persons[0]);
     AssertNotNull('first owner has orders', Orders);
     AssertEquals(2, Orders.Count);
+    AssertTrue('no duplicate rows in the first list',
+      TBLOrder(Orders[0]) <> TBLOrder(Orders[1]));
 
     Orders := OrdersOf(Twin);
     AssertNotNull('second owner has orders too', Orders);
     AssertEquals(2, Orders.Count);
+    AssertTrue('no duplicate rows in the second list',
+      TBLOrder(Orders[0]) <> TBLOrder(Orders[1]));
     AssertTrue('independent child instances',
       TBLOrder(OrdersOf(Persons[0])[0]) <> TBLOrder(Orders[0]));
   finally
