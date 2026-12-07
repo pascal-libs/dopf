@@ -116,8 +116,16 @@ type
     // <fk> IN (...) per chunk of at most AMaxInParams keys, and the rows are
     // distributed to their owners in memory. Kills the N+1 pattern of a
     // LoadRelation loop over a list.
+    //
+    // AKeyCaseInsensitive declares the database's key collation semantics:
+    // by default keys compare exactly (SQLite TEXT, PostgreSQL, ...); set
+    // it for case-insensitive collations (MySQL *_ci, SQLite COLLATE
+    // NOCASE) so collation-equivalent keys - including two owners whose
+    // keys differ only by case - share the fetched rows like separate
+    // LoadRelation calls would.
     procedure LoadRelationForList(AEntities: TEntities; const ARelationName: string;
-      const AMaxInParams: Integer = dMaxRelationInParams);
+      const AMaxInParams: Integer = dMaxRelationInParams;
+      const AKeyCaseInsensitive: Boolean = False);
 
     // Getting related data (returns TObject, needs type casting)
     function GetRelatedObject(AEntity: T3; const ARelationName: string): TObject;
@@ -426,7 +434,7 @@ begin
 end;
 
 procedure TdGRelationalOpf.LoadRelationForList(AEntities: TEntities; const ARelationName: string;
-  const AMaxInParams: Integer);
+  const AMaxInParams: Integer; const AKeyCaseInsensitive: Boolean);
 var
   RelEntity: IdRelationalEntity;
   RelInfo: TdRelationInfo;
@@ -439,6 +447,9 @@ var
   OwnerEntity: T3;
   FkField: TField;
   KeyField: TField;
+  KeyCaseInsensitive: Boolean;
+  HelperIdx: Integer;
+  KeyProp: PPropInfo;
   RowFound: Boolean;
   DistrColumn: string;
   LocalColumn: string;
@@ -481,7 +492,67 @@ var
     GetRelationalEntity(T3(AOwners.Objects[APos])).SetRelationValue(ARelationName, NewEntity);
   end;
 
+  // ACaseInsensitive pairs collation-equivalent spellings (the fallback
+  // walk and the AKeyCaseInsensitive opt-in); false compares keys exactly.
+  function MatchEntry(const AEntry: string; ACaseInsensitive: Boolean): Boolean;
+  begin
+    if ACaseInsensitive then
+      Result := SameText(AEntry, RowOwnerKey)
+    else
+      Result := AEntry = RowOwnerKey;
+  end;
+
+  // Walks the equal-key block of AOwners the found position landed in and
+  // gives every owner in it its share of the current result row.
+  procedure DistributeBlock(AOwners: TStringList; APos: Integer; ACaseInsensitive: Boolean);
+  begin
+    while (APos > 0) and MatchEntry(AOwners[APos - 1], ACaseInsensitive) do
+      Dec(APos);
+    while (APos < AOwners.Count) and MatchEntry(AOwners[APos], ACaseInsensitive) do
+    begin
+      AddOwnerRow(AOwners, APos);
+      Inc(APos);
+    end;
+  end;
+
+  procedure DistributeRefBlock(AOwners: TStringList; APos: Integer; ACaseInsensitive: Boolean);
+  begin
+    while (APos > 0) and MatchEntry(AOwners[APos - 1], ACaseInsensitive) do
+      Dec(APos);
+    while (APos < AOwners.Count) and MatchEntry(AOwners[APos], ACaseInsensitive) do
+    begin
+      SetOwnerRef(AOwners, APos);
+      Inc(APos);
+    end;
+  end;
+
+  // Scans the fetched buffer for a row whose key column matches
+  // RowOwnerKey under the requested comparison.
+  function ScanRowKey(ACaseInsensitive: Boolean): Boolean;
+  begin
+    Result := False;
+    TempQuery.First;
+    while (not TempQuery.EOF) and (not Result) do
+      if KeyField.IsNull then
+        TempQuery.Next
+      else if ACaseInsensitive then
+      begin
+        if SameText(KeyField.AsString, RowOwnerKey) then
+          Result := True
+        else
+          TempQuery.Next;
+      end
+      else
+      begin
+        if KeyField.AsString = RowOwnerKey then
+          Result := True
+        else
+          TempQuery.Next;
+      end;
+  end;
+
 begin
+  KeyCaseInsensitive := AKeyCaseInsensitive;
   if AEntities = nil then
     raise EdOpf.Create('Entity list must not be nil.');
   if AMaxInParams < 1 then
@@ -629,47 +700,28 @@ begin
                   // covers databases whose key collation matched a
                   // differently spelled stored key to this one, keeping
                   // the batch aligned with the single-entity LoadRelation's
-                  // server-side comparison.
-                  TempQuery.First;
-                  RowFound := False;
-                  while (not TempQuery.EOF) and (not RowFound) do
-                    if (not KeyField.IsNull) and (KeyField.AsString = RowOwnerKey) then
-                      RowFound := True
-                    else
-                      TempQuery.Next;
-                  if not RowFound then
-                  begin
-                    TempQuery.First;
-                    while (not TempQuery.EOF) and (not RowFound) do
-                      if (not KeyField.IsNull) and SameText(KeyField.AsString, RowOwnerKey) then
-                        RowFound := True
-                      else
-                        TempQuery.Next;
-                  end;
+                  // server-side comparison. With the caller opting into
+                  // case-insensitive keys the single pass already pairs
+                  // collation-equivalent spellings.
+                  RowFound := ScanRowKey(False);
+                  if (not RowFound) and (not KeyCaseInsensitive) then
+                    RowFound := ScanRowKey(True);
                   if RowFound then
                   begin
                     // every owner carrying this key gets its own instance:
                     // relation values are owned by their entity, sharing
                     // one would double-free
-                    if KeyMap.Find(RowOwnerKey, OwnerPos) then
+                    if KeyCaseInsensitive then
                     begin
-                      while (OwnerPos > 0) and (KeyMap[OwnerPos - 1] = RowOwnerKey) do
-                        Dec(OwnerPos);
-                      while (OwnerPos < KeyMap.Count) and (KeyMap[OwnerPos] = RowOwnerKey) do
-                      begin
-                        SetOwnerRef(KeyMap, OwnerPos);
-                        Inc(OwnerPos);
-                      end;
+                      if KeyMapCI.Find(RowOwnerKey, OwnerPos) then
+                        DistributeRefBlock(KeyMapCI, OwnerPos, True);
                     end
-                    else if KeyMapCI.Find(RowOwnerKey, OwnerPos) then
+                    else
                     begin
-                      while (OwnerPos > 0) and SameText(KeyMapCI[OwnerPos - 1], RowOwnerKey) do
-                        Dec(OwnerPos);
-                      while (OwnerPos < KeyMapCI.Count) and SameText(KeyMapCI[OwnerPos], RowOwnerKey) do
-                      begin
-                        SetOwnerRef(KeyMapCI, OwnerPos);
-                        Inc(OwnerPos);
-                      end;
+                      if KeyMap.Find(RowOwnerKey, OwnerPos) then
+                        DistributeRefBlock(KeyMap, OwnerPos, False)
+                      else if KeyMapCI.Find(RowOwnerKey, OwnerPos) then
+                        DistributeRefBlock(KeyMapCI, OwnerPos, True);
                     end;
                   end;
                 end;
@@ -692,11 +744,24 @@ begin
                   raise EdOpf.CreateFmt('Column "%s" not found in the result set of relation "%s".',
                     [DistrColumn, ARelationName]);
                 if RelInfo.RelationType = rtManyToMany then
-                  // Keep the helper column out of the entity fill: without
-                  // this a target entity with a published property named
-                  // like the alias would be loaded from the owner key
-                  // instead of its own row value.
-                  Resolved[TempQuery.Fields.IndexOf(FkField)] := nil;
+                begin
+                  // The mapping-key helper column must not feed the entity
+                  // fill (the owner key is not the row's data), but a
+                  // same-named published property of the target must still
+                  // receive its own row value: the driver renames the
+                  // target's duplicate column (<alias>_1, <alias>_2, ...)
+                  // while ours keeps the plain name, so remap that renamed
+                  // slot to the property.
+                  HelperIdx := TempQuery.Fields.IndexOf(FkField);
+                  Resolved[HelperIdx] := nil;
+                  KeyProp := GetPropInfo(RelInfo.TargetClass, dBatchOwnerKeyField);
+                  if KeyProp <> nil then
+                    for I := 0 to TempQuery.Fields.Count - 1 do
+                      if (I <> HelperIdx) and SameText(
+                        Copy(TempQuery.Fields[I].FieldName, 1, Length(dBatchOwnerKeyField)),
+                        dBatchOwnerKeyField) then
+                        Resolved[I] := KeyProp;
+                end;
 
                 TempQuery.First;
                 while not TempQuery.EOF do
@@ -708,31 +773,21 @@ begin
                     // covers databases whose key collation matched a
                     // differently spelled stored key to a requested one,
                     // keeping the batch aligned with the single-entity
-                    // LoadRelation's server-side comparison.
-                    if KeyMap.Find(RowOwnerKey, OwnerPos) then
+                    // LoadRelation's server-side comparison. With the
+                    // caller opting into case-insensitive keys the single
+                    // pass already pairs collation-equivalent spellings,
+                    // so every equivalent owner shares the fetched rows.
+                    if KeyCaseInsensitive then
                     begin
-                      // Find lands on one entry of the equal-key block;
-                      // distinct owners may share a key value (a repeated
-                      // row in the list, a non-unique HasMany local key),
-                      // so walk to the block start and give every owner
-                      // in it its own filled instance.
-                      while (OwnerPos > 0) and (KeyMap[OwnerPos - 1] = RowOwnerKey) do
-                        Dec(OwnerPos);
-                      while (OwnerPos < KeyMap.Count) and (KeyMap[OwnerPos] = RowOwnerKey) do
-                      begin
-                        AddOwnerRow(KeyMap, OwnerPos);
-                        Inc(OwnerPos);
-                      end;
+                      if KeyMapCI.Find(RowOwnerKey, OwnerPos) then
+                        DistributeBlock(KeyMapCI, OwnerPos, True);
                     end
-                    else if KeyMapCI.Find(RowOwnerKey, OwnerPos) then
+                    else
                     begin
-                      while (OwnerPos > 0) and SameText(KeyMapCI[OwnerPos - 1], RowOwnerKey) do
-                        Dec(OwnerPos);
-                      while (OwnerPos < KeyMapCI.Count) and SameText(KeyMapCI[OwnerPos], RowOwnerKey) do
-                      begin
-                        AddOwnerRow(KeyMapCI, OwnerPos);
-                        Inc(OwnerPos);
-                      end;
+                      if KeyMap.Find(RowOwnerKey, OwnerPos) then
+                        DistributeBlock(KeyMap, OwnerPos, False)
+                      else if KeyMapCI.Find(RowOwnerKey, OwnerPos) then
+                        DistributeBlock(KeyMapCI, OwnerPos, True);
                     end;
                   end;
                   TempQuery.Next;

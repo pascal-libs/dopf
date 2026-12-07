@@ -180,6 +180,8 @@ type
     procedure TestOwnerAliasKeptOutOfEntityFill;
     // codex review round 5
     procedure TestCollationInsensitiveFallback;
+    // codex review round 6
+    procedure TestCollationEquivalentOwners;
   end;
 
 implementation
@@ -788,10 +790,55 @@ begin
     AssertEquals(1, Tags.Count);
     Tag := TBLTagEx(Tags[0]);
     AssertEquals(1, Tag.Id);
-    AssertTrue('owner key must not leak into the entity fill',
-      Tag.d_owner_key <> 1);
+    // the driver renames the target's own d_owner_key column and the
+    // loader remaps it, so the property keeps the real row value (999),
+    // never the owner key (1) nor a default
+    AssertEquals('target property keeps its row value', 999, Tag.d_owner_key);
   finally
     Users.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestBatchLoad.TestCollationEquivalentOwners;
+var
+  Opf: TBLStringDocCIOpf;
+  Docs: TBLStringDocCIOpf.TEntities;
+  Twin: TBLStringDocCI;
+  Lines, TwinLines: TObjectList;
+begin
+  // codex review of PR #15, round 6: on a case-insensitive collation two
+  // owners whose keys differ only by case are collation-equivalent and
+  // must share the fetched rows (each with its own child instances), like
+  // separate LoadRelation calls would
+  Exec('insert into strdocs_ci (id, title) values (''abc'', ''doc'')');
+  Exec('insert into strlines_ci (id, docid) values (1, ''abc'')');
+  Exec('insert into strlines_ci (id, docid) values (2, ''ABC'')');
+  Opf := TBLStringDocCIOpf.Create(FConnection, 'strdocs_ci');
+  Docs := TBLStringDocCIOpf.TEntities.Create;
+  Twin := TBLStringDocCI.Create;
+  try
+    AssertTrue(Opf.List(Docs));
+    AssertEquals(1, Docs.Count);
+    Twin.Id := 'ABC'; // collation-equivalent spelling of Docs[0].Id
+    Twin.Title := Docs[0].Title;
+    Docs.Add(Twin);
+
+    StartCounting;
+    Opf.LoadRelationForList(Docs, 'Lines', dMaxRelationInParams, True);
+    AssertEquals('one IN query despite two spellings', 1, FQueries);
+
+    Lines := TObjectList(Docs[0].GetRelationValue('Lines'));
+    AssertNotNull(Lines);
+    AssertEquals('exact-spelling owner gets both rows', 2, Lines.Count);
+
+    TwinLines := TObjectList(Twin.GetRelationValue('Lines'));
+    AssertNotNull('equivalent-spelling owner gets the rows too', TwinLines);
+    AssertEquals(2, TwinLines.Count);
+    AssertTrue('independent child instances',
+      TBLStringLine(Lines[0]) <> TBLStringLine(TwinLines[0]));
+  finally
+    Docs.Free; // owns Twin as well
     Opf.Free;
   end;
 end;
