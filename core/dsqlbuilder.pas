@@ -126,10 +126,12 @@ type
   end;
 
 const
-  // Field alias under which the batch join select (BuildJoinSelectIn)
+  // Field name under which the batch join select (BuildJoinSelectIn)
   // exposes the mapping table's local key: it tells which owner entity each
-  // result row belongs to and is aliased so it cannot collide with a column
-  // of the target table pulled in by t.*.
+  // result row belongs to. The column is selected FIRST, before t.*, so a
+  // FindField by this name resolves to the mapping key even when the target
+  // table pulls in a column of the same name (the driver then renames the
+  // target's copy, never ours).
   dBatchOwnerKeyField = 'd_owner_key';
 
 type
@@ -498,12 +500,13 @@ begin
   if AParamCount < 1 then
     raise EdSqlBuilder.Create('Param count must be positive.');
   // Same mapping-table convention as BuildJoinSelect: the local side lives
-  // under <localkey>_id. That column is carried through the result under the
-  // dBatchOwnerKeyField alias, so the batch loader can group rows by owner
-  // even when the target table has a column of the same name.
+  // under <localkey>_id. That column is carried through the result as the
+  // FIRST field under the dBatchOwnerKeyField name, so the batch loader can
+  // group rows by owner with a plain FindField even when the target table
+  // has a column of the same name (t.* cannot shadow an earlier column).
   LocalColumn := JoinParamName(ALocalKey);
-  Result := 'SELECT t.*, m.' + LocalColumn + ' AS ' + dBatchOwnerKeyField +
-    ' FROM ' + ATargetTable + ' t INNER JOIN ' + AMappingTable + ' m ' +
+  Result := 'SELECT m.' + LocalColumn + ' AS ' + dBatchOwnerKeyField +
+    ', t.* FROM ' + ATargetTable + ' t INNER JOIN ' + AMappingTable + ' m ' +
     'ON t.id = m.' + AForeignKey + ' WHERE m.' + LocalColumn + ' IN (:' +
     SelectInParamName(LocalColumn, 0);
   for I := 1 to Pred(AParamCount) do

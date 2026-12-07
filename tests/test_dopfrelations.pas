@@ -356,7 +356,7 @@ end;
 
 procedure TTestRelationSelectBuilder.TestBuildJoinSelectIn;
 begin
-  AssertEquals('SELECT t.*, m.person_id_id AS d_owner_key FROM tags t INNER JOIN person_tags m ' +
+  AssertEquals('SELECT m.person_id_id AS d_owner_key, t.* FROM tags t INNER JOIN person_tags m ' +
     'ON t.id = m.tag_id WHERE m.person_id_id IN (:person_id_id_0,:person_id_id_1) ORDER BY t.id',
     TdRelationSelectBuilder.BuildJoinSelectIn('tags', 'person_tags', 'tag_id', 'person_id', 2));
 end;

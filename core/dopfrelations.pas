@@ -456,6 +456,11 @@ begin
   KeyMap := TStringList.Create;
   UniqueKeys := TStringList.Create;
   try
+    // Database keys are case-sensitive in most engines (SQLite BINARY,
+    // PostgreSQL, ...): compare the same way, so case-distinct string keys
+    // stay distinct through dedup and distribution, and the exact-equality
+    // block walks below see the same grouping as the sort does.
+    KeyMap.CaseSensitive := True;
     KeyMap.Sorted := True;
     // BelongsTo-style keys legitimately repeat: several owners referencing
     // one target row is the normal case, and every key occurrence is filled
@@ -464,6 +469,7 @@ begin
     // The chunked queries take the deduplicated keys: a key that straddles
     // an IN chunk boundary would otherwise be fetched (and re-appended to
     // its owners) once per chunk it appears in.
+    UniqueKeys.CaseSensitive := True;
     UniqueKeys.Sorted := True;
     UniqueKeys.Duplicates := dupIgnore;
 
@@ -608,6 +614,12 @@ begin
 
             rtOneToMany, rtManyToMany:
               begin
+                // One-to-many groups by the target's foreign key column;
+                // many-to-many by the mapping key, which BuildJoinSelectIn
+                // selects as the FIRST result column under the
+                // dBatchOwnerKeyField name, so FindField resolves to it
+                // even when the target table carries a column of the same
+                // name (the driver renames the later duplicate, not ours).
                 if RelInfo.RelationType = rtOneToMany then
                   DistrColumn := RelInfo.ForeignKey
                 else

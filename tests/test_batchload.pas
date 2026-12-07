@@ -73,9 +73,35 @@ type
     property Name: string read FName write FName;
   end;
 
+  { String-key entities: case-distinct ids must stay distinct keys }
+  { TBLStringDoc }
+  TBLStringDoc = class(TdRelationalEntity)
+  private
+    FId: string;
+    FTitle: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: string read FId write FId;
+    property Title: string read FTitle write FTitle;
+  end;
+
+  { TBLStringLine }
+  TBLStringLine = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FDocId: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property DocId: string read FDocId write FDocId;
+  end;
+
   TBLPersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TBLPerson>;
   TBLPostOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TBLPost>;
   TBLUserOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TBLUser>;
+  TBLStringDocOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TBLStringDoc>;
 
   { TTestBatchLoad }
   TTestBatchLoad = class(TTestCase)
@@ -104,6 +130,9 @@ type
     procedure TestManyToManyBatch;
     // codex review of PR #15: owners sharing a local-key value
     procedure TestSharedKeyOwnersAllGetRows;
+    // codex review round 3
+    procedure TestStringKeysCaseSensitive;
+    procedure TestManyToManyTargetColumnCollision;
   end;
 
 implementation
@@ -148,6 +177,20 @@ end;
 procedure TBLTag.ConfigureRelations({%H-}ARelations: TdRelationList);
 begin
   // reciprocal side is not exercised in these tests
+end;
+
+{ TBLStringDoc }
+
+procedure TBLStringDoc.ConfigureRelations({%H-}ARelations: TdRelationList);
+begin
+  HasMany('Lines', TBLStringLine, 'strlines', 'docid', 'id');
+end;
+
+{ TBLStringLine }
+
+procedure TBLStringLine.ConfigureRelations({%H-}ARelations: TdRelationList);
+begin
+  // belongs-to side is not exercised in these tests
 end;
 
 { TTestBatchLoad }
@@ -267,7 +310,7 @@ begin
   Exec('create table orders (id integer primary key, personid integer)');
   Exec('create table users (id integer primary key, username varchar(100))');
   Exec('create table posts (id integer primary key, userid integer, title varchar(100))');
-  Exec('create table tags (id integer primary key, name varchar(100))');
+  Exec('create table tags (id integer primary key, name varchar(100), d_owner_key integer)');
   // Column names match the published property names exactly (case apart):
   // the field mapping resolves property by column name, so person_id-style
   // snake_case columns would never fill PersonId. The mapping table's local
@@ -276,6 +319,8 @@ begin
   // naming is stage-10 metadata debt).
   Exec('create table user_tags (id_id integer, tagid integer, ' +
     'primary key (id_id, tagid))');
+  Exec('create table strdocs (id varchar(20) primary key, title varchar(100))');
+  Exec('create table strlines (id integer primary key, docid varchar(20))');
 
   // SQLdb auto-starts a transaction on the schema statements; close it so
   // every test starts with no active transaction.
@@ -565,6 +610,83 @@ begin
       TBLOrder(OrdersOf(Persons[0])[0]) <> TBLOrder(Orders[0]));
   finally
     Persons.Free; // owns Twin as well
+    Opf.Free;
+  end;
+end;
+
+procedure TTestBatchLoad.TestStringKeysCaseSensitive;
+var
+  Opf: TBLStringDocOpf;
+  Docs: TBLStringDocOpf.TEntities;
+  Lines: TObjectList;
+begin
+  // codex review of PR #15, round 3: 'abc' and 'ABC' are distinct keys in
+  // most engines (SQLite TEXT compares byte-wise); the key bookkeeping must
+  // not collapse them, or the 'ABC' owner stays empty and marked Loaded
+  Exec('insert into strdocs (id, title) values (''abc'', ''lower'')');
+  Exec('insert into strdocs (id, title) values (''ABC'', ''upper'')');
+  Exec('insert into strlines (id, docid) values (1, ''abc'')');
+  Exec('insert into strlines (id, docid) values (2, ''ABC'')');
+  Exec('insert into strlines (id, docid) values (3, ''abc'')');
+  Opf := TBLStringDocOpf.Create(FConnection, 'strdocs');
+  Docs := TBLStringDocOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.List(Docs));
+    AssertEquals(2, Docs.Count);
+    StartCounting;
+    Opf.LoadRelationForList(Docs, 'Lines');
+    AssertEquals('both case-distinct keys in one IN query', 1, FQueries);
+
+    Lines := TObjectList(Docs[0].GetRelationValue('Lines'));
+    AssertNotNull(Lines);
+    AssertEquals('lower-case doc keeps only its rows', 2, Lines.Count);
+    AssertEquals(1, TBLStringLine(Lines[0]).Id);
+    AssertEquals(3, TBLStringLine(Lines[1]).Id);
+
+    Lines := TObjectList(Docs[1].GetRelationValue('Lines'));
+    AssertNotNull('upper-case doc got its rows too', Lines);
+    AssertEquals(1, Lines.Count);
+    AssertEquals(2, TBLStringLine(Lines[0]).Id);
+    AssertEquals('ABC', TBLStringLine(Lines[0]).DocId);
+  finally
+    Docs.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestBatchLoad.TestManyToManyTargetColumnCollision;
+var
+  Opf: TBLUserOpf;
+  Users: TBLUserOpf.TEntities;
+  User1, User2: TBLUser;
+begin
+  // codex review of PR #15, round 3: the tags table carries its own
+  // d_owner_key column with deliberately misleading values; grouping must
+  // use the mapping-table key (last result column), not the target's
+  Exec('insert into users (id, username) values (1, ''u1'')');
+  Exec('insert into users (id, username) values (2, ''u2'')');
+  Exec('insert into tags (id, name, d_owner_key) values (1, ''sql'', 2)');
+  Exec('insert into tags (id, name, d_owner_key) values (2, ''orm'', 1)');
+  Exec('insert into user_tags (id_id, tagid) values (1, 1)');
+  Exec('insert into user_tags (id_id, tagid) values (2, 1)');
+  Exec('insert into user_tags (id_id, tagid) values (2, 2)');
+  Opf := TBLUserOpf.Create(FConnection, 'users');
+  Users := TBLUserOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.List(Users));
+    Opf.LoadRelationForList(Users, 'Tags');
+    AssertEquals(2, Users.Count);
+
+    User1 := FindUser(Users, 1);
+    User2 := FindUser(Users, 2);
+    AssertEquals('user 1 grouped by mapping key, not target column', 1,
+      TagsOf(User1).Count);
+    AssertEquals(1, TBLTag(TagsOf(User1)[0]).Id);
+    AssertEquals(2, TagsOf(User2).Count);
+    AssertEquals(1, TBLTag(TagsOf(User2)[0]).Id);
+    AssertEquals(2, TBLTag(TagsOf(User2)[1]).Id);
+  finally
+    Users.Free;
     Opf.Free;
   end;
 end;
