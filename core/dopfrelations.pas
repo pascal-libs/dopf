@@ -20,6 +20,12 @@ uses
   dClasses, dOpf, Classes, SysUtils, Contnrs, FGL, dUtils
   ;
 
+const
+  // Maximum number of key values in one IN (...) list of LoadRelationForList:
+  // larger key sets are split into several queries of this size, keeping the
+  // statements within the practical limits of the target database.
+  dMaxRelationInParams = 500;
+
 type
   TdRelationType = (rtOneToOne, rtOneToMany, rtManyToOne, rtManyToMany);
 
@@ -104,6 +110,14 @@ type
     // Loading related data
     procedure LoadRelation(AEntity: T3; const ARelationName: string);
     procedure LoadAllRelations(AEntity: T3);
+
+    // Batch loading of a relation for a whole list of entities: the local
+    // keys are gathered first, then loaded with one SELECT ... WHERE
+    // <fk> IN (...) per chunk of at most AMaxInParams keys, and the rows are
+    // distributed to their owners in memory. Kills the N+1 pattern of a
+    // LoadRelation loop over a list.
+    procedure LoadRelationForList(AEntities: TEntities; const ARelationName: string;
+      const AMaxInParams: Integer = dMaxRelationInParams);
 
     // Getting related data (returns TObject, needs type casting)
     function GetRelatedObject(AEntity: T3; const ARelationName: string): TObject;
@@ -409,6 +423,222 @@ begin
   RelEntity := GetRelationalEntity(AEntity);
   for I := 0 to RelEntity.GetRelations.Count - 1 do
     LoadRelation(AEntity, RelEntity.GetRelations[I].PropertyName);
+end;
+
+procedure TdGRelationalOpf.LoadRelationForList(AEntities: TEntities; const ARelationName: string;
+  const AMaxInParams: Integer);
+var
+  RelEntity: IdRelationalEntity;
+  RelInfo: TdRelationInfo;
+  TargetTableName: string;
+  KeyMap: TStringList;
+  TempQuery: T2;
+  Resolved: TdFieldProps;
+  TempEntity: TObject;
+  OwnerEntity: T3;
+  OwnerList: TObjectList;
+  FkField: TField;
+  KeyField: TField;
+  RowFound: Boolean;
+  DistrColumn: string;
+  LocalColumn: string;
+  RowOwnerKey: string;
+  ChunkStart, ChunkSize: Integer;
+  I: Integer;
+  OwnerPos: Integer;
+begin
+  if AEntities = nil then
+    raise EdOpf.Create('Entity list must not be nil.');
+  if AMaxInParams < 1 then
+    raise EdOpf.CreateFmt('Maximum IN list size must be positive, got %d.', [AMaxInParams]);
+
+  KeyMap := TStringList.Create;
+  try
+    KeyMap.Sorted := True;
+    // BelongsTo-style keys legitimately repeat: several owners referencing
+    // one target row is the normal case, and every key occurrence is filled
+    // (with its own instance, for its own owner) in the to-one branch below.
+    KeyMap.Duplicates := dupAccept;
+
+    // Collect the participants: relational entities of the list that have
+    // the requested relation, a local key value, and are not loaded yet.
+    for I := 0 to AEntities.Count - 1 do
+    begin
+      OwnerEntity := AEntities[I];
+      if not IsRelationalEntity(OwnerEntity) then
+        raise EdOpf.CreateFmt('Entity "%s" does not support relations', [OwnerEntity.ClassName]);
+
+      RelEntity := GetRelationalEntity(OwnerEntity);
+      RelInfo := RelEntity.GetRelations.FindByProperty(ARelationName);
+      if RelInfo = nil then
+        raise EdOpf.CreateFmt('Relation "%s" not found in entity "%s"',
+          [ARelationName, OwnerEntity.ClassName]);
+
+      if RelInfo.Loaded then
+        Continue; // already loaded, never overwrite
+
+      RowOwnerKey := GetKeyPropValue(OwnerEntity, RelInfo.LocalKey);
+      if RowOwnerKey = '' then
+        Continue; // no key -> nothing to load, same as LoadRelation
+
+      KeyMap.AddObject(RowOwnerKey, OwnerEntity);
+
+      // To-many owners get their list right away, so result rows can be
+      // appended while streaming; owners without rows keep an empty list
+      // instead of nil, like LoadRelation does.
+      case RelInfo.RelationType of
+        rtOneToMany, rtManyToMany:
+          RelEntity.SetRelationValue(ARelationName, TObjectList.Create(True));
+      end;
+    end;
+
+    if KeyMap.Count > 0 then
+    begin
+      // All entities share the class configuration, so the relation
+      // metadata of the first participant describes the whole batch.
+      RelInfo := GetRelationalEntity(T3(KeyMap.Objects[0])).GetRelations.FindByProperty(ARelationName);
+      TargetTableName := RelInfo.TargetTableName;
+      if TargetTableName.IsEmpty then
+        TargetTableName := GetTableNameForClass(RelInfo.TargetClass);
+
+      TempQuery := T2.Create(FConnection);
+      try
+        ChunkStart := 0;
+        while ChunkStart < KeyMap.Count do
+        begin
+          ChunkSize := AMaxInParams;
+          if ChunkSize > KeyMap.Count - ChunkStart then
+            ChunkSize := KeyMap.Count - ChunkStart;
+
+          TempQuery.Close;
+          TempQuery.Params.Clear;
+
+          case RelInfo.RelationType of
+            rtOneToOne, rtManyToOne:
+              // BelongsTo/HasOne: the foreign key names the target's key
+              // column, the local key property holds the reference value.
+              begin
+                TempQuery.SQL.Text := TdRelationSelectBuilder.BuildSelectIn(TargetTableName,
+                  RelInfo.ForeignKey, ChunkSize);
+                for I := ChunkStart to ChunkStart + ChunkSize - 1 do
+                  TempQuery.Params.CreateParam(ftUnknown,
+                    TdRelationSelectBuilder.SelectInParamName(RelInfo.ForeignKey, I - ChunkStart),
+                    ptInput).AsString := KeyMap[I];
+              end;
+
+            rtOneToMany:
+              begin
+                TempQuery.SQL.Text := TdRelationSelectBuilder.BuildSelectIn(TargetTableName,
+                  RelInfo.ForeignKey, ChunkSize, True);
+                for I := ChunkStart to ChunkStart + ChunkSize - 1 do
+                  TempQuery.Params.CreateParam(ftUnknown,
+                    TdRelationSelectBuilder.SelectInParamName(RelInfo.ForeignKey, I - ChunkStart),
+                    ptInput).AsString := KeyMap[I];
+              end;
+
+            rtManyToMany:
+              begin
+                TempQuery.SQL.Text := TdRelationSelectBuilder.BuildJoinSelectIn(TargetTableName,
+                  RelInfo.MappingTable, RelInfo.ForeignKey, RelInfo.LocalKey, ChunkSize);
+                LocalColumn := TdRelationSelectBuilder.JoinParamName(RelInfo.LocalKey);
+                for I := ChunkStart to ChunkStart + ChunkSize - 1 do
+                  TempQuery.Params.CreateParam(ftUnknown,
+                    TdRelationSelectBuilder.SelectInParamName(LocalColumn, I - ChunkStart),
+                    ptInput).AsString := KeyMap[I];
+              end;
+          end;
+
+          TempQuery.Open;
+          // one RTTI mapping per result set, rows fill through it
+          Resolved := dResolveFields(RelInfo.TargetClass, TempQuery.Fields);
+
+          case RelInfo.RelationType of
+            rtOneToOne, rtManyToOne:
+              begin
+                // Match owners against the fetched buffer directly: the
+                // in-memory scan keeps the batch to exactly one query and
+                // avoids TSQLQuery.Locate, which re-queries the server.
+                // Fill per owner, not per result row: relation values are
+                // owned by their entity, so owners sharing one target row
+                // must each get their own instance.
+                KeyField := TempQuery.Fields.FindField(RelInfo.ForeignKey);
+                if KeyField = nil then
+                  raise EdOpf.CreateFmt('Column "%s" not found in the result set of relation "%s".',
+                    [RelInfo.ForeignKey, ARelationName]);
+                for I := ChunkStart to ChunkStart + ChunkSize - 1 do
+                begin
+                  TempQuery.First;
+                  RowFound := False;
+                  while (not TempQuery.EOF) and (not RowFound) do
+                    if (not KeyField.IsNull) and (KeyField.AsString = KeyMap[I]) then
+                      RowFound := True
+                    else
+                      TempQuery.Next;
+                  if RowFound then
+                  begin
+                    TempEntity := RelInfo.TargetClass.Create;
+                    try
+                      dGetFields(TempEntity, TempQuery.Fields, Resolved, FQuery.Nulls, FQuery.UseUtf8);
+                    except
+                      TempEntity.Free;
+                      raise;
+                    end;
+                    GetRelationalEntity(T3(KeyMap.Objects[I])).SetRelationValue(ARelationName, TempEntity);
+                  end;
+                end;
+              end;
+
+            rtOneToMany, rtManyToMany:
+              begin
+                if RelInfo.RelationType = rtOneToMany then
+                  DistrColumn := RelInfo.ForeignKey
+                else
+                  DistrColumn := dBatchOwnerKeyField;
+                FkField := TempQuery.Fields.FindField(DistrColumn);
+                if FkField = nil then
+                  raise EdOpf.CreateFmt('Column "%s" not found in the result set of relation "%s".',
+                    [DistrColumn, ARelationName]);
+
+                TempQuery.First;
+                while not TempQuery.EOF do
+                begin
+                  if not FkField.IsNull then
+                  begin
+                    RowOwnerKey := FkField.AsString;
+                    if KeyMap.Find(RowOwnerKey, OwnerPos) then
+                    begin
+                      OwnerEntity := T3(KeyMap.Objects[OwnerPos]);
+                      OwnerList := TObjectList(GetRelationalEntity(OwnerEntity).GetRelationValue(ARelationName));
+                      TempEntity := RelInfo.TargetClass.Create;
+                      try
+                        dGetFields(TempEntity, TempQuery.Fields, Resolved, FQuery.Nulls, FQuery.UseUtf8);
+                      except
+                        TempEntity.Free;
+                        raise;
+                      end;
+                      OwnerList.Add(TempEntity);
+                    end;
+                  end;
+                  TempQuery.Next;
+                end;
+              end;
+          end;
+
+          TempQuery.Close;
+          Inc(ChunkStart, ChunkSize);
+        end;
+      finally
+        TempQuery.Free;
+      end;
+
+      // The batch replaces the per-entity lazy load: later LoadRelation
+      // calls must not re-query for these entities.
+      for I := 0 to KeyMap.Count - 1 do
+        GetRelationalEntity(T3(KeyMap.Objects[I])).GetRelations.FindByProperty(ARelationName).Loaded := True;
+    end;
+  finally
+    KeyMap.Free;
+  end;
 end;
 
 function TdGRelationalOpf.GetRelatedObject(AEntity: T3; const ARelationName: string): TObject;
