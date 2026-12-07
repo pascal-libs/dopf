@@ -432,12 +432,11 @@ var
   RelInfo: TdRelationInfo;
   TargetTableName: string;
   KeyMap: TStringList;
+  KeyMapCI: TStringList;
   UniqueKeys: TStringList;
   TempQuery: T2;
   Resolved: TdFieldProps;
-  TempEntity: TObject;
   OwnerEntity: T3;
-  OwnerList: TObjectList;
   FkField: TField;
   KeyField: TField;
   RowFound: Boolean;
@@ -447,6 +446,41 @@ var
   ChunkStart, ChunkSize: Integer;
   I: Integer;
   OwnerPos: Integer;
+
+  // Appends the current result row to the list of the owner at APos of
+  // AOwners; used by the to-many distribution loops (exact and fallback).
+  procedure AddOwnerRow(AOwners: TStringList; APos: Integer);
+  var
+    NewEntity: TObject;
+    List: TObjectList;
+  begin
+    NewEntity := RelInfo.TargetClass.Create;
+    try
+      dGetFields(NewEntity, TempQuery.Fields, Resolved, FQuery.Nulls, FQuery.UseUtf8);
+    except
+      NewEntity.Free;
+      raise;
+    end;
+    List := TObjectList(GetRelationalEntity(T3(AOwners.Objects[APos])).GetRelationValue(ARelationName));
+    List.Add(NewEntity);
+  end;
+
+  // Fills the relation reference of the owner at APos of AOwners with a
+  // fresh instance of the current result row; used by the to-one branch.
+  procedure SetOwnerRef(AOwners: TStringList; APos: Integer);
+  var
+    NewEntity: TObject;
+  begin
+    NewEntity := RelInfo.TargetClass.Create;
+    try
+      dGetFields(NewEntity, TempQuery.Fields, Resolved, FQuery.Nulls, FQuery.UseUtf8);
+    except
+      NewEntity.Free;
+      raise;
+    end;
+    GetRelationalEntity(T3(AOwners.Objects[APos])).SetRelationValue(ARelationName, NewEntity);
+  end;
+
 begin
   if AEntities = nil then
     raise EdOpf.Create('Entity list must not be nil.');
@@ -454,6 +488,7 @@ begin
     raise EdOpf.CreateFmt('Maximum IN list size must be positive, got %d.', [AMaxInParams]);
 
   KeyMap := TStringList.Create;
+  KeyMapCI := TStringList.Create;
   UniqueKeys := TStringList.Create;
   try
     // Database keys are case-sensitive in most engines (SQLite BINARY,
@@ -472,6 +507,13 @@ begin
     UniqueKeys.CaseSensitive := True;
     UniqueKeys.Sorted := True;
     UniqueKeys.Duplicates := dupIgnore;
+    // Case-insensitive mirror of KeyMap for the distribution fallback: on
+    // databases with a case-insensitive key collation the server returns
+    // rows stored under a different spelling than the requested key, and
+    // those must reach their owner just like the single-entity
+    // LoadRelation's server-side comparison would pair them.
+    KeyMapCI.Sorted := True;
+    KeyMapCI.Duplicates := dupAccept;
 
     // Collect the participants: relational entities of the list that have
     // the requested relation, a local key value, and are not loaded yet.
@@ -495,6 +537,7 @@ begin
         Continue; // no key -> nothing to load, same as LoadRelation
 
       KeyMap.AddObject(RowOwnerKey, OwnerEntity);
+      KeyMapCI.AddObject(RowOwnerKey, OwnerEntity);
       UniqueKeys.Add(RowOwnerKey);
 
       // To-many owners get their list right away, so result rows can be
@@ -582,6 +625,11 @@ begin
                 for I := ChunkStart to ChunkStart + ChunkSize - 1 do
                 begin
                   RowOwnerKey := UniqueKeys[I];
+                  // Exact match first; the case-insensitive second pass
+                  // covers databases whose key collation matched a
+                  // differently spelled stored key to this one, keeping
+                  // the batch aligned with the single-entity LoadRelation's
+                  // server-side comparison.
                   TempQuery.First;
                   RowFound := False;
                   while (not TempQuery.EOF) and (not RowFound) do
@@ -589,24 +637,39 @@ begin
                       RowFound := True
                     else
                       TempQuery.Next;
-                  if RowFound and KeyMap.Find(RowOwnerKey, OwnerPos) then
+                  if not RowFound then
+                  begin
+                    TempQuery.First;
+                    while (not TempQuery.EOF) and (not RowFound) do
+                      if (not KeyField.IsNull) and SameText(KeyField.AsString, RowOwnerKey) then
+                        RowFound := True
+                      else
+                        TempQuery.Next;
+                  end;
+                  if RowFound then
                   begin
                     // every owner carrying this key gets its own instance:
                     // relation values are owned by their entity, sharing
                     // one would double-free
-                    while (OwnerPos > 0) and (KeyMap[OwnerPos - 1] = RowOwnerKey) do
-                      Dec(OwnerPos);
-                    while (OwnerPos < KeyMap.Count) and (KeyMap[OwnerPos] = RowOwnerKey) do
+                    if KeyMap.Find(RowOwnerKey, OwnerPos) then
                     begin
-                      TempEntity := RelInfo.TargetClass.Create;
-                      try
-                        dGetFields(TempEntity, TempQuery.Fields, Resolved, FQuery.Nulls, FQuery.UseUtf8);
-                      except
-                        TempEntity.Free;
-                        raise;
+                      while (OwnerPos > 0) and (KeyMap[OwnerPos - 1] = RowOwnerKey) do
+                        Dec(OwnerPos);
+                      while (OwnerPos < KeyMap.Count) and (KeyMap[OwnerPos] = RowOwnerKey) do
+                      begin
+                        SetOwnerRef(KeyMap, OwnerPos);
+                        Inc(OwnerPos);
                       end;
-                      GetRelationalEntity(T3(KeyMap.Objects[OwnerPos])).SetRelationValue(ARelationName, TempEntity);
-                      Inc(OwnerPos);
+                    end
+                    else if KeyMapCI.Find(RowOwnerKey, OwnerPos) then
+                    begin
+                      while (OwnerPos > 0) and SameText(KeyMapCI[OwnerPos - 1], RowOwnerKey) do
+                        Dec(OwnerPos);
+                      while (OwnerPos < KeyMapCI.Count) and SameText(KeyMapCI[OwnerPos], RowOwnerKey) do
+                      begin
+                        SetOwnerRef(KeyMapCI, OwnerPos);
+                        Inc(OwnerPos);
+                      end;
                     end;
                   end;
                 end;
@@ -641,6 +704,11 @@ begin
                   if not FkField.IsNull then
                   begin
                     RowOwnerKey := FkField.AsString;
+                    // Exact owners first; the case-insensitive fallback
+                    // covers databases whose key collation matched a
+                    // differently spelled stored key to a requested one,
+                    // keeping the batch aligned with the single-entity
+                    // LoadRelation's server-side comparison.
                     if KeyMap.Find(RowOwnerKey, OwnerPos) then
                     begin
                       // Find lands on one entry of the equal-key block;
@@ -652,16 +720,17 @@ begin
                         Dec(OwnerPos);
                       while (OwnerPos < KeyMap.Count) and (KeyMap[OwnerPos] = RowOwnerKey) do
                       begin
-                        OwnerEntity := T3(KeyMap.Objects[OwnerPos]);
-                        OwnerList := TObjectList(GetRelationalEntity(OwnerEntity).GetRelationValue(ARelationName));
-                        TempEntity := RelInfo.TargetClass.Create;
-                        try
-                          dGetFields(TempEntity, TempQuery.Fields, Resolved, FQuery.Nulls, FQuery.UseUtf8);
-                        except
-                          TempEntity.Free;
-                          raise;
-                        end;
-                        OwnerList.Add(TempEntity);
+                        AddOwnerRow(KeyMap, OwnerPos);
+                        Inc(OwnerPos);
+                      end;
+                    end
+                    else if KeyMapCI.Find(RowOwnerKey, OwnerPos) then
+                    begin
+                      while (OwnerPos > 0) and SameText(KeyMapCI[OwnerPos - 1], RowOwnerKey) do
+                        Dec(OwnerPos);
+                      while (OwnerPos < KeyMapCI.Count) and SameText(KeyMapCI[OwnerPos], RowOwnerKey) do
+                      begin
+                        AddOwnerRow(KeyMapCI, OwnerPos);
                         Inc(OwnerPos);
                       end;
                     end;
@@ -685,6 +754,7 @@ begin
     end;
   finally
     KeyMap.Free;
+    KeyMapCI.Free;
     UniqueKeys.Free;
   end;
 end;

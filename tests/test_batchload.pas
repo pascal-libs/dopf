@@ -114,6 +114,19 @@ type
     property d_owner_key: Int64 read FOwnerKey write FOwnerKey;
   end;
 
+  { Round 5: same shape as TBLStringDoc over case-insensitive tables }
+  { TBLStringDocCI }
+  TBLStringDocCI = class(TdRelationalEntity)
+  private
+    FId: string;
+    FTitle: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: string read FId write FId;
+    property Title: string read FTitle write FTitle;
+  end;
+
   { TBLUserEx }
   TBLUserEx = class(TdRelationalEntity)
   private
@@ -131,6 +144,7 @@ type
   TBLUserOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TBLUser>;
   TBLStringDocOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TBLStringDoc>;
   TBLUserExOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TBLUserEx>;
+  TBLStringDocCIOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TBLStringDocCI>;
 
   { TTestBatchLoad }
   TTestBatchLoad = class(TTestCase)
@@ -164,6 +178,8 @@ type
     procedure TestManyToManyTargetColumnCollision;
     // codex review round 4
     procedure TestOwnerAliasKeptOutOfEntityFill;
+    // codex review round 5
+    procedure TestCollationInsensitiveFallback;
   end;
 
 implementation
@@ -229,6 +245,13 @@ end;
 procedure TBLTagEx.ConfigureRelations({%H-}ARelations: TdRelationList);
 begin
   // reciprocal side is not exercised in these tests
+end;
+
+{ TBLStringDocCI }
+
+procedure TBLStringDocCI.ConfigureRelations({%H-}ARelations: TdRelationList);
+begin
+  HasMany('Lines', TBLStringLine, 'strlines_ci', 'docid', 'id');
 end;
 
 { TBLUserEx }
@@ -366,6 +389,10 @@ begin
     'primary key (id_id, tagid))');
   Exec('create table strdocs (id varchar(20) primary key, title varchar(100))');
   Exec('create table strlines (id integer primary key, docid varchar(20))');
+  // Case-insensitive collation stand-in (MySQL *_ci etc.): the server may
+  // return rows stored under a different spelling than the requested key
+  Exec('create table strdocs_ci (id varchar(20) collate nocase primary key, title varchar(100))');
+  Exec('create table strlines_ci (id integer primary key, docid varchar(20) collate nocase)');
 
   // SQLdb auto-starts a transaction on the schema statements; close it so
   // every test starts with no active transaction.
@@ -765,6 +792,40 @@ begin
       Tag.d_owner_key <> 1);
   finally
     Users.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestBatchLoad.TestCollationInsensitiveFallback;
+var
+  Opf: TBLStringDocCIOpf;
+  Docs: TBLStringDocCIOpf.TEntities;
+  Lines: TObjectList;
+begin
+  // codex review of PR #15, round 5: on a case-insensitive collation the
+  // server matches the requested key 'ABC' to rows stored as 'abc' (and
+  // the single-entity LoadRelation loads them the same way), so the batch
+  // distribution must pair them with the owner instead of rejecting
+  Exec('insert into strdocs_ci (id, title) values (''ABC'', ''upper'')');
+  Exec('insert into strlines_ci (id, docid) values (1, ''abc'')');
+  Exec('insert into strlines_ci (id, docid) values (2, ''ABC'')');
+  Opf := TBLStringDocCIOpf.Create(FConnection, 'strdocs_ci');
+  Docs := TBLStringDocCIOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.List(Docs));
+    AssertEquals(1, Docs.Count);
+    StartCounting;
+    Opf.LoadRelationForList(Docs, 'Lines');
+    AssertEquals(1, FQueries);
+
+    Lines := TObjectList(Docs[0].GetRelationValue('Lines'));
+    AssertNotNull('owner keeps a list', Lines);
+    AssertEquals('both stored spellings reach the owner', 2, Lines.Count);
+    AssertEquals(1, TBLStringLine(Lines[0]).Id);
+    AssertEquals('abc', TBLStringLine(Lines[0]).DocId);
+    AssertEquals(2, TBLStringLine(Lines[1]).Id);
+  finally
+    Docs.Free;
     Opf.Free;
   end;
 end;
