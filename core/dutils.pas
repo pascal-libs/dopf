@@ -78,7 +78,9 @@ begin
   case PropInfo^.PropType^.Kind of
     tkInteger, tkInt64, tkQWord:
       Result := IntToStr(GetInt64Prop(AObject, PropInfo));
-    tkString, tkLString, tkWString, tkUString:
+    // tkAString is what published AnsiString ({$H+} string) properties
+    // report in objfpc mode; without it string keys came back empty
+    tkString, tkLString, tkAString, tkWString, tkUString:
       Result := GetStrProp(AObject, PropInfo);
     else
       // fallback for any cases
