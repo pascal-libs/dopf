@@ -628,6 +628,12 @@ begin
                 if FkField = nil then
                   raise EdOpf.CreateFmt('Column "%s" not found in the result set of relation "%s".',
                     [DistrColumn, ARelationName]);
+                if RelInfo.RelationType = rtManyToMany then
+                  // Keep the helper column out of the entity fill: without
+                  // this a target entity with a published property named
+                  // like the alias would be loaded from the owner key
+                  // instead of its own row value.
+                  Resolved[TempQuery.Fields.IndexOf(FkField)] := nil;
 
                 TempQuery.First;
                 while not TempQuery.EOF do

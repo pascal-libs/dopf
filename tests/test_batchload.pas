@@ -98,10 +98,39 @@ type
     property DocId: string read FDocId write FDocId;
   end;
 
+  { Round 4: a tag target entity publishing a property named exactly like
+    the batch owner-key helper column }
+  { TBLTagEx }
+  TBLTagEx = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+    FOwnerKey: Int64;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+    property d_owner_key: Int64 read FOwnerKey write FOwnerKey;
+  end;
+
+  { TBLUserEx }
+  TBLUserEx = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FUserName: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property UserName: string read FUserName write FUserName;
+  end;
+
   TBLPersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TBLPerson>;
   TBLPostOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TBLPost>;
   TBLUserOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TBLUser>;
   TBLStringDocOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TBLStringDoc>;
+  TBLUserExOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TBLUserEx>;
 
   { TTestBatchLoad }
   TTestBatchLoad = class(TTestCase)
@@ -133,6 +162,8 @@ type
     // codex review round 3
     procedure TestStringKeysCaseSensitive;
     procedure TestManyToManyTargetColumnCollision;
+    // codex review round 4
+    procedure TestOwnerAliasKeptOutOfEntityFill;
   end;
 
 implementation
@@ -191,6 +222,20 @@ end;
 procedure TBLStringLine.ConfigureRelations({%H-}ARelations: TdRelationList);
 begin
   // belongs-to side is not exercised in these tests
+end;
+
+{ TBLTagEx }
+
+procedure TBLTagEx.ConfigureRelations({%H-}ARelations: TdRelationList);
+begin
+  // reciprocal side is not exercised in these tests
+end;
+
+{ TBLUserEx }
+
+procedure TBLUserEx.ConfigureRelations({%H-}ARelations: TdRelationList);
+begin
+  BelongsToMany('Tags', TBLTagEx, 'tags', 'user_tags', 'tagid', 'id');
 end;
 
 { TTestBatchLoad }
@@ -685,6 +730,39 @@ begin
     AssertEquals(2, TagsOf(User2).Count);
     AssertEquals(1, TBLTag(TagsOf(User2)[0]).Id);
     AssertEquals(2, TBLTag(TagsOf(User2)[1]).Id);
+  finally
+    Users.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestBatchLoad.TestOwnerAliasKeptOutOfEntityFill;
+var
+  Opf: TBLUserExOpf;
+  Users: TBLUserExOpf.TEntities;
+  Tags: TObjectList;
+  Tag: TBLTagEx;
+begin
+  // codex review of PR #15, round 4: the mapping-key helper column is
+  // named d_owner_key; a target entity publishing a property of the same
+  // name must not receive the owner key instead of its row value
+  Exec('insert into users (id, username) values (1, ''u1'')');
+  Exec('insert into tags (id, name, d_owner_key) values (1, ''sql'', 999)');
+  Exec('insert into user_tags (id_id, tagid) values (1, 1)');
+  Opf := TBLUserExOpf.Create(FConnection, 'users');
+  Users := TBLUserExOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.List(Users));
+    Opf.LoadRelationForList(Users, 'Tags');
+    AssertEquals(1, Users.Count);
+
+    Tags := TObjectList(Users[0].GetRelationValue('Tags'));
+    AssertNotNull('tag loaded', Tags);
+    AssertEquals(1, Tags.Count);
+    Tag := TBLTagEx(Tags[0]);
+    AssertEquals(1, Tag.Id);
+    AssertTrue('owner key must not leak into the entity fill',
+      Tag.d_owner_key <> 1);
   finally
     Users.Free;
     Opf.Free;
