@@ -186,8 +186,12 @@ type
     Entries are keyed by the class itself (two classes may share a short
     class name), and builds are serialised, so ConfigureRelations runs
     exactly once per class even when threads hit an unregistered class at
-    the same time. A recipe must not wait on another thread that touches
-    metadata: a build holds the registry lock until it finishes. }
+    the same time. A recipe may resolve the metadata of other classes
+    (nested builds); a class whose recipe resolves its own metadata, be it
+    directly or through other recipes, is reported as a circular
+    dependency instead of recursing. A recipe must not wait on another
+    thread that touches metadata: a build holds the registry lock until
+    it finishes. }
   TdMetadataRegistry = class(TdObject)
   private
     FMetadata: TdClassMetadataList; // owns the TdClassMetadata objects
@@ -198,10 +202,15 @@ type
     // metadata (a nested MetadataFor) while holding the lock
     class procedure Lock;
     class procedure Unlock;
+    // The metadata of AClass currently being built on the calling thread
+    // (at any nesting depth), or nil
+    class function FindInProgress(AClass: TClass): TdClassMetadata;
   public
     class function Instance: TdMetadataRegistry;
     // Lazily built (once per class) metadata of AClass; AClass must
-    // inherit TdRelationalEntity
+    // inherit TdRelationalEntity. Raises EdOpf when the metadata of
+    // AClass is needed while AClass is still being built on the calling
+    // thread: the ConfigureRelations recipes form a cycle
     class function MetadataFor(AClass: TClass): TdClassMetadata;
     // Shared relation map of AClass, a shortcut for MetadataFor(...).Relations
     class function RelationsOf(AClass: TClass): TdRelationList;
@@ -305,19 +314,28 @@ uses
   TypInfo, Variants, dOpfTableRegistry, DB, dSqlBuilder
   ;
 
+const
+  // Maximum number of metadata builds nested into each other on one
+  // thread: a recipe may resolve the metadata of other classes, whose
+  // recipes may resolve more. A class is never built twice in such a
+  // chain (that is reported as a circular dependency), so the depth is
+  // bounded by the number of distinct entity classes involved.
+  dMaxMetadataBuildDepth = 32;
+
 var
   // Serialises metadata lookups and builds; the registry instance is
   // created under it as well.
   MetadataLock: TRTLCriticalSection;
 
 threadvar
-  // The metadata build in progress on the calling thread: HasMany & co.
-  // called from ConfigureRelations resolve to the list being filled.
-  // Thread-local, so a build never shows up in another thread's
-  // GetRelations (which finds the finished metadata under the lock).
-  GBuildingClass: TClass;
-  GBuildingRelations: TdRelationList;
-  GBuildingMeta: TdClassMetadata;
+  // Stack of the metadata builds in progress on the calling thread, the
+  // innermost on top: HasMany & co. called from ConfigureRelations
+  // resolve to the list being filled, and a class found on the stack is
+  // never built again (see TdMetadataRegistry.MetadataFor). Thread-local,
+  // so a build never shows up in another thread's GetRelations (which
+  // finds the finished metadata under the lock).
+  GBuildStack: array[0..dMaxMetadataBuildDepth - 1] of TdClassMetadata;
+  GBuildDepth: Integer;
   // Nesting depth of MetadataLock on the calling thread: > 0 while held
   GLockDepth: Integer;
 
@@ -584,9 +602,6 @@ class function TdMetadataRegistry.MetadataFor(AClass: TClass): TdClassMetadata;
 var
   Meta: TdClassMetadata;
   Entity: TdRelationalEntity;
-  PrevClass: TClass;
-  PrevRelations: TdRelationList;
-  PrevMeta: TdClassMetadata;
 begin
   if AClass = nil then
     raise EdOpf.Create('Metadata entity class must not be nil.');
@@ -595,10 +610,14 @@ begin
       'Class "%s" does not support relations: relational entities must inherit TdRelationalEntity.',
       [AClass.ClassName]);
 
-  // This thread is already building the class (a nested metadata request
-  // from its own recipe): hand out the metadata being filled
-  if GBuildingClass = AClass then
-    Exit(GBuildingMeta);
+  // A class on this thread's build stack is never built again: its recipe
+  // resolved the metadata of a class whose recipe resolved its own (or
+  // its own directly). Building it again would recurse that way until the
+  // stack overflows, so the cycle is reported instead.
+  if FindInProgress(AClass) <> nil then
+    raise EdOpf.CreateFmt(
+      'Circular relation metadata: the metadata of class "%s" is resolved while it is still being built (ConfigureRelations recipes must not depend on each other in a cycle).',
+      [AClass.ClassName]);
 
   // The lock covers the lookup and the whole build, so two threads hitting
   // an unregistered class at once get one build and the same metadata
@@ -609,16 +628,18 @@ begin
       Exit;
 
     Meta := TdClassMetadata.Create(AClass);
+    if GBuildDepth >= dMaxMetadataBuildDepth then
+    begin
+      Meta.Free;
+      raise EdOpf.CreateFmt('Relation metadata builds are nested deeper than %d classes.',
+        [dMaxMetadataBuildDepth]);
+    end;
     // One temporary instance carries the ConfigureRelations recipe of the
     // class: it runs exactly once per class, its HasMany & co. calls resolve
     // to the list under construction (see BuildingListFor), and the result
     // becomes the shared metadata of every instance of the class.
-    PrevClass := GBuildingClass;
-    PrevRelations := GBuildingRelations;
-    PrevMeta := GBuildingMeta;
-    GBuildingClass := AClass;
-    GBuildingRelations := Meta.Relations;
-    GBuildingMeta := Meta;
+    GBuildStack[GBuildDepth] := Meta;
+    Inc(GBuildDepth);
     try
       try
         Entity := TdRelationalEntityClass(AClass).Create;
@@ -634,14 +655,23 @@ begin
         raise;
       end;
     finally
-      GBuildingClass := PrevClass;
-      GBuildingRelations := PrevRelations;
-      GBuildingMeta := PrevMeta;
+      Dec(GBuildDepth);
+      GBuildStack[GBuildDepth] := nil;
     end;
     Result := Meta;
   finally
     Unlock;
   end;
+end;
+
+class function TdMetadataRegistry.FindInProgress(AClass: TClass): TdClassMetadata;
+var
+  I: Integer;
+begin
+  Result := nil;
+  for I := 0 to GBuildDepth - 1 do
+    if GBuildStack[I].EntityClass = AClass then
+      Exit(GBuildStack[I]);
 end;
 
 class function TdMetadataRegistry.RelationsOf(AClass: TClass): TdRelationList;
@@ -650,9 +680,12 @@ begin
 end;
 
 class function TdMetadataRegistry.BuildingListFor(AClass: TClass): TdRelationList;
+var
+  InProgress: TdClassMetadata;
 begin
-  if GBuildingClass = AClass then
-    Result := GBuildingRelations
+  InProgress := FindInProgress(AClass);
+  if InProgress <> nil then
+    Result := InProgress.Relations
   else
     Result := nil;
 end;

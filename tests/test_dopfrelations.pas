@@ -52,6 +52,19 @@ type
     procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
   end;
 
+  { TCycleA / TCycleB - their recipes resolve each other's metadata: the
+    registry must report the cycle instead of building the classes again
+    and again }
+  TCycleA = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  end;
+
+  TCycleB = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  end;
+
   { TMetaPerson / TMetaOrder - metadata build counters: every
     ConfigureRelations run increments GMetaBuilds, so the "built once per
     class" guarantee of TdMetadataRegistry can be asserted }
@@ -134,6 +147,7 @@ type
     procedure TestClearRegistry;
     procedure TestMetadataRejectsNonRelationalClass;
     procedure TestSameShortNameClassesKeepOwnMetadata;
+    procedure TestCircularRecipeDependencyIsReported;
     procedure TestConcurrentFirstAccessBuildsOnce;
     procedure TestConstructorRegisteredRelationsDoNotGrow;
     procedure TestUnloadRelationResetsState;
@@ -199,6 +213,23 @@ procedure TDualEntity.ConfigureRelations(ARelations: TdRelationList);
 begin
   HasMany('Dual', TTestOrder, 'orders', 'owner_id');
   HasMany('Dual', TTestPerson, 'persons', 'person_id');
+end;
+
+{ TCycleA }
+
+procedure TCycleA.ConfigureRelations(ARelations: TdRelationList);
+begin
+  HasMany('Items', TCycleB, 'items', 'owner_id');
+  // resolves the metadata of the other class while its own is being built
+  TdMetadataRegistry.MetadataFor(TCycleB);
+end;
+
+{ TCycleB }
+
+procedure TCycleB.ConfigureRelations(ARelations: TdRelationList);
+begin
+  BelongsTo('Owner', TCycleA, 'owners', 'id', 'owner_id');
+  TdMetadataRegistry.MetadataFor(TCycleA);
 end;
 
 { TMetaPerson }
@@ -809,6 +840,35 @@ begin
     EntityB.Free;
     EntityA.Free;
   end;
+end;
+
+procedure TTestClassMetadata.TestCircularRecipeDependencyIsReported;
+const
+  CycleError = 'Circular relation metadata';
+begin
+  // A's recipe resolves B's metadata and B's recipe resolves A's: the
+  // second request for A must be reported, not built again (and again)
+  try
+    TdMetadataRegistry.MetadataFor(TCycleA);
+    Fail('A circular ConfigureRelations dependency must be reported');
+  except
+    on E: EdOpf do
+      AssertTrue('Expected the circular metadata error, got: ' + E.Message,
+        Pos(CycleError, E.Message) > 0);
+  end;
+
+  // nothing half-built was left behind: the other entry point is reported
+  // the same way, and a healthy class still builds
+  try
+    TdMetadataRegistry.MetadataFor(TCycleB);
+    Fail('A circular ConfigureRelations dependency must be reported from either side');
+  except
+    on E: EdOpf do
+      AssertTrue('Expected the circular metadata error, got: ' + E.Message,
+        Pos(CycleError, E.Message) > 0);
+  end;
+  AssertEquals('Unrelated classes still build their metadata', 1,
+    TdMetadataRegistry.MetadataFor(TMetaPerson).Relations.Count);
 end;
 
 procedure TTestClassMetadata.TestConcurrentFirstAccessBuildsOnce;
