@@ -83,6 +83,8 @@ type
   private
     FRelationValues: TStringList; // Stores pointers to objects
     FLoadedRelations: TStringList; // Names of the relations loaded for THIS instance
+    // Adds AInfo to the class' relation map under its name
+    procedure RegisterRelation(AInfo: TdRelationInfo);
   public
     constructor Create; virtual;
     destructor Destroy; override;
@@ -97,9 +99,11 @@ type
     function IsRelationLoaded(const APropertyName: string): Boolean;
     procedure MarkRelationLoaded(const APropertyName: string);
 
-    // Convenience methods for configuring relations: they add to the
-    // class' shared relation map and are normally called from
-    // ConfigureRelations.
+    // Convenience methods for configuring relations: they declare a
+    // relation in the class' shared relation map and are normally called
+    // from ConfigureRelations. A relation name is unique per class:
+    // declaring a relation again under the same name replaces the earlier
+    // declaration (in place), so repeated declarations never grow the map.
     //
     // HasOne/HasMany: AForeignKey names the column of the TARGET table
     // that holds the owner key (orders.person_id), ALocalKey names the key
@@ -353,6 +357,24 @@ begin
   FLoadedRelations.Add(APropertyName);
 end;
 
+procedure TdRelationalEntity.RegisterRelation(AInfo: TdRelationInfo);
+var
+  Relations: TdRelationList;
+  I: Integer;
+begin
+  Relations := GetRelations;
+  // The map is shared by the whole class, so a repeated declaration (an
+  // entity whose constructor registers its relations, for instance) must
+  // replace the earlier one instead of growing the map on every instance
+  for I := 0 to Relations.Count - 1 do
+    if SameText(Relations[I].PropertyName, AInfo.PropertyName) then
+    begin
+      Relations[I] := AInfo; // the list frees the replaced TdRelationInfo
+      Exit;
+    end;
+  Relations.Add(AInfo);
+end;
+
 procedure TdRelationalEntity.SetRelationValue(const APropertyName: string; AValue: TObject);
 var
   Index: Integer;
@@ -381,28 +403,28 @@ end;
 procedure TdRelationalEntity.HasOne(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
   const AForeignKey: string; const ALocalKey: string);
 begin
-  GetRelations.Add(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtOneToOne, AForeignKey,
+  RegisterRelation(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtOneToOne, AForeignKey,
     ALocalKey));
 end;
 
 procedure TdRelationalEntity.HasMany(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
   const AForeignKey: string; const ALocalKey: string);
 begin
-  GetRelations.Add(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtOneToMany, AForeignKey,
+  RegisterRelation(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtOneToMany, AForeignKey,
     ALocalKey));
 end;
 
 procedure TdRelationalEntity.BelongsTo(const APropertyName: string; ATargetClass: TClass;
   const ATargetTableName: string; const AForeignKey: string; const ALocalKey: string);
 begin
-  GetRelations.Add(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtManyToOne, AForeignKey,
+  RegisterRelation(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtManyToOne, AForeignKey,
     ALocalKey));
 end;
 
 procedure TdRelationalEntity.BelongsToMany(const APropertyName: string; ATargetClass: TClass;
   const ATargetTableName: string; const AMappingTable, AForeignKey, ALocalKey: string);
 begin
-  GetRelations.Add(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtManyToMany, AForeignKey,
+  RegisterRelation(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtManyToMany, AForeignKey,
     ALocalKey, AMappingTable));
 end;
 

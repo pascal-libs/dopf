@@ -57,6 +57,14 @@ type
     procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
   end;
 
+  { TCtorEntity - registers its relations in its constructor: the legacy
+    pattern that worked while every instance owned its relation list }
+  TCtorEntity = class(TdRelationalEntity)
+  public
+    constructor Create; override;
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  end;
+
   { Test classes }
   TTestRelationInfo = class(TTestCase)
   published
@@ -76,6 +84,7 @@ type
     procedure TestConfigureRelations;
     procedure TestRelationSetupMethods;
     procedure TestRelationValueStorage;
+    procedure TestRelationRedeclarationReplaces;
   end;
 
   { TTestClassMetadata - per-class metadata registry (stage 10): metadata
@@ -91,6 +100,7 @@ type
     procedure TestClassMetadataProperties;
     procedure TestClearRegistry;
     procedure TestMetadataRejectsNonRelationalClass;
+    procedure TestConstructorRegisteredRelationsDoNotGrow;
   end;
 
   TTestRelationSelectBuilder = class(TTestCase)
@@ -154,6 +164,21 @@ end;
 procedure TMetaOrder.ConfigureRelations(ARelations: TdRelationList);
 begin
   // no relations
+end;
+
+{ TCtorEntity }
+
+constructor TCtorEntity.Create;
+begin
+  inherited Create;
+  // declared per instance before the relation map became class metadata
+  HasMany('Orders', TMetaOrder, 'orders', 'owner_id');
+  BelongsTo('Owner', TMetaPerson, 'persons', 'id', 'owner_id');
+end;
+
+procedure TCtorEntity.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // the constructor registers the relations
 end;
 
 { TTestRelationInfo }
@@ -316,6 +341,31 @@ begin
     finally
       Entity2.Free;
     end;
+  finally
+    Entity.Free;
+  end;
+end;
+
+procedure TTestRelationalEntity.TestRelationRedeclarationReplaces;
+var
+  Entity: TSetupEntity;
+  Before: Integer;
+  RelInfo: TdRelationInfo;
+begin
+  Entity := TSetupEntity.Create;
+  try
+    // The map is shared per class: declaring a relation again under the
+    // same name replaces the earlier declaration instead of growing it
+    Before := Entity.GetRelations.Count;
+
+    Entity.HasMany('Redeclared', TTestOrder, 'tags', 'owner_id');
+    AssertEquals('A new relation name adds a declaration', Before + 1, Entity.GetRelations.Count);
+
+    Entity.HasMany('Redeclared', TTestPerson, 'persons', 'person_id');
+    AssertEquals('The same relation name keeps one declaration', Before + 1, Entity.GetRelations.Count);
+    RelInfo := Entity.GetRelations.FindByProperty('Redeclared');
+    AssertEquals('The latest declaration wins', TTestPerson, RelInfo.TargetClass);
+    AssertEquals('Latest declaration details', 'person_id', RelInfo.ForeignKey);
   finally
     Entity.Free;
   end;
@@ -600,6 +650,25 @@ begin
   except
     on E: EdOpf do
       AssertTrue('Expected the relations error', Pos('TdRelationalEntity', E.Message) > 0);
+  end;
+end;
+
+procedure TTestClassMetadata.TestConstructorRegisteredRelationsDoNotGrow;
+var
+  Entities: array[0..49] of TCtorEntity;
+  I: Integer;
+begin
+  // A legacy entity registering its relations in its constructor must not
+  // grow the shared class map on every construction
+  for I := 0 to High(Entities) do
+    Entities[I] := TCtorEntity.Create;
+  try
+    for I := 0 to High(Entities) do
+      AssertEquals('One set of declarations regardless of the instance count', 2,
+        Entities[I].GetRelations.Count);
+  finally
+    for I := 0 to High(Entities) do
+      Entities[I].Free;
   end;
 end;
 
