@@ -98,6 +98,10 @@ type
     function GetRelationValue(const APropertyName: string): TObject;
     function IsRelationLoaded(const APropertyName: string): Boolean;
     procedure MarkRelationLoaded(const APropertyName: string);
+    // Forgets a loaded relation: clears the loaded flag and frees the
+    // cached value (references to it obtained earlier become invalid),
+    // so the next LoadRelation / GetRelatedObject loads it again
+    procedure UnloadRelation(const APropertyName: string);
 
     // Convenience methods for configuring relations: they declare a
     // relation in the class' shared relation map and are normally called
@@ -355,6 +359,20 @@ procedure TdRelationalEntity.MarkRelationLoaded(const APropertyName: string);
 begin
   // Sorted + dupIgnore make the add itself idempotent
   FLoadedRelations.Add(APropertyName);
+end;
+
+procedure TdRelationalEntity.UnloadRelation(const APropertyName: string);
+var
+  Index: Integer;
+begin
+  Index := FLoadedRelations.IndexOf(APropertyName);
+  if Index >= 0 then
+    FLoadedRelations.Delete(Index);
+  // FRelationValues owns its objects: deleting the entry frees the
+  // cached value (a related entity or the to-many list)
+  Index := FRelationValues.IndexOf(APropertyName);
+  if Index >= 0 then
+    FRelationValues.Delete(Index);
 end;
 
 procedure TdRelationalEntity.RegisterRelation(AInfo: TdRelationInfo);

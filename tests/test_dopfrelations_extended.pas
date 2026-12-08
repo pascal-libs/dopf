@@ -122,6 +122,7 @@ type
     procedure TestLoadAllRelationsWithRealDB;
     procedure TestGetRelatedObjectWithRealDB;
     procedure TestGetRelatedObjectListWithRealDB;
+    procedure TestUnloadRelationReloadsFromDatabase;
     procedure TestSaveWithRelations;
     procedure TestDeleteWithCascade;
   end;
@@ -1120,6 +1121,59 @@ begin
     except
       on E: Exception do
         AssertTrue('Should handle database errors gracefully', True);
+    end;
+  finally
+    User.Free;
+    UserOpf.Free;
+  end;
+end;
+
+procedure TTestRelationalOpf.TestUnloadRelationReloadsFromDatabase;
+var
+  UserOpf: specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TTestUser>;
+  Query: TdSQLdbQuery;
+  User: TTestUser;
+  RelatedList: TObjectList;
+begin
+  UserOpf := specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TTestUser>.Create(FConnection, 'users');
+  User := TTestUser.Create;
+  try
+    User.Id := 1;
+
+    // The first access loads the two fixture posts and caches them
+    RelatedList := UserOpf.GetRelatedObjectList(User, 'Posts');
+    try
+      AssertEquals('Fixture posts loaded', 2, RelatedList.Count);
+      AssertTrue('Relation marked loaded', User.IsRelationLoaded('Posts'));
+    finally
+      RelatedList.Free;
+    end;
+
+    Query := TdSQLdbQuery.Create(FConnection);
+    try
+      Query.SQL.Text :=
+        'INSERT INTO posts (id, user_id, title, content) VALUES (9, 1, ''Late post'', ''Added later'')';
+      Query.Execute;
+    finally
+      Query.Free;
+    end;
+
+    // A loaded relation is not re-queried: the new row stays invisible
+    RelatedList := UserOpf.GetRelatedObjectList(User, 'Posts');
+    try
+      AssertEquals('Loaded relation is served from the cache', 2, RelatedList.Count);
+    finally
+      RelatedList.Free;
+    end;
+
+    // UnloadRelation drops the cache: the next access hits the database
+    User.UnloadRelation('Posts');
+    AssertFalse('Unloaded relation is not loaded anymore', User.IsRelationLoaded('Posts'));
+    RelatedList := UserOpf.GetRelatedObjectList(User, 'Posts');
+    try
+      AssertEquals('Unloaded relation is loaded again', 3, RelatedList.Count);
+    finally
+      RelatedList.Free;
     end;
   finally
     User.Free;

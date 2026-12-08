@@ -5,7 +5,8 @@ unit test_dOpfRelations;
 interface
 
 uses
-  fpcunit, testregistry, dOpfRelations, dOpf, dSqlBuilder, Classes, SysUtils, fgl
+  fpcunit, testregistry, dOpfRelations, dOpf, dSqlBuilder, Classes, SysUtils, fgl,
+  Contnrs
   ;
 
 type
@@ -101,6 +102,7 @@ type
     procedure TestClearRegistry;
     procedure TestMetadataRejectsNonRelationalClass;
     procedure TestConstructorRegisteredRelationsDoNotGrow;
+    procedure TestUnloadRelationResetsState;
   end;
 
   TTestRelationSelectBuilder = class(TTestCase)
@@ -669,6 +671,31 @@ begin
   finally
     for I := 0 to High(Entities) do
       Entities[I].Free;
+  end;
+end;
+
+procedure TTestClassMetadata.TestUnloadRelationResetsState;
+var
+  Person: TMetaPerson;
+  Orders: TObjectList;
+begin
+  Person := TMetaPerson.Create;
+  try
+    Orders := TObjectList.Create(True);
+    Person.SetRelationValue('Orders', Orders);
+    Person.MarkRelationLoaded('Orders');
+    AssertTrue('Loaded before the unload', Person.IsRelationLoaded('Orders'));
+    AssertSame('Cached before the unload', Orders, Person.GetRelationValue('Orders'));
+
+    Person.UnloadRelation('Orders');
+    AssertFalse('The loaded flag is cleared', Person.IsRelationLoaded('Orders'));
+    AssertNull('The cached value is dropped', Person.GetRelationValue('Orders'));
+
+    // unknown and already unloaded names are harmless
+    Person.UnloadRelation('Orders');
+    Person.UnloadRelation('Unknown');
+  finally
+    Person.Free;
   end;
 end;
 
