@@ -171,6 +171,14 @@ type
   TECompOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerComp>;
   TECompEntityOpf = specialize TdGRelationalEntityOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerComp>;
   TEPersonEntityOpf = specialize TdGRelationalEntityOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerPerson>;
+
+  { THookedPersonOpf - overrides the virtual GetFields hook the way a
+    real application would, to check the eager path keeps dispatching
+    through it }
+  THookedPersonOpf = class(TEPersonOpf)
+  public
+    procedure GetFields(AEntity: TObject); override;
+  end;
   { TTestEagerLoad }
   TTestEagerLoad = class(TTestCase)
   private
@@ -207,6 +215,7 @@ type
     procedure TestUnpublishedForeignKeyProjected;
     procedure TestSameValuedChildrenWithUnpublishedKey;
     procedure TestWrapperTableKeysReachEngine;
+    procedure TestParentHydrationThroughVirtualHook;
     procedure TestConditionAndParams;
     procedure TestWrapperForward;
     procedure TestRejections;
@@ -324,6 +333,13 @@ begin
 end;
 
 { TTestEagerLoad }
+
+procedure THookedPersonOpf.GetFields(AEntity: TObject);
+begin
+  inherited GetFields(AEntity);
+  if AEntity is TEagerPerson then
+    TEagerPerson(AEntity).Name := 'hooked:' + TEagerPerson(AEntity).Name;
+end;
 
 procedure TTestEagerLoad.CountQuery(const AType: TdLogType; const AMsg: string);
 begin
@@ -1048,6 +1064,31 @@ begin
     AssertEquals('second', Comps[1].Name);
   finally
     Comps.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestParentHydrationThroughVirtualHook;
+var
+  Opf: THookedPersonOpf;
+  Persons: THookedPersonOpf.TEntities;
+begin
+  // codex review round 6: an OPF subclass can override GetFields for
+  // custom hydration (List dispatches every row through it); the eager
+  // parents must go through the same virtual hook, not a direct fill
+  Exec('insert into epersons (id, name) values (1, ''alice'')');
+  Exec('insert into orders (id, personid) values (1, 1)');
+  Opf := THookedPersonOpf.Create(FConnection, 'epersons');
+  Persons := THookedPersonOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.LoadWith(Persons, ['Orders']));
+    AssertEquals(1, Persons.Count);
+    AssertEquals('parent hydrated through the overridden hook', 'hooked:alice',
+      Persons[0].Name);
+    AssertEquals('children keep their own fields', 1, OrdersOf(Persons[0]).Count);
+    AssertEquals(1, TEagerOrder(OrdersOf(Persons[0])[0]).Id);
+  finally
+    Persons.Free;
     Opf.Free;
   end;
 end;

@@ -1306,6 +1306,7 @@ var
   ChildKeyFields: array of TField;
   PkFields: array of TField;
   ParentResolved: TdFieldProps;
+  SavedResolved: TdFieldProps;
   ParentColumns: string;
   OrderColumns: string;
   Seen: TStringList;
@@ -1577,7 +1578,17 @@ begin
         begin
           Parent := T3.Create;
           try
-            dGetFields(Parent, FQuery.Fields, ParentResolved, FQuery.Nulls, FQuery.UseUtf8);
+            // Hydrate through the virtual GetFields like List does, so an
+            // OPF subclass override keeps working on eager parents; the
+            // resolved mapping is published to the hook the same way
+            // PopulateEntities publishes one
+            SavedResolved := FResolvedFields;
+            FResolvedFields := ParentResolved;
+            try
+              GetFields(Parent);
+            finally
+              FResolvedFields := SavedResolved;
+            end;
           except
             Parent.Free;
             raise;
