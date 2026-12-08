@@ -1316,7 +1316,6 @@ var
   Tuple: string;
   Column: string;
   Idx: Integer;
-  ParentIdx: Integer;
   I, J, R: Integer;
   RowHasNull: Boolean;
 
@@ -1400,6 +1399,12 @@ begin
     if Legs[I].Columns = '' then
       raise EdOpf.CreateFmt('Target entity "%s" of relation "%s" publishes no fields to select.',
         [Rels[I].TargetClass.ClassName, ARelationNames[I]]);
+    // The join key is a table column, not necessarily a published property
+    // of the target (the lazy path reads it from SELECT *): project it
+    // even when no property will receive it - the loader needs the aliased
+    // field to tell a child row from an empty join miss
+    if Pos(',' + LowerCase(Rels[I].ForeignKey) + ',', ',' + Legs[I].Columns + ',') = 0 then
+      Legs[I].Columns := Legs[I].Columns + ',' + LowerCase(Rels[I].ForeignKey);
   end;
 
   // Parent columns follow the List convention (the published properties of
@@ -1407,6 +1412,13 @@ begin
   // bring tables that may carry same-named columns. The relation SQL path
   // works without quoting, see TdRelationSelectBuilder
   TSelectBuilder.MakeFields(FTable, ParentColumns, True, '');
+  // The split reads every primary key column even when the table
+  // configuration filters it out of the projection (WatchedFields/
+  // IgnoredFields): the row identity outweighs what the fill hydrates,
+  // so the missing keys are added to the select list
+  for I := 0 to Pred(FTable.PrimaryKeys.Count) do
+    if Pos(',' + LowerCase(FTable.PrimaryKeys[I]) + ',', ',' + ParentColumns + ',') = 0 then
+      ParentColumns := ParentColumns + ',' + LowerCase(FTable.PrimaryKeys[I]);
   // Parents stream back in primary key order; every key column is
   // qualified with the table name because the child tables carry
   // same-named columns
@@ -1514,10 +1526,7 @@ begin
       if not RowHasNull then
       begin
         if Seen.Find(RowKey, Idx) then
-        begin
-          ParentIdx := Idx;
-          Parent := T3(Seen.Objects[Idx]);
-        end
+          Parent := T3(Seen.Objects[Idx])
         else
         begin
           Parent := T3.Create;
@@ -1528,7 +1537,7 @@ begin
             raise;
           end;
           AEntities.Add(Parent);
-          ParentIdx := Seen.AddObject(RowKey, Parent);
+          Seen.AddObject(RowKey, Parent);
           // HasMany parents own their list right away, so child rows can
           // append while streaming and parents without rows keep an empty
           // list instead of nil, like LoadRelation
@@ -1544,9 +1553,12 @@ begin
         // combination of one child per relation arrives as its own result
         // row - so a (relation, child values) pair already attached to
         // this parent is a Cartesian repeat, not another child: skip it.
-        // Target rows with identical projected values are
-        // indistinguishable in the result and load once, like a plain
-        // select would
+        // The set is keyed by the parent's framed key: the sorted Seen
+        // list shifts indexes when a later parent sorts before an earlier
+        // one (a string key 'abc' precedes 'b' in SQL but not in the
+        // length-prefixed encoding), so indexes are no identity. Target
+        // rows with identical projected values are indistinguishable in
+        // the result and load once, like a plain select would
         Rel := TdRelationalEntity(Parent);
         for R := 0 to High(Rels) do
           if not ChildKeyFields[R].IsNull then
@@ -1560,7 +1572,7 @@ begin
                 Column := FQuery.Fields[ChildFieldIdx[R][I]].AsString;
                 Tuple := Tuple + IntToStr(Length(Column)) + ':' + Column;
               end;
-            AttachKey := IntToStr(ParentIdx) + '|' + IntToStr(R) + '|' + Tuple;
+            AttachKey := RowKey + '|' + IntToStr(R) + '|' + Tuple;
             if Rels[R].RelationType = rtOneToMany then
             begin
               if AttachedKeys.Find(AttachKey, J) then

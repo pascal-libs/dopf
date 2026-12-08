@@ -144,6 +144,17 @@ type
     property CompId: string read FCompId write FCompId;
   end;
 
+  { TEagerLoose - publishes no key and no foreign key column: the join
+    must still project the FK and the child fill maps only the title }
+  TEagerLoose = class(TdRelationalEntity)
+  private
+    FTitle: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Title: string read FTitle write FTitle;
+  end;
+
   { Parameter source for the condition test }
   { TEagerNameParams }
   TEagerNameParams = class(TdObject)
@@ -159,7 +170,6 @@ type
   TEDocOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerDoc>;
   TECompOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerComp>;
   TEPersonEntityOpf = specialize TdGRelationalEntityOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerPerson>;
-
   { TTestEagerLoad }
   TTestEagerLoad = class(TTestCase)
   private
@@ -189,6 +199,9 @@ type
     procedure TestSelfReferentialHasMany;
     procedure TestStringKeysExact;
     procedure TestCompositeKeyNoDelimiterCollision;
+    procedure TestChildDedupStableAcrossParentInserts;
+    procedure TestParentKeyProjectDespiteIgnored;
+    procedure TestUnpublishedForeignKeyProjected;
     procedure TestConditionAndParams;
     procedure TestWrapperForward;
     procedure TestRejections;
@@ -222,6 +235,8 @@ begin
   HasOne('Profile', TEagerProfile, 'profiles', 'personid', 'id');
   // self-referential children: the target table is this entity's own table
   HasMany('Children', TEagerPerson, 'epersons', 'parentid', 'id');
+  // the target publishes neither its key nor the ownerid foreign key
+  HasMany('Loose', TEagerLoose, 'looses', 'ownerid', 'id');
 end;
 
 { TEagerOrder }
@@ -268,6 +283,8 @@ end;
 procedure TEagerDoc.ConfigureRelations({%H-}ARelations: TdRelationList);
 begin
   HasMany('Lines', TEagerLine, 'edocs_lines', 'docid', 'id');
+  // the target publishes only the title, not the docid foreign key
+  HasMany('Loose', TEagerLoose, 'edoc_looses', 'docid', 'id');
 end;
 
 { TEagerLine }
@@ -289,6 +306,13 @@ end;
 procedure TEagerCompItem.ConfigureRelations({%H-}ARelations: TdRelationList);
 begin
   // belongs-to side is not exercised in these tests
+end;
+
+{ TEagerLoose }
+
+procedure TEagerLoose.ConfigureRelations({%H-}ARelations: TdRelationList);
+begin
+  // reciprocal side is not exercised in these tests
 end;
 
 { TTestEagerLoad }
@@ -390,6 +414,8 @@ begin
   Exec('create table edocs_lines (id integer primary key, docid varchar(20))');
   Exec('create table compkeys (id varchar(30) not null, code varchar(30) not null, name varchar(100), primary key (id, code))');
   Exec('create table compitems (id integer primary key, compid varchar(30))');
+  Exec('create table looses (id integer primary key, ownerid integer, title varchar(100))');
+  Exec('create table edoc_looses (id integer primary key, docid varchar(20), title varchar(100))');
 
   // SQLdb auto-starts a transaction on the schema statements; close it so
   // every test starts with no active transaction.
@@ -794,6 +820,115 @@ begin
     AssertEquals('x', TEagerCompItem(Items[0]).CompId);
   finally
     Comps.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestChildDedupStableAcrossParentInserts;
+var
+  Opf: TEDocOpf;
+  Docs: TEDocOpf.TEntities;
+  Lower, Single: TEagerDoc;
+  Loose: TObjectList;
+begin
+  // codex review round 2: 'abc' precedes 'b' in the SQL order, but the
+  // length-prefixed key of 'b' sorts first, so the sorted Seen list
+  // shifts while streaming and an index-keyed attached-child set would
+  // let the second parent collide with the first one's keys. The set is
+  // keyed by the parent key itself; with the FK column and equal child
+  // titles the tuples would even match, so the key is what tells the
+  // parents apart
+  Exec('insert into edocs (id, title) values (''abc'', ''lower'')');
+  Exec('insert into edocs (id, title) values (''b'', ''single'')');
+  Exec('insert into edoc_looses (id, docid, title) values (1, ''abc'', ''same'')');
+  Exec('insert into edoc_looses (id, docid, title) values (2, ''b'', ''same'')');
+  Opf := TEDocOpf.Create(FConnection, 'edocs');
+  Docs := TEDocOpf.TEntities.Create;
+  try
+    StartCounting;
+    AssertTrue(Opf.LoadWith(Docs, ['Loose']));
+    AssertEquals('one query', 1, FQueries);
+    AssertEquals('both parents present', 2, Docs.Count);
+
+    Lower := FindDoc(Docs, 'abc');
+    Single := FindDoc(Docs, 'b');
+    AssertNotNull('the lower-case parent', Lower);
+    AssertNotNull('the single-letter parent', Single);
+
+    Loose := TObjectList(Lower.GetRelationValue('Loose'));
+    AssertNotNull('child of abc', Loose);
+    AssertEquals('kept despite the shifted insert', 1, Loose.Count);
+    AssertEquals('same', TEagerLoose(Loose[0]).Title);
+
+    Loose := TObjectList(Single.GetRelationValue('Loose'));
+    AssertNotNull('child of b', Loose);
+    AssertEquals('not swallowed as a duplicate of abc''s child', 1, Loose.Count);
+    AssertEquals('same', TEagerLoose(Loose[0]).Title);
+  finally
+    Docs.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestParentKeyProjectDespiteIgnored;
+var
+  Opf: TEPersonOpf;
+  Persons: TEPersonOpf.TEntities;
+begin
+  // codex review round 2: the table configuration can filter the primary
+  // key out of the projection (WatchedFields whitelist, IgnoredFields
+  // blacklist); the split still reads the key columns, so the loader adds
+  // the missing keys to the select list
+  Exec('insert into epersons (id, name) values (1, ''alice'')');
+  Exec('insert into epersons (id, name) values (2, ''bob'')');
+  Exec('insert into orders (id, personid) values (1, 1)');
+  Exec('insert into orders (id, personid) values (2, 2)');
+  Opf := TEPersonOpf.Create(FConnection, 'epersons');
+  Opf.Table.IgnoredFields.Add('id');
+  Persons := TEPersonOpf.TEntities.Create;
+  try
+    StartCounting;
+    AssertTrue(Opf.LoadWith(Persons, ['Orders']));
+    AssertEquals('one query', 1, FQueries);
+    AssertEquals('both parents deduplicated', 2, Persons.Count);
+    AssertEquals('the key still reaches the fill', 1, Persons[0].Id);
+    AssertEquals('own order', 1, OrdersOf(Persons[0]).Count);
+    AssertEquals(2, Persons[1].Id);
+    AssertEquals(1, OrdersOf(Persons[1]).Count);
+  finally
+    Persons.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestUnpublishedForeignKeyProjected;
+var
+  Opf: TEPersonOpf;
+  Persons: TEPersonOpf.TEntities;
+  Loose: TObjectList;
+begin
+  // codex review round 2: the relation's foreign key is a table column,
+  // not necessarily a published property of the target (TEagerLoose does
+  // not publish ownerid); the leg still projects it, the loader reads the
+  // aliased field to tell child rows from empty join misses
+  Exec('insert into epersons (id, name) values (1, ''alice'')');
+  Exec('insert into looses (id, ownerid, title) values (1, 1, ''a'')');
+  Exec('insert into looses (id, ownerid, title) values (2, 1, ''b'')');
+  Opf := TEPersonOpf.Create(FConnection, 'epersons');
+  Persons := TEPersonOpf.TEntities.Create;
+  try
+    StartCounting;
+    AssertTrue(Opf.LoadWith(Persons, ['Loose']));
+    AssertEquals('one query', 1, FQueries);
+    AssertEquals(1, Persons.Count);
+
+    Loose := TObjectList(Persons[0].GetRelationValue('Loose'));
+    AssertNotNull('children loaded', Loose);
+    AssertEquals(2, Loose.Count);
+    AssertEquals('a', TEagerLoose(Loose[0]).Title);
+    AssertEquals('b', TEagerLoose(Loose[1]).Title);
+  finally
+    Persons.Free;
     Opf.Free;
   end;
 end;
