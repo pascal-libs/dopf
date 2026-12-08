@@ -1299,6 +1299,7 @@ var
   Legs: array of TdEagerJoinLeg;
   TargetTableName: string;
   ChildResolved: array of TdFieldProps;
+  ChildFieldIdx: array of array of Integer;
   ChildKeyFields: array of TField;
   PkFields: array of TField;
   ParentResolved: TdFieldProps;
@@ -1306,12 +1307,16 @@ var
   OrderColumns: string;
   AliasPrefix: string;
   Seen: TStringList;
+  AttachedKeys: TStringList;
   Parent: T3;
   Rel: TdRelationalEntity;
   Child: TObject;
   RowKey: string;
+  AttachKey: string;
+  Tuple: string;
   Column: string;
   Idx: Integer;
+  ParentIdx: Integer;
   I, J, R: Integer;
   RowHasNull: Boolean;
 
@@ -1444,17 +1449,25 @@ begin
   end;
 
   SetLength(ChildResolved, Length(Rels));
+  SetLength(ChildFieldIdx, Length(Rels));
   SetLength(ChildKeyFields, Length(Rels));
   for R := 0 to High(Rels) do
   begin
     AliasPrefix := TdRelationSelectBuilder.EagerAlias(Rels[R].PropertyName) + '_';
     SetLength(ChildResolved[R], FQuery.Fields.Count);
+    SetLength(ChildFieldIdx[R], FQuery.Fields.Count);
+    J := 0;
     for I := 0 to Pred(FQuery.Fields.Count) do
       if SameText(Copy(FQuery.Fields[I].FieldName, 1, Length(AliasPrefix)), AliasPrefix) then
       begin
         Column := Copy(FQuery.Fields[I].FieldName, Length(AliasPrefix) + 1, MaxInt);
         ChildResolved[R][I] := GetPropInfo(PTypeInfo(Rels[R].TargetClass.ClassInfo), Column);
+        // the child's projected columns are its identity for the split
+        // (see the attach loop below)
+        ChildFieldIdx[R][J] := I;
+        Inc(J);
       end;
+    SetLength(ChildFieldIdx[R], J);
     ChildKeyFields[R] := FQuery.Fields.FindField(
       TdRelationSelectBuilder.EagerColumnAlias(Rels[R].PropertyName, Rels[R].ForeignKey));
     if ChildKeyFields[R] = nil then
@@ -1464,19 +1477,27 @@ begin
   end;
 
   Seen := TStringList.Create;
+  AttachedKeys := TStringList.Create;
   try
     // Parent keys compare exactly (SQLite TEXT, PostgreSQL, ...), like the
-    // List identity they replace
+    // List identity they replace; the same settings for the attached-child
+    // bookkeeping below
     Seen.CaseSensitive := True;
     Seen.Sorted := True;
     Seen.Duplicates := dupIgnore;
+    AttachedKeys.CaseSensitive := True;
+    AttachedKeys.Sorted := True;
+    AttachedKeys.Duplicates := dupIgnore;
     FQuery.First;
     while not FQuery.EOF do
     begin
       // The parent of the row, deduplicated by its primary key: the LEFT
       // JOIN repeats the parent columns once per child row. Rows with a
       // NULL key have no identity and are skipped (nothing to attach a
-      // child to, and they would duplicate on every child row)
+      // child to, and they would duplicate on every child row). Key
+      // components are length-prefixed, so the framing cannot be faked by
+      // a component holding the delimiter: the composite key ('a', 'b')
+      // and the single key 'a<delimiter>b' stay distinct
       RowKey := '';
       RowHasNull := False;
       for I := 0 to High(PkFields) do
@@ -1486,11 +1507,17 @@ begin
           Break;
         end
         else
-          RowKey := RowKey + PkFields[I].AsString + #1;
+        begin
+          Column := PkFields[I].AsString;
+          RowKey := RowKey + IntToStr(Length(Column)) + ':' + Column;
+        end;
       if not RowHasNull then
       begin
         if Seen.Find(RowKey, Idx) then
-          Parent := T3(Seen.Objects[Idx])
+        begin
+          ParentIdx := Idx;
+          Parent := T3(Seen.Objects[Idx]);
+        end
         else
         begin
           Parent := T3.Create;
@@ -1501,7 +1528,7 @@ begin
             raise;
           end;
           AEntities.Add(Parent);
-          Seen.AddObject(RowKey, Parent);
+          ParentIdx := Seen.AddObject(RowKey, Parent);
           // HasMany parents own their list right away, so child rows can
           // append while streaming and parents without rows keep an empty
           // list instead of nil, like LoadRelation
@@ -1512,11 +1539,34 @@ begin
         end;
 
         // The children of the row: the JOIN already paired them with this
-        // parent, no key matching is needed
+        // parent, no key matching is needed. With more than one relation
+        // the LEFT JOIN legs multiply the parent's rows - every
+        // combination of one child per relation arrives as its own result
+        // row - so a (relation, child values) pair already attached to
+        // this parent is a Cartesian repeat, not another child: skip it.
+        // Target rows with identical projected values are
+        // indistinguishable in the result and load once, like a plain
+        // select would
         Rel := TdRelationalEntity(Parent);
         for R := 0 to High(Rels) do
           if not ChildKeyFields[R].IsNull then
           begin
+            Tuple := '';
+            for I := 0 to High(ChildFieldIdx[R]) do
+              if FQuery.Fields[ChildFieldIdx[R][I]].IsNull then
+                Tuple := Tuple + 'N:'
+              else
+              begin
+                Column := FQuery.Fields[ChildFieldIdx[R][I]].AsString;
+                Tuple := Tuple + IntToStr(Length(Column)) + ':' + Column;
+              end;
+            AttachKey := IntToStr(ParentIdx) + '|' + IntToStr(R) + '|' + Tuple;
+            if Rels[R].RelationType = rtOneToMany then
+            begin
+              if AttachedKeys.Find(AttachKey, J) then
+                Continue; // Cartesian repeat of an already attached child
+              AttachedKeys.Add(AttachKey);
+            end;
             // TClass.Create static-binds TObject.Create (TObject.Create is
             // not virtual in FPC): called through the plain TClass it would
             // build raw TObject instances and the field fill would write
@@ -1554,6 +1604,7 @@ begin
       for R := 0 to High(Rels) do
         TdRelationalEntity(Seen.Objects[I]).MarkRelationLoaded(Rels[R].PropertyName);
   finally
+    AttachedKeys.Free;
     Seen.Free;
   end;
 end;
