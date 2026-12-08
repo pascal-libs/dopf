@@ -1308,9 +1308,10 @@ var
   ParentResolved: TdFieldProps;
   ParentColumns: string;
   OrderColumns: string;
-  AliasPrefix: string;
   Seen: TStringList;
   AttachedKeys: TStringList;
+  ExpectedAliases: array of string;
+  ExpectedColumns: array of string;
   Parent: T3;
   Rel: TdRelationalEntity;
   Child: TObject;
@@ -1318,8 +1319,9 @@ var
   AttachKey: string;
   Tuple: string;
   Column: string;
+  Rest: string;
   Idx: Integer;
-  I, J, R: Integer;
+  I, J, K, R: Integer;
   RowHasNull: Boolean;
 
   // Comma-separated list of AClass' published property names (the columns
@@ -1481,20 +1483,48 @@ begin
   SetLength(ChildKeyFields, Length(Rels));
   for R := 0 to High(Rels) do
   begin
-    AliasPrefix := TdRelationSelectBuilder.EagerAlias(Rels[R].PropertyName) + '_';
     SetLength(ChildResolved[R], FQuery.Fields.Count);
     SetLength(ChildFieldIdx[R], FQuery.Fields.Count);
+    // The select list is built from the legs, so the field names a
+    // relation emits are known exactly: match by the full alias. A
+    // prefix check would misfile a sibling relation whose name shares
+    // the prefix (d_Orders vs d_Orders_Archive), its values would bleed
+    // into this relation's child identity
+    SetLength(ExpectedAliases, 0);
+    SetLength(ExpectedColumns, 0);
+    Rest := Legs[R].Columns;
+    while Rest <> '' do
+    begin
+      J := Pos(',', Rest);
+      if J = 0 then
+      begin
+        Column := Rest;
+        Rest := '';
+      end
+      else
+      begin
+        Column := Copy(Rest, 1, Pred(J));
+        Delete(Rest, 1, J);
+      end;
+      Column := Trim(Column);
+      SetLength(ExpectedAliases, Length(ExpectedAliases) + 1);
+      SetLength(ExpectedColumns, Length(ExpectedColumns) + 1);
+      ExpectedAliases[High(ExpectedAliases)] :=
+        TdRelationSelectBuilder.EagerColumnAlias(Rels[R].PropertyName, Column);
+      ExpectedColumns[High(ExpectedColumns)] := Column;
+    end;
     J := 0;
     for I := 0 to Pred(FQuery.Fields.Count) do
-      if SameText(Copy(FQuery.Fields[I].FieldName, 1, Length(AliasPrefix)), AliasPrefix) then
-      begin
-        Column := Copy(FQuery.Fields[I].FieldName, Length(AliasPrefix) + 1, MaxInt);
-        ChildResolved[R][I] := GetPropInfo(PTypeInfo(Rels[R].TargetClass.ClassInfo), Column);
-        // the child's projected columns are its identity for the split
-        // (see the attach loop below)
-        ChildFieldIdx[R][J] := I;
-        Inc(J);
-      end;
+      for K := 0 to High(ExpectedAliases) do
+        if SameText(FQuery.Fields[I].FieldName, ExpectedAliases[K]) then
+        begin
+          Column := ExpectedColumns[K];
+          ChildResolved[R][I] := GetPropInfo(PTypeInfo(Rels[R].TargetClass.ClassInfo), Column);
+          // the child's projected columns are its identity for the split
+          // (see the attach loop below)
+          ChildFieldIdx[R][J] := I;
+          Inc(J);
+        end;
     SetLength(ChildFieldIdx[R], J);
     ChildKeyFields[R] := FQuery.Fields.FindField(
       TdRelationSelectBuilder.EagerColumnAlias(Rels[R].PropertyName, Rels[R].ForeignKey));

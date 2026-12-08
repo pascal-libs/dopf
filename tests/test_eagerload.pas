@@ -180,6 +180,7 @@ type
     procedure Exec(const ASql: string);
     procedure StartCounting;
     function OrdersOf(AEntity: TEagerPerson): TObjectList;
+    function OrdersArchiveOf(AEntity: TEagerPerson): TObjectList;
     function InvoicesOf(AEntity: TEagerPerson): TObjectList;
     function ProfileOf(AEntity: TEagerPerson): TEagerProfile;
     function ChildrenOf(AEntity: TEagerPerson): TObjectList;
@@ -194,6 +195,7 @@ type
     procedure TestEmptyParentsAndEmptyChildren;
     procedure TestTwoRelationsOneQuery;
     procedure TestTwoRelationsNoCartesianDuplicates;
+    procedure TestSharedPrefixAliasesStaySeparate;
     procedure TestOneToOneEager;
     procedure TestEagerMarksRelationsLoaded;
     procedure TestSelfReferentialHasMany;
@@ -232,6 +234,9 @@ uses
 procedure TEagerPerson.ConfigureRelations({%H-}ARelations: TdRelationList);
 begin
   HasMany('Orders', TEagerOrder, 'orders', 'personid', 'id');
+  // the name shares the d_Orders_ prefix of Orders: the child field
+  // matching must scope to the exact alias, not the prefix
+  HasMany('Orders_Archive', TEagerOrder, 'orders_archive', 'personid', 'id');
   HasMany('Invoices', TEagerInvoice, 'invoices', 'personid', 'id');
   HasOne('Profile', TEagerProfile, 'profiles', 'personid', 'id');
   // self-referential children: the target table is this entity's own table
@@ -355,6 +360,11 @@ begin
   Result := TObjectList(AEntity.GetRelationValue('Orders'));
 end;
 
+function TTestEagerLoad.OrdersArchiveOf(AEntity: TEagerPerson): TObjectList;
+begin
+  Result := TObjectList(AEntity.GetRelationValue('Orders_Archive'));
+end;
+
 function TTestEagerLoad.InvoicesOf(AEntity: TEagerPerson): TObjectList;
 begin
   Result := TObjectList(AEntity.GetRelationValue('Invoices'));
@@ -401,6 +411,7 @@ begin
 
   Exec('create table epersons (id integer primary key, name varchar(100), parentid integer)');
   Exec('create table orders (id integer primary key, personid integer, amount integer)');
+  Exec('create table orders_archive (id integer primary key, personid integer, amount integer)');
   Exec('create table invoices (id integer primary key, personid integer, invoicenumber varchar(100))');
   Exec('create table profiles (id integer primary key, personid integer, bio varchar(100))');
   Exec('create table members (id integer primary key, username varchar(100))');
@@ -620,6 +631,47 @@ begin
 
     AssertEquals('bob keeps one order', 1, OrdersOf(Persons[1]).Count);
     AssertEquals('bob has no invoices', 0, InvoicesOf(Persons[1]).Count);
+  finally
+    Persons.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestSharedPrefixAliasesStaySeparate;
+var
+  Opf: TEPersonOpf;
+  Persons: TEPersonOpf.TEntities;
+  Orders: TObjectList;
+begin
+  // codex review round 4: the d_Orders_ prefix of Orders also matches the
+  // d_Orders_Archive_* fields of Orders_Archive, so a prefix-based child
+  // match lets the archive leg bleed into the Orders identity tuple and
+  // the Cartesian rows attach the same order several times. The match is
+  // exact per relation, each leg keeps its own children
+  Exec('insert into epersons (id, name) values (1, ''alice'')');
+  Exec('insert into orders (id, personid, amount) values (1, 1, 10)');
+  Exec('insert into orders (id, personid, amount) values (2, 1, 20)');
+  Exec('insert into orders_archive (id, personid, amount) values (10, 1, 100)');
+  Exec('insert into orders_archive (id, personid, amount) values (11, 1, 110)');
+  Opf := TEPersonOpf.Create(FConnection, 'epersons');
+  Persons := TEPersonOpf.TEntities.Create;
+  try
+    StartCounting;
+    AssertTrue(Opf.LoadWith(Persons, ['Orders', 'Orders_Archive']));
+    AssertEquals('one query', 1, FQueries);
+    AssertEquals(1, Persons.Count);
+
+    Orders := OrdersOf(Persons[0]);
+    AssertEquals('orders attached once, not per archive row', 2, Orders.Count);
+    AssertEquals(1, TEagerOrder(Orders[0]).Id);
+    AssertEquals(2, TEagerOrder(Orders[1]).Id);
+    AssertEquals(10, TEagerOrder(Orders[0]).Amount);
+
+    Orders := OrdersArchiveOf(Persons[0]);
+    AssertEquals('archive orders attached once, not per order row', 2, Orders.Count);
+    AssertEquals(10, TEagerOrder(Orders[0]).Id);
+    AssertEquals(11, TEagerOrder(Orders[1]).Id);
+    AssertEquals(100, TEagerOrder(Orders[0]).Amount);
   finally
     Persons.Free;
     Opf.Free;
