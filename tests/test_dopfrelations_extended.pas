@@ -84,6 +84,14 @@ type
     property Avatar: string read FAvatar write FAvatar;
   end;
 
+  { TEdgeEntity - throwaway entity for the edge-case fixture: the
+    relation map is shared per class, so tests that clear or extend it
+    must not touch the metadata of the classes used by the other fixtures }
+  TEdgeEntity = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations({%H-}aRelations: TdRelationList); override;
+  end;
+
   { Test classes for complex scenarios }
   TTestComplexRelations = class(TTestCase)
   published
@@ -114,6 +122,7 @@ type
     procedure TestLoadAllRelationsWithRealDB;
     procedure TestGetRelatedObjectWithRealDB;
     procedure TestGetRelatedObjectListWithRealDB;
+    procedure TestUnloadRelationReloadsFromDatabase;
     procedure TestSaveWithRelations;
     procedure TestDeleteWithCascade;
   end;
@@ -200,6 +209,13 @@ end;
 procedure TTestProfile.ConfigureRelations(aRelations: TdRelationList);
 begin
   BelongsTo('User', TTestUser, 'users', 'id', 'user_id');
+end;
+
+{ TEdgeEntity }
+
+procedure TEdgeEntity.ConfigureRelations(aRelations: TdRelationList);
+begin
+  // no relations
 end;
 
 { TTestComplexRelations }
@@ -565,13 +581,15 @@ end;
 
 procedure TTestRelatedObjectHelper.TestSafeCastListSuccess;
 var
-  SourceList, CastedList: TObjectList;
+  SourceList: TObjectList;
+  CastedList: specialize TdGRelatedObjectHelper<TTestUser>.TTypedList;
   User1, User2: TTestUser;
 begin
   SourceList := TObjectList.Create(False);
   User1 := TTestUser.Create;
   User2 := TTestUser.Create;
   try
+    User1.Email := 'user1@example.com';
     SourceList.Add(User1);
     SourceList.Add(User2);
 
@@ -581,6 +599,9 @@ begin
       AssertEquals('Should have same count', 2, CastedList.Count);
       AssertSame('Should contain same objects', User1, CastedList[0]);
       AssertSame('Should contain same objects', User2, CastedList[1]);
+      // the typed view is a TFPGObjectList<TTestUser>: items are already
+      // of the target type, iteration needs no casts
+      AssertEquals('Should expose the typed items', 'user1@example.com', CastedList[0].Email);
     finally
       CastedList.Free;
     end;
@@ -593,7 +614,8 @@ end;
 
 procedure TTestRelatedObjectHelper.TestSafeCastListMixed;
 var
-  SourceList, CastedList: TObjectList;
+  SourceList: TObjectList;
+  CastedList: specialize TdGRelatedObjectHelper<TTestUser>.TTypedList;
   User: TTestUser;
   Post: TTestPost;
 begin
@@ -621,7 +643,8 @@ end;
 
 procedure TTestRelatedObjectHelper.TestSafeCastListEmpty;
 var
-  SourceList, CastedList: TObjectList;
+  SourceList: TObjectList;
+  CastedList: specialize TdGRelatedObjectHelper<TTestUser>.TTypedList;
 begin
   SourceList := TObjectList.Create(False);
   try
@@ -641,29 +664,29 @@ end;
 
 procedure TTestEdgeCases.TestEmptyRelationList;
 var
-  User: TTestUser;
+  Entity: TEdgeEntity;
   Relations: TdRelationList;
 begin
-  User := TTestUser.Create;
+  Entity := TEdgeEntity.Create;
   try
-    Relations := User.GetRelations;
-    Relations.Clear; // Remove all relations
+    Relations := Entity.GetRelations;
+    Relations.Clear; // Remove all relations (the class' shared map)
 
     AssertEquals('Should have no relations', 0, Relations.Count);
     AssertNull('Should not find any relation', Relations.FindByProperty('AnyRelation'));
   finally
-    User.Free;
+    Entity.Free;
   end;
 end;
 
 procedure TTestEdgeCases.TestDuplicateRelationNames;
 var
-  User: TTestUser;
+  Entity: TEdgeEntity;
   Relations: TdRelationList;
 begin
-  User := TTestUser.Create;
+  Entity := TEdgeEntity.Create;
   try
-    Relations := User.GetRelations;
+    Relations := Entity.GetRelations;
     Relations.Clear;
 
     // Add duplicate relation names (this shouldn't happen in practice)
@@ -676,43 +699,47 @@ begin
     AssertNotNull('Should find first Posts relation', Relations.FindByProperty('Posts'));
     AssertEquals('Should return first relation', TTestPost, Relations.FindByProperty('Posts').TargetClass);
   finally
-    User.Free;
+    Entity.Free;
   end;
 end;
 
 procedure TTestEdgeCases.TestNullForeignKeys;
 var
-  User: TTestUser;
+  Entity: TEdgeEntity;
   InvalidRelation: TdRelationInfo;
 begin
-  User := TTestUser.Create;
+  Entity := TEdgeEntity.Create;
   try
+    Entity.GetRelations.Clear;
+
     // Create relation with empty foreign key
     InvalidRelation := TdRelationInfo.Create('InvalidRelation', TTestPost, 'posts', rtOneToMany, '');
-    User.GetRelations.Add(InvalidRelation);
+    Entity.GetRelations.Add(InvalidRelation);
 
     AssertEquals('Should have empty foreign key', '', InvalidRelation.ForeignKey);
-    AssertNotNull('Should still find the relation', User.GetRelations.FindByProperty('InvalidRelation'));
+    AssertNotNull('Should still find the relation', Entity.GetRelations.FindByProperty('InvalidRelation'));
   finally
-    User.Free;
+    Entity.Free;
   end;
 end;
 
 procedure TTestEdgeCases.TestInvalidRelationConfiguration;
 var
-  User: TTestUser;
+  Entity: TEdgeEntity;
   InvalidRelation: TdRelationInfo;
 begin
-  User := TTestUser.Create;
+  Entity := TEdgeEntity.Create;
   try
+    Entity.GetRelations.Clear;
+
     // Create ManyToMany relation without mapping table
     InvalidRelation := TdRelationInfo.Create('InvalidManyToMany', TTestTag, 'tags', rtManyToMany, 'tag_id');
-    User.GetRelations.Add(InvalidRelation);
+    Entity.GetRelations.Add(InvalidRelation);
 
     AssertEquals('Should have empty mapping table', '', InvalidRelation.MappingTable);
     AssertEquals('Should still be ManyToMany type', Ord(rtManyToMany), Ord(InvalidRelation.RelationType));
   finally
-    User.Free;
+    Entity.Free;
   end;
 end;
 
@@ -751,17 +778,15 @@ end;
 procedure TTestRelationLoading.TestLazyLoadingBehavior;
 var
   User: TTestUser;
-  Relations: TdRelationList;
   PostsRelation: TdRelationInfo;
 begin
   User := TTestUser.Create;
   try
-    Relations := User.GetRelations;
-    PostsRelation := Relations.FindByProperty('Posts');
+    PostsRelation := User.GetRelations.FindByProperty('Posts');
 
     AssertNotNull('Should have Posts relation', PostsRelation);
     AssertEquals('Should be lazy by default', Ord(lsLazy), Ord(PostsRelation.LoadStrategy));
-    AssertFalse('Should not be loaded initially', PostsRelation.Loaded);
+    AssertFalse('Should not be loaded initially (per-instance state)', User.IsRelationLoaded('Posts'));
   finally
     User.Free;
   end;
@@ -813,23 +838,26 @@ end;
 
 procedure TTestRelationLoading.TestRelationReloading;
 var
-  User: TTestUser;
-  Relations: TdRelationList;
-  PostsRelation: TdRelationInfo;
+  User, User2: TTestUser;
 begin
   User := TTestUser.Create;
+  User2 := TTestUser.Create;
   try
-    Relations := User.GetRelations;
-    PostsRelation := Relations.FindByProperty('Posts');
+    // The loaded state is per instance: the relation map itself is shared
+    // class metadata and carries no loading flags anymore
+    AssertFalse('Should not be loaded initially', User.IsRelationLoaded('Posts'));
 
-    // Mark as loaded
-    PostsRelation.Loaded := True;
-    AssertTrue('Should be marked as loaded', PostsRelation.Loaded);
+    User.MarkRelationLoaded('Posts');
+    AssertTrue('Should be marked as loaded', User.IsRelationLoaded('Posts'));
 
-    // Reset loading status
-    PostsRelation.Loaded := False;
-    AssertFalse('Should be reset to not loaded', PostsRelation.Loaded);
+    AssertFalse('Another instance of the same class is not loaded',
+      User2.IsRelationLoaded('Posts'));
+
+    // marking again stays idempotent
+    User.MarkRelationLoaded('Posts');
+    AssertTrue('Should still be loaded', User.IsRelationLoaded('Posts'));
   finally
+    User2.Free;
     User.Free;
   end;
 end;
@@ -1093,6 +1121,59 @@ begin
     except
       on E: Exception do
         AssertTrue('Should handle database errors gracefully', True);
+    end;
+  finally
+    User.Free;
+    UserOpf.Free;
+  end;
+end;
+
+procedure TTestRelationalOpf.TestUnloadRelationReloadsFromDatabase;
+var
+  UserOpf: specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TTestUser>;
+  Query: TdSQLdbQuery;
+  User: TTestUser;
+  RelatedList: TObjectList;
+begin
+  UserOpf := specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TTestUser>.Create(FConnection, 'users');
+  User := TTestUser.Create;
+  try
+    User.Id := 1;
+
+    // The first access loads the two fixture posts and caches them
+    RelatedList := UserOpf.GetRelatedObjectList(User, 'Posts');
+    try
+      AssertEquals('Fixture posts loaded', 2, RelatedList.Count);
+      AssertTrue('Relation marked loaded', User.IsRelationLoaded('Posts'));
+    finally
+      RelatedList.Free;
+    end;
+
+    Query := TdSQLdbQuery.Create(FConnection);
+    try
+      Query.SQL.Text :=
+        'INSERT INTO posts (id, user_id, title, content) VALUES (9, 1, ''Late post'', ''Added later'')';
+      Query.Execute;
+    finally
+      Query.Free;
+    end;
+
+    // A loaded relation is not re-queried: the new row stays invisible
+    RelatedList := UserOpf.GetRelatedObjectList(User, 'Posts');
+    try
+      AssertEquals('Loaded relation is served from the cache', 2, RelatedList.Count);
+    finally
+      RelatedList.Free;
+    end;
+
+    // UnloadRelation drops the cache: the next access hits the database
+    User.UnloadRelation('Posts');
+    AssertFalse('Unloaded relation is not loaded anymore', User.IsRelationLoaded('Posts'));
+    RelatedList := UserOpf.GetRelatedObjectList(User, 'Posts');
+    try
+      AssertEquals('Unloaded relation is loaded again', 3, RelatedList.Count);
+    finally
+      RelatedList.Free;
     end;
   finally
     User.Free;

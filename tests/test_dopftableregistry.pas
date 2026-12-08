@@ -5,7 +5,8 @@ unit test_dOpfTableRegistry;
 interface
 
 uses
-  fpcunit, testregistry, dOpfTableRegistry, Classes, SysUtils;
+  fpcunit, testregistry, dOpfTableRegistry, Classes, SysUtils, test_clash_unit_a,
+  test_clash_unit_b;
 
 type
   // Test entities
@@ -41,6 +42,10 @@ type
     procedure TestFallbackToClassName;
     procedure TestDuplicateRegistration;
     procedure TestCaseInsensitiveClassName;
+    // Two classes of different units may share a short class name: the
+    // registry is keyed by the class itself, so each keeps its own table
+    procedure TestSameShortNameClassesKeepOwnTable;
+    procedure TestSameShortNameClassDoesNotBorrowTable;
   end;
 
   TTestTableRegistryEdgeCases = class(TTestCase)
@@ -190,6 +195,31 @@ begin
   AssertTrue('Should find class', FRegistry.HasClass(TTestEntity1));
   AssertEquals('Should return table name', 'case_test_table',
     FRegistry.GetTableForClass(TTestEntity1));
+end;
+
+procedure TTestTableRegistry.TestSameShortNameClassesKeepOwnTable;
+begin
+  FRegistry.RegisterClass(test_clash_unit_a.TClashEntity, 'table_a');
+  FRegistry.RegisterClass(test_clash_unit_b.TClashEntity, 'table_b');
+
+  AssertTrue('The first class is registered', FRegistry.HasClass(test_clash_unit_a.TClashEntity));
+  AssertTrue('The second class is registered', FRegistry.HasClass(test_clash_unit_b.TClashEntity));
+  AssertEquals('The first class keeps its own table', 'table_a',
+    FRegistry.GetTableForClass(test_clash_unit_a.TClashEntity));
+  AssertEquals('The second class keeps its own table', 'table_b',
+    FRegistry.GetTableForClass(test_clash_unit_b.TClashEntity));
+end;
+
+procedure TTestTableRegistry.TestSameShortNameClassDoesNotBorrowTable;
+begin
+  TdTableRegistry.RegisterTable(test_clash_unit_a.TClashEntity, 'table_a');
+
+  // Only the first class is registered: the second one, of the same short
+  // name, is not and falls back to its class name
+  AssertFalse('The second class is not registered',
+    TdTableRegistry.IsRegistered(test_clash_unit_b.TClashEntity));
+  AssertEquals('The second class falls back to its class name', 'clashentity',
+    TdTableRegistry.GetTableName(test_clash_unit_b.TClashEntity));
 end;
 
 { TTestTableRegistryEdgeCases }
