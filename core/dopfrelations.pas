@@ -1788,7 +1788,12 @@ function TdGRelationalEntityOpf.RelEngine: TEngine;
 begin
   // One engine per facade instead of a fresh OPF per call; rebuilt only
   // when the table is replaced (SetTable), because the per-call engines
-  // it replaces always picked up the current table name.
+  // it replaces always picked up the current table name. The rest of the
+  // facade's table configuration is copied over on every call: the
+  // callers configure the facade's table (primary keys, ignored and
+  // watched fields), and the loaders read them from the engine's own
+  // table object - LoadWith, for one, deduplicates the parent rows by
+  // the configured primary keys.
   if FRelEngine = nil then
     FRelEngine := TEngine.Create(Connection, Table.Name)
   else if FRelEngine.Table.Name <> Table.Name then
@@ -1796,6 +1801,9 @@ begin
     FRelEngine.Free;
     FRelEngine := TEngine.Create(Connection, Table.Name);
   end;
+  FRelEngine.Table.PrimaryKeys.Assign(Table.PrimaryKeys);
+  FRelEngine.Table.IgnoredFields.Assign(Table.IgnoredFields);
+  FRelEngine.Table.WatchedFields.Assign(Table.WatchedFields);
   Result := FRelEngine;
 end;
 

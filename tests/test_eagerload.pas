@@ -169,6 +169,7 @@ type
   TEMemberOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerMember>;
   TEDocOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerDoc>;
   TECompOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerComp>;
+  TECompEntityOpf = specialize TdGRelationalEntityOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerComp>;
   TEPersonEntityOpf = specialize TdGRelationalEntityOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerPerson>;
   { TTestEagerLoad }
   TTestEagerLoad = class(TTestCase)
@@ -205,6 +206,7 @@ type
     procedure TestParentKeyProjectDespiteIgnored;
     procedure TestUnpublishedForeignKeyProjected;
     procedure TestSameValuedChildrenWithUnpublishedKey;
+    procedure TestWrapperTableKeysReachEngine;
     procedure TestConditionAndParams;
     procedure TestWrapperForward;
     procedure TestRejections;
@@ -1015,6 +1017,37 @@ begin
     AssertEquals('same', TEagerLoose(Loose[1]).Title);
   finally
     Persons.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestWrapperTableKeysReachEngine;
+var
+  Opf: TECompEntityOpf;
+  Comps: TECompEntityOpf.TEntities;
+begin
+  // codex review round 5: the wrapper forwards to a shared engine whose
+  // table configuration is its own; the keys configured on the wrapper
+  // must reach the engine, or the split deduplicates by the default id -
+  // here that would merge the two rows the composite key keeps apart
+  Exec('insert into compkeys (id, code, name) values (''x'', ''a'', ''first'')');
+  Exec('insert into compkeys (id, code, name) values (''x'', ''b'', ''second'')');
+  Exec('insert into compitems (id, compid) values (1, ''x'')');
+  Exec('insert into compitems (id, compid) values (2, ''x'')');
+  Opf := TECompEntityOpf.Create(FConnection, 'compkeys');
+  Opf.Table.PrimaryKeys.Clear;
+  Opf.Table.PrimaryKeys.Add('id');
+  Opf.Table.PrimaryKeys.Add('code');
+  Comps := TECompEntityOpf.TEntities.Create;
+  try
+    StartCounting;
+    AssertTrue(Opf.LoadWith(Comps, ['Items']));
+    AssertEquals('one query', 1, FQueries);
+    AssertEquals('the composite key keeps both rows apart', 2, Comps.Count);
+    AssertEquals('parents in key order', 'first', Comps[0].Name);
+    AssertEquals('second', Comps[1].Name);
+  finally
+    Comps.Free;
     Opf.Free;
   end;
 end;
