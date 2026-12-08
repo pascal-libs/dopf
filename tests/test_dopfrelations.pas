@@ -5,8 +5,8 @@ unit test_dOpfRelations;
 interface
 
 uses
-  fpcunit, testregistry, dOpfRelations, dOpf, dSqlBuilder, Classes, SysUtils, fgl,
-  Contnrs, test_clash_unit_a, test_clash_unit_b
+  fpcunit, testregistry, dOpfRelations, dOpf, dOpfTableRegistry, dSqlBuilder, Classes, SysUtils,
+  fgl, Contnrs, test_clash_unit_a, test_clash_unit_b
   ;
 
 type
@@ -160,6 +160,7 @@ type
     procedure TestClearRegistry;
     procedure TestMetadataRejectsNonRelationalClass;
     procedure TestSameShortNameClassesKeepOwnMetadata;
+    procedure TestSameShortNameClassesKeepOwnTableName;
     procedure TestCircularRecipeDependencyIsReported;
     procedure TestConcurrentFirstAccessBuildsOnce;
     procedure TestConstructorRegisteredRelationsDoNotGrow;
@@ -889,6 +890,22 @@ begin
   finally
     EntityB.Free;
     EntityA.Free;
+  end;
+end;
+
+procedure TTestClassMetadata.TestSameShortNameClassesKeepOwnTableName;
+begin
+  // The table name of the metadata is resolved per class as well: two
+  // classes of one short name registered with different tables keep them
+  RegisterEntityTable(test_clash_unit_a.TClashEntity, 'clash_a_table');
+  RegisterEntityTable(test_clash_unit_b.TClashEntity, 'clash_b_table');
+  try
+    AssertEquals('The first class'' metadata names its own table', 'clash_a_table',
+      TdMetadataRegistry.MetadataFor(test_clash_unit_a.TClashEntity).TableName);
+    AssertEquals('The second class'' metadata names its own table', 'clash_b_table',
+      TdMetadataRegistry.MetadataFor(test_clash_unit_b.TClashEntity).TableName);
+  finally
+    TdTableRegistry.ClearRegistry;
   end;
 end;
 

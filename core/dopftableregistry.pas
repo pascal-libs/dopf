@@ -12,12 +12,17 @@ uses
   dClasses, Classes, SysUtils;
 
 type
-  { TdTableRegistry - the register of correspondence of classes and tables }
+  { TdTableRegistry - the register of correspondence of classes and tables.
+    Registrations are keyed by the class itself: two classes of different
+    units may share a short class name, each keeps its own table. }
   TdTableRegistry = class(TdObject)
   private
-    FRegistry: TStringList;
+    FClasses: TList;         // the registered classes, by identity
+    FTableNames: TStrings;   // the table name of FClasses[I]
     class var FInstance: TdTableRegistry;
     procedure Clear;
+    // Position of AClass among the registered classes, -1 when absent
+    function IndexOfClass(AClass: TClass): Integer;
   public
     constructor Create;
     destructor Destroy; override;
@@ -50,14 +55,14 @@ end;
 constructor TdTableRegistry.Create;
 begin
   inherited Create;
-  FRegistry := TStringList.Create;
-  FRegistry.Sorted := True;
-  FRegistry.Duplicates := dupIgnore;
+  FClasses := TList.Create;
+  FTableNames := TStringList.Create;
 end;
 
 destructor TdTableRegistry.Destroy;
 begin
-  FRegistry.Free;
+  FTableNames.Free;
+  FClasses.Free;
   inherited Destroy;
 end;
 
@@ -93,30 +98,39 @@ begin
   Instance.Clear;
 end;
 
+function TdTableRegistry.IndexOfClass(AClass: TClass): Integer;
+begin
+  Result := FClasses.IndexOf(Pointer(AClass));
+end;
+
 procedure TdTableRegistry.RegisterClass(aClass: TClass; const aTableName: string);
 var
   aIndex: Integer;
 begin
-  aIndex := FRegistry.IndexOfName(AClass.ClassName);
-  if aIndex >= 0 then
-    FRegistry.Delete(aIndex);
-  FRegistry.Values[AClass.ClassName] := ATableName;
+  aIndex := IndexOfClass(aClass);
+  if aIndex < 0 then
+  begin
+    FClasses.Add(Pointer(aClass));
+    FTableNames.Add(aTableName); // an empty name is a registration as well
+  end
+  else
+    FTableNames[aIndex] := aTableName;
 end;
 
 function TdTableRegistry.GetTableForClass(AClass: TClass): string;
 var
   Index: Integer;
 begin
-  Index := FRegistry.IndexOfName(AClass.ClassName);
+  Index := IndexOfClass(AClass);
   if Index >= 0 then
-    Result := FRegistry.ValueFromIndex[Index]
+    Result := FTableNames[Index]
   else
     Result := '';
 end;
 
 function TdTableRegistry.HasClass(AClass: TClass): Boolean;
 begin
-  Result := FRegistry.IndexOfName(AClass.ClassName) >= 0;
+  Result := IndexOfClass(AClass) >= 0;
 end;
 
 { Global functions for convenience }
