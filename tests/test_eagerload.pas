@@ -202,6 +202,7 @@ type
     procedure TestChildDedupStableAcrossParentInserts;
     procedure TestParentKeyProjectDespiteIgnored;
     procedure TestUnpublishedForeignKeyProjected;
+    procedure TestSameValuedChildrenWithUnpublishedKey;
     procedure TestConditionAndParams;
     procedure TestWrapperForward;
     procedure TestRejections;
@@ -927,6 +928,39 @@ begin
     AssertEquals(2, Loose.Count);
     AssertEquals('a', TEagerLoose(Loose[0]).Title);
     AssertEquals('b', TEagerLoose(Loose[1]).Title);
+  finally
+    Persons.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestSameValuedChildrenWithUnpublishedKey;
+var
+  Opf: TEPersonOpf;
+  Persons: TEPersonOpf.TEntities;
+  Loose: TObjectList;
+begin
+  // codex review round 3: TEagerLoose publishes neither its id nor the
+  // ownerid foreign key, so two rows that differ only in the database id
+  // project the same values; the target's key columns are projected from
+  // the class metadata and keep the children apart, like the lazy load
+  // would return both
+  Exec('insert into epersons (id, name) values (1, ''alice'')');
+  Exec('insert into looses (id, ownerid, title) values (1, 1, ''same'')');
+  Exec('insert into looses (id, ownerid, title) values (2, 1, ''same'')');
+  Opf := TEPersonOpf.Create(FConnection, 'epersons');
+  Persons := TEPersonOpf.TEntities.Create;
+  try
+    StartCounting;
+    AssertTrue(Opf.LoadWith(Persons, ['Loose']));
+    AssertEquals('one query', 1, FQueries);
+    AssertEquals(1, Persons.Count);
+
+    Loose := TObjectList(Persons[0].GetRelationValue('Loose'));
+    AssertNotNull('children loaded', Loose);
+    AssertEquals('both same-valued rows loaded', 2, Loose.Count);
+    AssertEquals('same', TEagerLoose(Loose[0]).Title);
+    AssertEquals('same', TEagerLoose(Loose[1]).Title);
   finally
     Persons.Free;
     Opf.Free;

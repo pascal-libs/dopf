@@ -270,7 +270,9 @@ type
     // Only HasMany (rtOneToMany) and HasOne (rtOneToOne) relations are
     // supported: BelongsTo/BelongsToMany have no single-join shape - load
     // them with LoadRelationForList. The entity class must inherit
-    // TdRelationalEntity, the relations come from its class metadata.
+    // TdRelationalEntity, the relations come from its class metadata; a
+    // relational target also projects its configured key columns so the
+    // split can tell same-valued rows apart (a plain target does not).
     // Children load shallow (their own relations stay unloaded); the
     // parents' requested relations are marked loaded, so a later
     // LoadRelation does not re-query. Child order within a relation is
@@ -1298,6 +1300,7 @@ var
   Rels: array of TdRelationInfo;
   Legs: array of TdEagerJoinLeg;
   TargetTableName: string;
+  TargetKeys: TStrings;
   ChildResolved: array of TdFieldProps;
   ChildFieldIdx: array of array of Integer;
   ChildKeyFields: array of TField;
@@ -1405,6 +1408,19 @@ begin
     // field to tell a child row from an empty join miss
     if Pos(',' + LowerCase(Rels[I].ForeignKey) + ',', ',' + Legs[I].Columns + ',') = 0 then
       Legs[I].Columns := Legs[I].Columns + ',' + LowerCase(Rels[I].ForeignKey);
+    // The child identity of the split needs the target's database key
+    // columns: two target rows that agree on every published value (the
+    // target does not even publish its key) must not collapse into one
+    // attached child. A relational target takes its key columns from the
+    // class metadata; a plain target has none to project, its rows are
+    // told apart by the projected values only
+    if Rels[I].TargetClass.InheritsFrom(TdRelationalEntity) then
+    begin
+      TargetKeys := TdMetadataRegistry.MetadataFor(Rels[I].TargetClass).PrimaryKeys;
+      for J := 0 to Pred(TargetKeys.Count) do
+        if Pos(',' + LowerCase(TargetKeys[J]) + ',', ',' + Legs[I].Columns + ',') = 0 then
+          Legs[I].Columns := Legs[I].Columns + ',' + LowerCase(TargetKeys[J]);
+    end;
   end;
 
   // Parent columns follow the List convention (the published properties of
@@ -1556,9 +1572,11 @@ begin
         // The set is keyed by the parent's framed key: the sorted Seen
         // list shifts indexes when a later parent sorts before an earlier
         // one (a string key 'abc' precedes 'b' in SQL but not in the
-        // length-prefixed encoding), so indexes are no identity. Target
-        // rows with identical projected values are indistinguishable in
-        // the result and load once, like a plain select would
+        // length-prefixed encoding), so indexes are no identity. The
+        // child tuple includes the target's key columns (projected for
+        // relational targets above), so distinct target rows are told
+        // apart even when their published values coincide; a plain
+        // target's rows are told apart by the projected values only
         Rel := TdRelationalEntity(Parent);
         for R := 0 to High(Rels) do
           if not ChildKeyFields[R].IsNull then
