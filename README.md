@@ -172,6 +172,48 @@ end.
  
 ```
 
+## Eager loading (JOIN)
+
+`LoadWith` on the relational OPF loads a list of parents together with their
+HasMany and HasOne relations in ONE query: every requested relation adds a
+LEFT JOIN leg to the parent select, and its columns come back aliased under
+the relation name (`d_Orders_id`, ...). Parents are created by the call
+(deduplicated by the primary key, ordered by it) and appended to the list
+like `List` does.
+
+```pascal
+persons := TPersonOpf.TEntities.Create;
+opf.LoadWith(persons, ['Orders']);
+// one query brings the persons and their orders; every person's Orders
+// list is filled, an empty list for a person without orders - never nil
+```
+
+An optional condition filters the parent rows; its parameter values come
+from an object. Qualify parent columns with the table name when a joined
+child table carries a same-named column:
+
+```pascal
+params.Name := 'Waldir%';
+opf.LoadWith(persons, ['Orders'], params, 'person.name like :name');
+```
+
+Semantics and limits:
+
+- Only HasMany (one-to-many) and HasOne (one-to-one) relations are eager
+  joined. BelongsTo and BelongsToMany have no single-join shape - load
+  them with `LoadRelationForList`, the one-query `WHERE ... IN (...)`
+  batch loader.
+- `LoadWith` reads the relations from the class' shared metadata, so the
+  entity class must inherit `TdRelationalEntity`.
+- Children load shallow: their own relations stay unloaded. The order of
+  children within a relation is not guaranteed (one ORDER BY cannot sort
+  every relation at once); parents stream back in primary key order.
+- The requested relations are marked loaded, so later `LoadRelation`
+  calls for these parents do not re-query.
+- A HasOne with several matching target rows loads the first one only,
+  like a per-entity `LoadRelation` does; a HasOne without a matching row
+  keeps its value unset.
+
 ## Transactions
 
 All queries of a connector share a single transaction, and with FPC SQLdb it
