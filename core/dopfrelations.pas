@@ -108,14 +108,14 @@ type
     procedure UnloadRelation(const APropertyName: string);
 
     // Convenience methods for configuring relations: they declare a
-    // relation in the class' shared relation map and are normally called
-    // from ConfigureRelations. A relation name is unique per class:
-    // inside ConfigureRelations the latest declaration of a name wins.
-    // Once the class metadata is built, repeating the same declaration
-    // changes nothing (an entity may declare its relations in its
-    // constructor), and declaring a DIFFERENT relation under an existing
-    // name raises EdOpf: loaders hold the published declaration, so it
-    // is never replaced.
+    // relation in the class' shared relation map and belong in
+    // ConfigureRelations. A relation name is unique per class: the
+    // latest declaration of a name wins. Once the class metadata is
+    // built its map is final - loaders read it without a lock - so a
+    // declaration made afterwards only goes through as a no-op when it
+    // repeats the published one (an entity may declare its relations in
+    // its constructor); a new name, or a different relation under an
+    // existing one, raises EdOpf.
     //
     // HasOne/HasMany: AForeignKey names the column of the TARGET table
     // that holds the owner key (orders.person_id), ALocalKey names the key
@@ -446,31 +446,41 @@ procedure TdRelationalEntity.RegisterRelation(AInfo: TdRelationInfo);
 var
   Relations: TdRelationList;
   Existing: TdRelationInfo;
+  Same: Boolean;
   Name: string;
 begin
   Relations := GetRelations;
-  Existing := Relations.FindByProperty(AInfo.PropertyName);
-  if Existing = nil then
-    Relations.Add(AInfo)
-  // Inside the build the list is still private to the recipe, so the
-  // latest declaration of a name replaces the earlier one
-  else if TdMetadataRegistry.BuildingListFor(ClassType) <> nil then
-    Relations[Relations.IndexOf(Existing)] := AInfo // frees the replaced one
-  // The published map is read without a lock by loaders that keep the
-  // TdRelationInfo they found, so it is never modified after the build:
-  // a declaration repeated after the build (an entity declaring its
-  // relations in its constructor does so on every instance) is dropped
-  // when it matches the published one, and refused when it differs
-  else if Existing.IsSameDeclaration(AInfo) then
-    AInfo.Free
-  else
+  // Inside the build the list is still private to the recipe: a new name
+  // is declared, and the latest declaration of a name replaces the
+  // earlier one
+  if TdMetadataRegistry.BuildingListFor(ClassType) <> nil then
   begin
-    Name := AInfo.PropertyName;
-    AInfo.Free;
+    Existing := Relations.FindByProperty(AInfo.PropertyName);
+    if Existing = nil then
+      Relations.Add(AInfo)
+    else
+      Relations[Relations.IndexOf(Existing)] := AInfo; // frees the replaced one
+    Exit;
+  end;
+
+  // The published map is read without a lock by loaders - enumerating it,
+  // or keeping the TdRelationInfo they found - so it is never changed
+  // after the build. A declaration repeated afterwards (an entity
+  // declaring its relations in its constructor does so on every instance)
+  // is a no-op when it matches the published one; anything else is
+  // refused, be it a new name or a different relation under a known one
+  Existing := Relations.FindByProperty(AInfo.PropertyName);
+  Same := (Existing <> nil) and Existing.IsSameDeclaration(AInfo);
+  Name := AInfo.PropertyName;
+  AInfo.Free;
+  if Existing = nil then
+    raise EdOpf.CreateFmt(
+      'Relation "%s" is not declared by ConfigureRelations of class "%s": relations are class metadata and cannot be added afterwards.',
+      [Name, ClassType.ClassName]);
+  if not Same then
     raise EdOpf.CreateFmt(
       'Relation "%s" of class "%s" is already declared: relation metadata is built once per class, a different relation cannot be registered afterwards.',
       [Name, ClassType.ClassName]);
-  end;
 end;
 
 procedure TdRelationalEntity.SetRelationValue(const APropertyName: string; AValue: TObject);

@@ -37,10 +37,22 @@ type
     property Amount: Double read FAmount write FAmount;
   end;
 
-  { TSetupEntity - throwaway entity with no configured relations: the
-    fixture that mutates the class relation map at runtime must not
-    pollute the (shared, per-class) metadata of the other fixtures }
+  { TSetupEntity - declares no relation: the fixture for declarations
+    attempted after the class metadata was built }
   TSetupEntity = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  end;
+
+  { TRecipeEntity - exercises the four setup methods from its recipe }
+  TRecipeEntity = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  end;
+
+  { TStableEntity - declares one relation in its recipe, to be repeated
+    and contradicted after the build }
+  TStableEntity = class(TdRelationalEntity)
   public
     procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
   end;
@@ -131,6 +143,7 @@ type
     procedure TestRelationValueStorage;
     procedure TestRelationRedeclaredInRecipeReplaces;
     procedure TestRelationRedeclaredAfterBuild;
+    procedure TestRelationDeclaredAfterBuildIsRejected;
   end;
 
   { TTestClassMetadata - per-class metadata registry (stage 10): metadata
@@ -205,6 +218,23 @@ end;
 procedure TSetupEntity.ConfigureRelations(ARelations: TdRelationList);
 begin
   // no relations
+end;
+
+{ TRecipeEntity }
+
+procedure TRecipeEntity.ConfigureRelations(ARelations: TdRelationList);
+begin
+  HasOne('Profile', TTestPerson, 'persons', 'person_id');
+  HasMany('Orders', TTestOrder, 'orders', 'person_id');
+  BelongsTo('Company', TTestPerson, 'persons', 'id', 'company_id');
+  BelongsToMany('Tags', TTestOrder, 'tags', 'person_tags', 'tag_id', 'person_id');
+end;
+
+{ TStableEntity }
+
+procedure TStableEntity.ConfigureRelations(ARelations: TdRelationList);
+begin
+  HasMany('Stable', TTestOrder, 'orders', 'owner_id');
 end;
 
 { TDualEntity }
@@ -421,45 +451,44 @@ end;
 
 procedure TTestRelationalEntity.TestRelationSetupMethods;
 var
-  Entity, Entity2: TSetupEntity;
+  Entity, Entity2: TRecipeEntity;
   Relations: TdRelationList;
   RelInfo: TdRelationInfo;
 begin
-  // The setup methods register relations in the class' SHARED relation
-  // map, so they run against a throwaway entity class instead of
-  // polluting the metadata used by the other fixtures
-  Entity := TSetupEntity.Create;
+  // The setup methods declare relations of the class' SHARED map, so they
+  // are exercised from the recipe of a class of their own
+  Entity := TRecipeEntity.Create;
   try
     Relations := Entity.GetRelations;
-    AssertEquals('Fresh class has no relations', 0, Relations.Count);
+    AssertEquals('Every setup method declared its relation', 4, Relations.Count);
 
-    // Test HasOne
-    Entity.HasOne('Profile', TTestPerson, 'persons', 'person_id');
-    AssertEquals('Should have one relation after HasOne', 1, Relations.Count);
+    // HasOne
     RelInfo := Relations[0];
+    AssertEquals('HasOne relation name', 'Profile', RelInfo.PropertyName);
     AssertEquals('HasOne relation type', Ord(rtOneToOne), Ord(RelInfo.RelationType));
 
-    // Test HasMany
-    Entity.HasMany('Orders', TTestOrder, 'orders', 'person_id');
-    AssertEquals('Should have two relations after HasMany', 2, Relations.Count);
+    // HasMany
     RelInfo := Relations[1];
+    AssertEquals('HasMany relation name', 'Orders', RelInfo.PropertyName);
     AssertEquals('HasMany relation type', Ord(rtOneToMany), Ord(RelInfo.RelationType));
+    AssertEquals('HasMany target class', TTestOrder, RelInfo.TargetClass);
 
-    // Test BelongsTo
-    Entity.BelongsTo('Company', TTestPerson, 'persons', 'company_id');
-    AssertEquals('Should have three relations after BelongsTo', 3, Relations.Count);
+    // BelongsTo
     RelInfo := Relations[2];
+    AssertEquals('BelongsTo relation name', 'Company', RelInfo.PropertyName);
     AssertEquals('BelongsTo relation type', Ord(rtManyToOne), Ord(RelInfo.RelationType));
+    // BelongsTo: the foreign key names the TARGET key column, the local
+    // key the property of this entity holding the reference
+    AssertEquals('BelongsTo foreign key', 'id', RelInfo.ForeignKey);
+    AssertEquals('BelongsTo local key', 'company_id', RelInfo.LocalKey);
 
-    // Test BelongsToMany
-    Entity.BelongsToMany('Tags', TTestOrder, 'tags', 'person_tags', 'tag_id', 'person_id');
-    AssertEquals('Should have four relations after BelongsToMany', 4, Relations.Count);
+    // BelongsToMany
     RelInfo := Relations[3];
     AssertEquals('BelongsToMany relation type', Ord(rtManyToMany), Ord(RelInfo.RelationType));
     AssertEquals('Mapping table', 'person_tags', RelInfo.MappingTable);
 
     // The map is class metadata: a second instance sees the same list
-    Entity2 := TSetupEntity.Create;
+    Entity2 := TRecipeEntity.Create;
     try
       AssertSame('Relation map is shared by the class', Relations, Entity2.GetRelations);
     finally
@@ -491,21 +520,18 @@ end;
 
 procedure TTestRelationalEntity.TestRelationRedeclaredAfterBuild;
 var
-  Entity: TSetupEntity;
-  Before: Integer;
+  Entity: TStableEntity;
   Published: TdRelationInfo;
 begin
-  Entity := TSetupEntity.Create;
+  Entity := TStableEntity.Create;
   try
-    Entity.HasMany('Stable', TTestOrder, 'orders', 'owner_id');
-    Before := Entity.GetRelations.Count;
     Published := Entity.GetRelations.FindByProperty('Stable');
-    AssertNotNull('Declared once', Published);
+    AssertNotNull('Declared by the recipe', Published);
 
     // The published map is never modified: repeating the declaration is a
     // no-op that keeps the very same TdRelationInfo (loaders may hold it)
     Entity.HasMany('Stable', TTestOrder, 'orders', 'owner_id');
-    AssertEquals('A repeated declaration does not grow the map', Before, Entity.GetRelations.Count);
+    AssertEquals('A repeated declaration does not grow the map', 1, Entity.GetRelations.Count);
     AssertSame('The published declaration stays in place', Published,
       Entity.GetRelations.FindByProperty('Stable'));
 
@@ -515,11 +541,35 @@ begin
       Fail('A different relation under an existing name must be refused');
     except
       on E: EdOpf do
-        AssertTrue('Expected the already-declared error', Pos('already declared', E.Message) > 0);
+        AssertTrue('Expected the already-declared error, got: ' + E.Message,
+          Pos('already declared', E.Message) > 0);
     end;
-    AssertEquals('The refused declaration changes nothing', Before, Entity.GetRelations.Count);
+    AssertEquals('The refused declaration changes nothing', 1, Entity.GetRelations.Count);
     AssertSame('The published declaration survives the refusal', Published,
       Entity.GetRelations.FindByProperty('Stable'));
+  finally
+    Entity.Free;
+  end;
+end;
+
+procedure TTestRelationalEntity.TestRelationDeclaredAfterBuildIsRejected;
+var
+  Entity: TSetupEntity;
+begin
+  Entity := TSetupEntity.Create;
+  try
+    // Once the class metadata is built its map is final: loaders enumerate
+    // it without a lock, so a new relation cannot be appended afterwards
+    try
+      Entity.HasMany('Late', TTestOrder, 'orders', 'owner_id');
+      Fail('A relation declared after the class metadata was built must be refused');
+    except
+      on E: EdOpf do
+        AssertTrue('Expected the not-declared error, got: ' + E.Message,
+          Pos('not declared by ConfigureRelations', E.Message) > 0);
+    end;
+    AssertEquals('The refused declaration is not added', 0, Entity.GetRelations.Count);
+    AssertNull('The refused relation is unknown', Entity.GetRelations.FindByProperty('Late'));
   finally
     Entity.Free;
   end;
