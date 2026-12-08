@@ -117,6 +117,33 @@ type
     property DocId: string read FDocId write FDocId;
   end;
 
+  { TEagerComp - parent with a composite primary key (id + code configured
+    on the OPF table), for the parent-key framing test }
+  TEagerComp = class(TdRelationalEntity)
+  private
+    FId: string;
+    FCode: string;
+    FName: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: string read FId write FId;
+    property Code: string read FCode write FCode;
+    property Name: string read FName write FName;
+  end;
+
+  { TEagerCompItem }
+  TEagerCompItem = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FCompId: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property CompId: string read FCompId write FCompId;
+  end;
+
   { Parameter source for the condition test }
   { TEagerNameParams }
   TEagerNameParams = class(TdObject)
@@ -130,6 +157,7 @@ type
   TEOrderOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerOrder>;
   TEMemberOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerMember>;
   TEDocOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerDoc>;
+  TECompOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerComp>;
   TEPersonEntityOpf = specialize TdGRelationalEntityOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerPerson>;
 
   { TTestEagerLoad }
@@ -155,10 +183,12 @@ type
     procedure TestParentOrderAndDedup;
     procedure TestEmptyParentsAndEmptyChildren;
     procedure TestTwoRelationsOneQuery;
+    procedure TestTwoRelationsNoCartesianDuplicates;
     procedure TestOneToOneEager;
     procedure TestEagerMarksRelationsLoaded;
     procedure TestSelfReferentialHasMany;
     procedure TestStringKeysExact;
+    procedure TestCompositeKeyNoDelimiterCollision;
     procedure TestConditionAndParams;
     procedure TestWrapperForward;
     procedure TestRejections;
@@ -243,6 +273,20 @@ end;
 { TEagerLine }
 
 procedure TEagerLine.ConfigureRelations({%H-}ARelations: TdRelationList);
+begin
+  // belongs-to side is not exercised in these tests
+end;
+
+{ TEagerComp }
+
+procedure TEagerComp.ConfigureRelations({%H-}ARelations: TdRelationList);
+begin
+  HasMany('Items', TEagerCompItem, 'compitems', 'compid', 'id');
+end;
+
+{ TEagerCompItem }
+
+procedure TEagerCompItem.ConfigureRelations({%H-}ARelations: TdRelationList);
 begin
   // belongs-to side is not exercised in these tests
 end;
@@ -344,6 +388,8 @@ begin
   Exec('create table membertags (id_id integer, tagid integer, primary key (id_id, tagid))');
   Exec('create table edocs (id varchar(20) primary key, title varchar(100))');
   Exec('create table edocs_lines (id integer primary key, docid varchar(20))');
+  Exec('create table compkeys (id varchar(30) not null, code varchar(30) not null, name varchar(100), primary key (id, code))');
+  Exec('create table compitems (id integer primary key, compid varchar(30))');
 
   // SQLdb auto-starts a transaction on the schema statements; close it so
   // every test starts with no active transaction.
@@ -509,6 +555,50 @@ begin
   end;
 end;
 
+procedure TTestEagerLoad.TestTwoRelationsNoCartesianDuplicates;
+var
+  Opf: TEPersonOpf;
+  Persons: TEPersonOpf.TEntities;
+  Orders, Invoices: TObjectList;
+begin
+  // codex review round 1: two HasMany relations multiply the parent rows
+  // in the result (every order x invoice combination arrives as its own
+  // row); each child must be attached once, not once per cross-combination
+  Exec('insert into epersons (id, name) values (1, ''alice'')');
+  Exec('insert into epersons (id, name) values (2, ''bob'')');
+  Exec('insert into orders (id, personid, amount) values (1, 1, 10)');
+  Exec('insert into orders (id, personid, amount) values (2, 1, 20)');
+  Exec('insert into invoices (id, personid, invoicenumber) values (100, 1, ''A-100'')');
+  Exec('insert into invoices (id, personid, invoicenumber) values (101, 1, ''A-101'')');
+  Exec('insert into orders (id, personid, amount) values (3, 2, 30)');
+  Opf := TEPersonOpf.Create(FConnection, 'epersons');
+  Persons := TEPersonOpf.TEntities.Create;
+  try
+    StartCounting;
+    AssertTrue(Opf.LoadWith(Persons, ['Orders', 'Invoices']));
+    AssertEquals('still one query', 1, FQueries);
+    AssertEquals(2, Persons.Count);
+
+    Orders := OrdersOf(Persons[0]);
+    AssertEquals('orders attached once, not per invoice row', 2, Orders.Count);
+    AssertEquals(1, TEagerOrder(Orders[0]).Id);
+    AssertEquals(2, TEagerOrder(Orders[1]).Id);
+    AssertTrue('independent child instances',
+      TEagerOrder(Orders[0]) <> TEagerOrder(Orders[1]));
+
+    Invoices := InvoicesOf(Persons[0]);
+    AssertEquals('invoices attached once, not per order row', 2, Invoices.Count);
+    AssertEquals(100, TEagerInvoice(Invoices[0]).Id);
+    AssertEquals(101, TEagerInvoice(Invoices[1]).Id);
+
+    AssertEquals('bob keeps one order', 1, OrdersOf(Persons[1]).Count);
+    AssertEquals('bob has no invoices', 0, InvoicesOf(Persons[1]).Count);
+  finally
+    Persons.Free;
+    Opf.Free;
+  end;
+end;
+
 procedure TTestEagerLoad.TestOneToOneEager;
 var
   Opf: TEPersonOpf;
@@ -652,6 +742,58 @@ begin
     AssertEquals('ABC', TEagerLine(Lines[0]).DocId);
   finally
     Docs.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestCompositeKeyNoDelimiterCollision;
+var
+  Opf: TECompOpf;
+  Comps: TECompOpf.TEntities;
+  First, Second: TEagerComp;
+  Items: TObjectList;
+  I: Integer;
+begin
+  // codex review round 1: the two parents below would collide under a
+  // naive delimiter join of the composite key - ('x<char(1)>y', 'z') and
+  // ('x', 'y<char(1)>z') frame into the same #1-separated string. The
+  // length-prefixed encoding keeps them distinct
+  Exec('insert into compkeys (id, code, name) values (''x'' || char(1) || ''y'', ''z'', ''first'')');
+  Exec('insert into compkeys (id, code, name) values (''x'', ''y'' || char(1) || ''z'', ''second'')');
+  Exec('insert into compitems (id, compid) values (1, ''x'' || char(1) || ''y'')');
+  Exec('insert into compitems (id, compid) values (2, ''x'')');
+  Opf := TECompOpf.Create(FConnection, 'compkeys');
+  Opf.Table.PrimaryKeys.Clear;
+  Opf.Table.PrimaryKeys.Add('id');
+  Opf.Table.PrimaryKeys.Add('code');
+  Comps := TECompOpf.TEntities.Create;
+  try
+    StartCounting;
+    AssertTrue(Opf.LoadWith(Comps, ['Items']));
+    AssertEquals('one query', 1, FQueries);
+    AssertEquals('both parents present', 2, Comps.Count);
+
+    First := nil;
+    Second := nil;
+    for I := 0 to Pred(Comps.Count) do
+      if Comps[I].Name = 'first' then
+        First := Comps[I]
+      else if Comps[I].Name = 'second' then
+        Second := Comps[I];
+    AssertNotNull('the first parent', First);
+    AssertNotNull('the second parent', Second);
+
+    Items := TObjectList(First.GetRelationValue('Items'));
+    AssertNotNull(Items);
+    AssertEquals('its own item only', 1, Items.Count);
+    AssertEquals('x' + #$01 + 'y', TEagerCompItem(Items[0]).CompId);
+
+    Items := TObjectList(Second.GetRelationValue('Items'));
+    AssertNotNull(Items);
+    AssertEquals('its own item only', 1, Items.Count);
+    AssertEquals('x', TEagerCompItem(Items[0]).CompId);
+  finally
+    Comps.Free;
     Opf.Free;
   end;
 end;
