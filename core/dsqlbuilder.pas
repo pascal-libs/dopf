@@ -134,7 +134,37 @@ const
   // target's copy, never ours).
   dBatchOwnerKeyField = 'd_owner_key';
 
+  // Prefix of the joined-table aliases and the aliased result columns of
+  // the eager select (BuildEagerSelect): a HasMany('Orders', ...) leg is
+  // joined as "LEFT JOIN orders d_Orders" and its columns arrive as
+  // d_Orders_id, d_Orders_personid, ... Same d_-family as
+  // dBatchOwnerKeyField: a parent property named like a column alias would
+  // receive the child value (a documented limitation of the eager path).
+  dEagerAliasPrefix = 'd_';
+
 type
+  { TdEagerJoinLeg - one LEFT JOIN leg of the eager select
+    (TdRelationSelectBuilder.BuildEagerSelect): a relation of the FROM
+    table joined by its own key columns, its columns aliased under the
+    relation name. }
+  TdEagerJoinLeg = record
+    // The relation's property name: the joined-table alias and the aliased
+    // result columns are derived from it (d_Orders, d_Orders_id, ...)
+    PropertyName: string;
+    // The joined (target) table
+    TableName: string;
+    // Column of the joined table the leg matches on (HasMany: the target
+    // column holding the owner key, orders.personid)
+    KeyColumn: string;
+    // Column of the FROM table KeyColumn references (the relation's local
+    // key property, persons.id)
+    ParentKeyColumn: string;
+    // Plain comma-separated list of the joined table's columns (the target
+    // entity's published properties, no spaces); each is selected as
+    // <alias>.<column> AS <alias>_<column>
+    Columns: string;
+  end;
+
   { TdRelationSelectBuilder - SELECT builder for relation queries }
 
   TdRelationSelectBuilder = class(TdObject)
@@ -151,6 +181,15 @@ type
       const AParamCount: Integer; const AOrderById: Boolean = False): string;
     class function BuildJoinSelectIn(const ATargetTable, AMappingTable, AForeignKey,
       ALocalKey: string; const AParamCount: Integer): string;
+    // Eager variants: the parents and their children of one query, the
+    // child columns aliased per relation (see TdEagerJoinLeg). The parent
+    // columns are emitted table-qualified (a joined child table may carry
+    // same-named columns); the statement ends after the JOINs - a caller
+    // condition and the ordering sit between it and the tail
+    class function EagerAlias(const APropertyName: string): string;
+    class function EagerColumnAlias(const APropertyName, AColumn: string): string;
+    class function BuildEagerSelect(const ATable, AParentColumns: string;
+      const AJoins: array of TdEagerJoinLeg): string;
   end;
 
 var
@@ -512,6 +551,127 @@ begin
   for I := 1 to Pred(AParamCount) do
     Result := Result + ',:' + SelectInParamName(LocalColumn, I);
   Result := Result + ') ORDER BY t.id';
+end;
+
+class function TdRelationSelectBuilder.EagerAlias(const APropertyName: string): string;
+begin
+  if Trim(APropertyName) = '' then
+    raise EdSqlBuilder.Create('Relation name must not be empty.');
+  Result := dEagerAliasPrefix + APropertyName;
+end;
+
+class function TdRelationSelectBuilder.EagerColumnAlias(const APropertyName, AColumn: string): string;
+begin
+  if Trim(AColumn) = '' then
+    raise EdSqlBuilder.Create('Column name must not be empty.');
+  Result := EagerAlias(APropertyName) + '_' + AColumn;
+end;
+
+class function TdRelationSelectBuilder.BuildEagerSelect(const ATable,
+  AParentColumns: string; const AJoins: array of TdEagerJoinLeg): string;
+var
+  I, J: Integer;
+  Qualified: string;
+
+  // Appends AColumns (comma-separated, optional spaces) to AList as
+  // ATable-qualified columns; raises when a list holds an empty name.
+  // The columns are qualified because the JOIN legs bring tables that may
+  // carry same-named columns: an unqualified parent column would be
+  // ambiguous
+  procedure AppendQualifiedColumns(var AList: string; const AColumns: string);
+  var
+    Rest, Column: string;
+    P: Integer;
+  begin
+    Rest := AColumns;
+    while Rest <> '' do
+    begin
+      P := Pos(',', Rest);
+      if P = 0 then
+      begin
+        Column := Rest;
+        Rest := '';
+      end
+      else
+      begin
+        Column := Copy(Rest, 1, Pred(P));
+        Delete(Rest, 1, P);
+      end;
+      Column := Trim(Column);
+      if Column = '' then
+        raise EdSqlBuilder.Create('Parent column list must not hold empty names.');
+      if AList <> '' then
+        AList := AList + ', ';
+      AList := AList + ATable + '.' + Column;
+    end;
+  end;
+
+  // Appends AColumns (a plain comma-separated list without spaces) to
+  // AResult as qualified and aliased select items of AAlias:
+  //   d_Orders.id AS d_Orders_id, d_Orders.personid AS d_Orders_personid
+  // Raises when a list holds an empty column name.
+  procedure AppendAliasedColumns(var AResult: string; const AColumns, AAlias: string);
+  var
+    Rest, Column: string;
+    P: Integer;
+  begin
+    Rest := AColumns;
+    while Rest <> '' do
+    begin
+      P := Pos(',', Rest);
+      if P = 0 then
+      begin
+        Column := Rest;
+        Rest := '';
+      end
+      else
+      begin
+        Column := Copy(Rest, 1, Pred(P));
+        Delete(Rest, 1, P);
+      end;
+      if Trim(Column) = '' then
+        raise EdSqlBuilder.Create('Join column list must not hold empty names.');
+      if AResult <> '' then
+        AResult := AResult + ', ';
+      AResult := AResult + AAlias + '.' + Column + ' AS ' + AAlias + '_' + Column;
+    end;
+  end;
+
+begin
+  if Trim(ATable) = '' then
+    raise EdSqlBuilder.Create('Table name must not be empty.');
+  if Trim(AParentColumns) = '' then
+    raise EdSqlBuilder.Create('Parent column list must not be empty.');
+  if Length(AJoins) < 1 then
+    raise EdSqlBuilder.Create('Eager join list must not be empty.');
+  for I := 0 to High(AJoins) do
+  begin
+    EagerAlias(AJoins[I].PropertyName); // raises on an empty relation name
+    if Trim(AJoins[I].TableName) = '' then
+      raise EdSqlBuilder.Create('Join table name must not be empty.');
+    if Trim(AJoins[I].KeyColumn) = '' then
+      raise EdSqlBuilder.Create('Join key column must not be empty.');
+    if Trim(AJoins[I].ParentKeyColumn) = '' then
+      raise EdSqlBuilder.Create('Join parent key column must not be empty.');
+    if Trim(AJoins[I].Columns) = '' then
+      raise EdSqlBuilder.Create('Join column list must not be empty.');
+    // Duplicate relation names would emit the same alias twice
+    for J := 0 to Pred(I) do
+      if AJoins[J].PropertyName = AJoins[I].PropertyName then
+        raise EdSqlBuilder.CreateFmt('Duplicate eager join relation "%s".',
+          [AJoins[I].PropertyName]);
+  end;
+
+  Qualified := '';
+  AppendQualifiedColumns(Qualified, AParentColumns);
+  Result := 'SELECT ' + Qualified;
+  for I := 0 to High(AJoins) do
+    AppendAliasedColumns(Result, AJoins[I].Columns, EagerAlias(AJoins[I].PropertyName));
+  Result := Result + ' FROM ' + ATable;
+  for I := 0 to High(AJoins) do
+    Result := Result + ' LEFT JOIN ' + AJoins[I].TableName + ' ' +
+      EagerAlias(AJoins[I].PropertyName) + ' ON ' + EagerAlias(AJoins[I].PropertyName) +
+      '.' + AJoins[I].KeyColumn + ' = ' + ATable + '.' + AJoins[I].ParentKeyColumn;
 end;
 
 end.
