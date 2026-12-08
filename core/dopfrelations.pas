@@ -20,6 +20,12 @@ uses
   dClasses, dOpf, Classes, SysUtils, Contnrs, FGL, dUtils
   ;
 
+const
+  // Maximum number of key values in one IN (...) list of LoadRelationForList:
+  // larger key sets are split into several queries of this size, keeping the
+  // statements within the practical limits of the target database.
+  dMaxRelationInParams = 500;
+
 type
   TdRelationType = (rtOneToOne, rtOneToMany, rtManyToOne, rtManyToMany);
 
@@ -104,6 +110,22 @@ type
     // Loading related data
     procedure LoadRelation(AEntity: T3; const ARelationName: string);
     procedure LoadAllRelations(AEntity: T3);
+
+    // Batch loading of a relation for a whole list of entities: the local
+    // keys are gathered first, then loaded with one SELECT ... WHERE
+    // <fk> IN (...) per chunk of at most AMaxInParams keys, and the rows are
+    // distributed to their owners in memory. Kills the N+1 pattern of a
+    // LoadRelation loop over a list.
+    //
+    // AKeyCaseInsensitive declares the database's key collation semantics:
+    // by default keys compare exactly (SQLite TEXT, PostgreSQL, ...); set
+    // it for case-insensitive collations (MySQL *_ci, SQLite COLLATE
+    // NOCASE) so collation-equivalent keys - including two owners whose
+    // keys differ only by case - share the fetched rows like separate
+    // LoadRelation calls would.
+    procedure LoadRelationForList(AEntities: TEntities; const ARelationName: string;
+      const AMaxInParams: Integer = dMaxRelationInParams;
+      const AKeyCaseInsensitive: Boolean = False);
 
     // Getting related data (returns TObject, needs type casting)
     function GetRelatedObject(AEntity: T3; const ARelationName: string): TObject;
@@ -409,6 +431,411 @@ begin
   RelEntity := GetRelationalEntity(AEntity);
   for I := 0 to RelEntity.GetRelations.Count - 1 do
     LoadRelation(AEntity, RelEntity.GetRelations[I].PropertyName);
+end;
+
+procedure TdGRelationalOpf.LoadRelationForList(AEntities: TEntities; const ARelationName: string;
+  const AMaxInParams: Integer; const AKeyCaseInsensitive: Boolean);
+var
+  RelEntity: IdRelationalEntity;
+  RelInfo: TdRelationInfo;
+  TargetTableName: string;
+  KeyMap: TStringList;
+  KeyMapCI: TStringList;
+  UniqueKeys: TStringList;
+  TempQuery: T2;
+  Resolved: TdFieldProps;
+  OwnerEntity: T3;
+  FkField: TField;
+  KeyField: TField;
+  KeyCaseInsensitive: Boolean;
+  HelperIdx: Integer;
+  KeyProp: PPropInfo;
+  RowFound: Boolean;
+  DistrColumn: string;
+  LocalColumn: string;
+  RowOwnerKey: string;
+  ChunkStart, ChunkSize: Integer;
+  I: Integer;
+  OwnerPos: Integer;
+
+  // Appends the current result row to the list of the owner at APos of
+  // AOwners; used by the to-many distribution loops (exact and fallback).
+  procedure AddOwnerRow(AOwners: TStringList; APos: Integer);
+  var
+    NewEntity: TObject;
+    List: TObjectList;
+  begin
+    NewEntity := RelInfo.TargetClass.Create;
+    try
+      dGetFields(NewEntity, TempQuery.Fields, Resolved, FQuery.Nulls, FQuery.UseUtf8);
+    except
+      NewEntity.Free;
+      raise;
+    end;
+    List := TObjectList(GetRelationalEntity(T3(AOwners.Objects[APos])).GetRelationValue(ARelationName));
+    List.Add(NewEntity);
+  end;
+
+  // Fills the relation reference of the owner at APos of AOwners with a
+  // fresh instance of the current result row; used by the to-one branch.
+  procedure SetOwnerRef(AOwners: TStringList; APos: Integer);
+  var
+    NewEntity: TObject;
+  begin
+    NewEntity := RelInfo.TargetClass.Create;
+    try
+      dGetFields(NewEntity, TempQuery.Fields, Resolved, FQuery.Nulls, FQuery.UseUtf8);
+    except
+      NewEntity.Free;
+      raise;
+    end;
+    GetRelationalEntity(T3(AOwners.Objects[APos])).SetRelationValue(ARelationName, NewEntity);
+  end;
+
+  // ACaseInsensitive pairs collation-equivalent spellings (the fallback
+  // walk and the AKeyCaseInsensitive opt-in); false compares keys exactly.
+  function MatchEntry(const AEntry: string; ACaseInsensitive: Boolean): Boolean;
+  begin
+    if ACaseInsensitive then
+      Result := SameText(AEntry, RowOwnerKey)
+    else
+      Result := AEntry = RowOwnerKey;
+  end;
+
+  // Walks the equal-key block of AOwners the found position landed in and
+  // gives every owner in it its share of the current result row.
+  procedure DistributeBlock(AOwners: TStringList; APos: Integer; ACaseInsensitive: Boolean);
+  begin
+    while (APos > 0) and MatchEntry(AOwners[APos - 1], ACaseInsensitive) do
+      Dec(APos);
+    while (APos < AOwners.Count) and MatchEntry(AOwners[APos], ACaseInsensitive) do
+    begin
+      AddOwnerRow(AOwners, APos);
+      Inc(APos);
+    end;
+  end;
+
+  procedure DistributeRefBlock(AOwners: TStringList; APos: Integer; ACaseInsensitive: Boolean);
+  begin
+    while (APos > 0) and MatchEntry(AOwners[APos - 1], ACaseInsensitive) do
+      Dec(APos);
+    while (APos < AOwners.Count) and MatchEntry(AOwners[APos], ACaseInsensitive) do
+    begin
+      SetOwnerRef(AOwners, APos);
+      Inc(APos);
+    end;
+  end;
+
+  // Scans the fetched buffer for a row whose key column matches
+  // RowOwnerKey under the requested comparison.
+  function ScanRowKey(ACaseInsensitive: Boolean): Boolean;
+  begin
+    Result := False;
+    TempQuery.First;
+    while (not TempQuery.EOF) and (not Result) do
+      if KeyField.IsNull then
+        TempQuery.Next
+      else if ACaseInsensitive then
+      begin
+        if SameText(KeyField.AsString, RowOwnerKey) then
+          Result := True
+        else
+          TempQuery.Next;
+      end
+      else
+      begin
+        if KeyField.AsString = RowOwnerKey then
+          Result := True
+        else
+          TempQuery.Next;
+      end;
+  end;
+
+  // True for the driver-generated duplicate names of the helper column
+  // (d_owner_key_1, d_owner_key_2, ...): SQLdb keeps the first occurrence
+  // under the plain name and appends an underscore with a number to the
+  // later ones. Prefix matches without a numeric suffix (d_owner_key_extra)
+  // are unrelated target columns and must not be remapped.
+  function IsRenamedHelperField(const AFieldName: string): Boolean;
+  var
+    S: string;
+    K: Integer;
+  begin
+    Result := False;
+    if Length(AFieldName) <= Length(dBatchOwnerKeyField) then
+      Exit;
+    if not SameText(Copy(AFieldName, 1, Length(dBatchOwnerKeyField)), dBatchOwnerKeyField) then
+      Exit;
+    S := Copy(AFieldName, Length(dBatchOwnerKeyField) + 1, MaxInt);
+    if (Length(S) < 2) or (S[1] <> '_') then
+      Exit;
+    Delete(S, 1, 1);
+    for K := 1 to Length(S) do
+      if not (S[K] in ['0'..'9']) then
+        Exit;
+    Result := True;
+  end;
+
+begin
+  KeyCaseInsensitive := AKeyCaseInsensitive;
+  if AEntities = nil then
+    raise EdOpf.Create('Entity list must not be nil.');
+  if AMaxInParams < 1 then
+    raise EdOpf.CreateFmt('Maximum IN list size must be positive, got %d.', [AMaxInParams]);
+
+  KeyMap := TStringList.Create;
+  KeyMapCI := TStringList.Create;
+  UniqueKeys := TStringList.Create;
+  try
+    // Database keys are case-sensitive in most engines (SQLite BINARY,
+    // PostgreSQL, ...): compare the same way, so case-distinct string keys
+    // stay distinct through dedup and distribution, and the exact-equality
+    // block walks below see the same grouping as the sort does.
+    KeyMap.CaseSensitive := True;
+    KeyMap.Sorted := True;
+    // BelongsTo-style keys legitimately repeat: several owners referencing
+    // one target row is the normal case, and every key occurrence is filled
+    // (with its own instance, for its own owner) in the to-one branch below.
+    KeyMap.Duplicates := dupAccept;
+    // The chunked queries take the deduplicated keys: a key that straddles
+    // an IN chunk boundary would otherwise be fetched (and re-appended to
+    // its owners) once per chunk it appears in.
+    UniqueKeys.CaseSensitive := True;
+    UniqueKeys.Sorted := True;
+    UniqueKeys.Duplicates := dupIgnore;
+    // Case-insensitive mirror of KeyMap for the distribution fallback: on
+    // databases with a case-insensitive key collation the server returns
+    // rows stored under a different spelling than the requested key, and
+    // those must reach their owner just like the single-entity
+    // LoadRelation's server-side comparison would pair them.
+    KeyMapCI.Sorted := True;
+    KeyMapCI.Duplicates := dupAccept;
+
+    // Collect the participants: relational entities of the list that have
+    // the requested relation, a local key value, and are not loaded yet.
+    for I := 0 to AEntities.Count - 1 do
+    begin
+      OwnerEntity := AEntities[I];
+      if not IsRelationalEntity(OwnerEntity) then
+        raise EdOpf.CreateFmt('Entity "%s" does not support relations', [OwnerEntity.ClassName]);
+
+      RelEntity := GetRelationalEntity(OwnerEntity);
+      RelInfo := RelEntity.GetRelations.FindByProperty(ARelationName);
+      if RelInfo = nil then
+        raise EdOpf.CreateFmt('Relation "%s" not found in entity "%s"',
+          [ARelationName, OwnerEntity.ClassName]);
+
+      if RelInfo.Loaded then
+        Continue; // already loaded, never overwrite
+
+      RowOwnerKey := GetKeyPropValue(OwnerEntity, RelInfo.LocalKey);
+      if RowOwnerKey = '' then
+        Continue; // no key -> nothing to load, same as LoadRelation
+
+      KeyMap.AddObject(RowOwnerKey, OwnerEntity);
+      KeyMapCI.AddObject(RowOwnerKey, OwnerEntity);
+      UniqueKeys.Add(RowOwnerKey);
+
+      // To-many owners get their list right away, so result rows can be
+      // appended while streaming; owners without rows keep an empty list
+      // instead of nil, like LoadRelation does.
+      case RelInfo.RelationType of
+        rtOneToMany, rtManyToMany:
+          RelEntity.SetRelationValue(ARelationName, TObjectList.Create(True));
+      end;
+    end;
+
+    if KeyMap.Count > 0 then
+    begin
+      // All entities share the class configuration, so the relation
+      // metadata of the first participant describes the whole batch.
+      RelInfo := GetRelationalEntity(T3(KeyMap.Objects[0])).GetRelations.FindByProperty(ARelationName);
+      TargetTableName := RelInfo.TargetTableName;
+      if TargetTableName.IsEmpty then
+        TargetTableName := GetTableNameForClass(RelInfo.TargetClass);
+
+      TempQuery := T2.Create(FConnection);
+      try
+        ChunkStart := 0;
+        while ChunkStart < UniqueKeys.Count do
+        begin
+          ChunkSize := AMaxInParams;
+          if ChunkSize > UniqueKeys.Count - ChunkStart then
+            ChunkSize := UniqueKeys.Count - ChunkStart;
+
+          TempQuery.Close;
+          TempQuery.Params.Clear;
+
+          case RelInfo.RelationType of
+            rtOneToOne, rtManyToOne:
+              // BelongsTo/HasOne: the foreign key names the target's key
+              // column, the local key property holds the reference value.
+              begin
+                TempQuery.SQL.Text := TdRelationSelectBuilder.BuildSelectIn(TargetTableName,
+                  RelInfo.ForeignKey, ChunkSize);
+                for I := ChunkStart to ChunkStart + ChunkSize - 1 do
+                  TempQuery.Params.CreateParam(ftUnknown,
+                    TdRelationSelectBuilder.SelectInParamName(RelInfo.ForeignKey, I - ChunkStart),
+                    ptInput).AsString := UniqueKeys[I];
+              end;
+
+            rtOneToMany:
+              begin
+                TempQuery.SQL.Text := TdRelationSelectBuilder.BuildSelectIn(TargetTableName,
+                  RelInfo.ForeignKey, ChunkSize, True);
+                for I := ChunkStart to ChunkStart + ChunkSize - 1 do
+                  TempQuery.Params.CreateParam(ftUnknown,
+                    TdRelationSelectBuilder.SelectInParamName(RelInfo.ForeignKey, I - ChunkStart),
+                    ptInput).AsString := UniqueKeys[I];
+              end;
+
+            rtManyToMany:
+              begin
+                TempQuery.SQL.Text := TdRelationSelectBuilder.BuildJoinSelectIn(TargetTableName,
+                  RelInfo.MappingTable, RelInfo.ForeignKey, RelInfo.LocalKey, ChunkSize);
+                LocalColumn := TdRelationSelectBuilder.JoinParamName(RelInfo.LocalKey);
+                for I := ChunkStart to ChunkStart + ChunkSize - 1 do
+                  TempQuery.Params.CreateParam(ftUnknown,
+                    TdRelationSelectBuilder.SelectInParamName(LocalColumn, I - ChunkStart),
+                    ptInput).AsString := UniqueKeys[I];
+              end;
+          end;
+
+          TempQuery.Open;
+          // one RTTI mapping per result set, rows fill through it
+          Resolved := dResolveFields(RelInfo.TargetClass, TempQuery.Fields);
+
+          case RelInfo.RelationType of
+            rtOneToOne, rtManyToOne:
+              begin
+                // Match owners against the fetched buffer directly: the
+                // in-memory scan keeps the batch to exactly one query and
+                // avoids TSQLQuery.Locate, which re-queries the server.
+                // Fill per owner, not per result row: relation values are
+                // owned by their entity, so owners sharing one target row
+                // must each get their own instance.
+                KeyField := TempQuery.Fields.FindField(RelInfo.ForeignKey);
+                if KeyField = nil then
+                  raise EdOpf.CreateFmt('Column "%s" not found in the result set of relation "%s".',
+                    [RelInfo.ForeignKey, ARelationName]);
+                for I := ChunkStart to ChunkStart + ChunkSize - 1 do
+                begin
+                  RowOwnerKey := UniqueKeys[I];
+                  // Exact match first; the case-insensitive second pass
+                  // covers databases whose key collation matched a
+                  // differently spelled stored key to this one, keeping
+                  // the batch aligned with the single-entity LoadRelation's
+                  // server-side comparison. With the caller opting into
+                  // case-insensitive keys the single pass already pairs
+                  // collation-equivalent spellings.
+                  RowFound := ScanRowKey(False);
+                  if (not RowFound) and (not KeyCaseInsensitive) then
+                    RowFound := ScanRowKey(True);
+                  if RowFound then
+                  begin
+                    // every owner carrying this key gets its own instance:
+                    // relation values are owned by their entity, sharing
+                    // one would double-free
+                    if KeyCaseInsensitive then
+                    begin
+                      if KeyMapCI.Find(RowOwnerKey, OwnerPos) then
+                        DistributeRefBlock(KeyMapCI, OwnerPos, True);
+                    end
+                    else
+                    begin
+                      if KeyMap.Find(RowOwnerKey, OwnerPos) then
+                        DistributeRefBlock(KeyMap, OwnerPos, False)
+                      else if KeyMapCI.Find(RowOwnerKey, OwnerPos) then
+                        DistributeRefBlock(KeyMapCI, OwnerPos, True);
+                    end;
+                  end;
+                end;
+              end;
+
+            rtOneToMany, rtManyToMany:
+              begin
+                // One-to-many groups by the target's foreign key column;
+                // many-to-many by the mapping key, which BuildJoinSelectIn
+                // selects as the FIRST result column under the
+                // dBatchOwnerKeyField name, so FindField resolves to it
+                // even when the target table carries a column of the same
+                // name (the driver renames the later duplicate, not ours).
+                if RelInfo.RelationType = rtOneToMany then
+                  DistrColumn := RelInfo.ForeignKey
+                else
+                  DistrColumn := dBatchOwnerKeyField;
+                FkField := TempQuery.Fields.FindField(DistrColumn);
+                if FkField = nil then
+                  raise EdOpf.CreateFmt('Column "%s" not found in the result set of relation "%s".',
+                    [DistrColumn, ARelationName]);
+                if RelInfo.RelationType = rtManyToMany then
+                begin
+                  // The mapping-key helper column must not feed the entity
+                  // fill (the owner key is not the row's data), but a
+                  // same-named published property of the target must still
+                  // receive its own row value: the driver renames the
+                  // target's duplicate column (d_owner_key_1, ...) while
+                  // ours keeps the plain name, so remap only those renamed
+                  // duplicates to the property.
+                  HelperIdx := TempQuery.Fields.IndexOf(FkField);
+                  Resolved[HelperIdx] := nil;
+                  KeyProp := GetPropInfo(RelInfo.TargetClass, dBatchOwnerKeyField);
+                  if KeyProp <> nil then
+                    for I := 0 to TempQuery.Fields.Count - 1 do
+                      if (I <> HelperIdx) and
+                        IsRenamedHelperField(TempQuery.Fields[I].FieldName) then
+                        Resolved[I] := KeyProp;
+                end;
+
+                TempQuery.First;
+                while not TempQuery.EOF do
+                begin
+                  if not FkField.IsNull then
+                  begin
+                    RowOwnerKey := FkField.AsString;
+                    // Exact owners first; the case-insensitive fallback
+                    // covers databases whose key collation matched a
+                    // differently spelled stored key to a requested one,
+                    // keeping the batch aligned with the single-entity
+                    // LoadRelation's server-side comparison. With the
+                    // caller opting into case-insensitive keys the single
+                    // pass already pairs collation-equivalent spellings,
+                    // so every equivalent owner shares the fetched rows.
+                    if KeyCaseInsensitive then
+                    begin
+                      if KeyMapCI.Find(RowOwnerKey, OwnerPos) then
+                        DistributeBlock(KeyMapCI, OwnerPos, True);
+                    end
+                    else
+                    begin
+                      if KeyMap.Find(RowOwnerKey, OwnerPos) then
+                        DistributeBlock(KeyMap, OwnerPos, False)
+                      else if KeyMapCI.Find(RowOwnerKey, OwnerPos) then
+                        DistributeBlock(KeyMapCI, OwnerPos, True);
+                    end;
+                  end;
+                  TempQuery.Next;
+                end;
+              end;
+          end;
+
+          TempQuery.Close;
+          Inc(ChunkStart, ChunkSize);
+        end;
+      finally
+        TempQuery.Free;
+      end;
+
+      // The batch replaces the per-entity lazy load: later LoadRelation
+      // calls must not re-query for these entities.
+      for I := 0 to KeyMap.Count - 1 do
+        GetRelationalEntity(T3(KeyMap.Objects[I])).GetRelations.FindByProperty(ARelationName).Loaded := True;
+    end;
+  finally
+    KeyMap.Free;
+    KeyMapCI.Free;
+    UniqueKeys.Free;
+  end;
 end;
 
 function TdGRelationalOpf.GetRelatedObject(AEntity: T3; const ARelationName: string): TObject;

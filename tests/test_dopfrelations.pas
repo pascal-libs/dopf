@@ -67,6 +67,16 @@ type
     procedure TestBuildRejectsEmptyTable;
     procedure TestBuildRejectsEmptyKeyColumn;
     procedure TestJoinSelectRejectsEmptyMappingTable;
+    // batch (IN list) variants
+    procedure TestBuildSelectIn;
+    procedure TestBuildSelectInSingleParam;
+    procedure TestBuildJoinSelectIn;
+    procedure TestSelectInParamName;
+    procedure TestBuildSelectInRejectsEmptyTable;
+    procedure TestBuildSelectInRejectsEmptyKeyColumn;
+    procedure TestBuildSelectInRejectsBadParamCount;
+    procedure TestBuildJoinSelectInRejectsEmptyMappingTable;
+    procedure TestBuildJoinSelectInRejectsBadParamCount;
   end;
 
 implementation
@@ -327,6 +337,88 @@ begin
   except
     on E: EdSqlBuilder do
       AssertEquals('Mapping table must not be empty.', E.Message);
+  end;
+end;
+
+procedure TTestRelationSelectBuilder.TestBuildSelectIn;
+begin
+  AssertEquals('SELECT * FROM orders WHERE person_id IN (:person_id_0,:person_id_1,:person_id_2) ORDER BY id',
+    TdRelationSelectBuilder.BuildSelectIn('orders', 'person_id', 3, True));
+  AssertEquals('SELECT * FROM users WHERE id IN (:id_0,:id_1)',
+    TdRelationSelectBuilder.BuildSelectIn('users', 'id', 2));
+end;
+
+procedure TTestRelationSelectBuilder.TestBuildSelectInSingleParam;
+begin
+  AssertEquals('SELECT * FROM orders WHERE person_id IN (:person_id_0)',
+    TdRelationSelectBuilder.BuildSelectIn('orders', 'person_id', 1));
+end;
+
+procedure TTestRelationSelectBuilder.TestBuildJoinSelectIn;
+begin
+  AssertEquals('SELECT m.person_id_id AS d_owner_key, t.* FROM tags t INNER JOIN person_tags m ' +
+    'ON t.id = m.tag_id WHERE m.person_id_id IN (:person_id_id_0,:person_id_id_1) ORDER BY t.id',
+    TdRelationSelectBuilder.BuildJoinSelectIn('tags', 'person_tags', 'tag_id', 'person_id', 2));
+end;
+
+procedure TTestRelationSelectBuilder.TestSelectInParamName;
+begin
+  AssertEquals('person_id_0', TdRelationSelectBuilder.SelectInParamName('person_id', 0));
+  AssertEquals('person_id_17', TdRelationSelectBuilder.SelectInParamName('person_id', 17));
+end;
+
+procedure TTestRelationSelectBuilder.TestBuildSelectInRejectsEmptyTable;
+begin
+  try
+    TdRelationSelectBuilder.BuildSelectIn('', 'person_id', 1);
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Table name must not be empty.', E.Message);
+  end;
+end;
+
+procedure TTestRelationSelectBuilder.TestBuildSelectInRejectsEmptyKeyColumn;
+begin
+  try
+    TdRelationSelectBuilder.BuildSelectIn('orders', '', 1);
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Key column must not be empty.', E.Message);
+  end;
+end;
+
+procedure TTestRelationSelectBuilder.TestBuildSelectInRejectsBadParamCount;
+begin
+  try
+    TdRelationSelectBuilder.BuildSelectIn('orders', 'person_id', 0);
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Param count must be positive.', E.Message);
+  end;
+end;
+
+procedure TTestRelationSelectBuilder.TestBuildJoinSelectInRejectsEmptyMappingTable;
+begin
+  try
+    TdRelationSelectBuilder.BuildJoinSelectIn('tags', '', 'tag_id', 'person_id', 1);
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Mapping table must not be empty.', E.Message);
+  end;
+end;
+
+procedure TTestRelationSelectBuilder.TestBuildJoinSelectInRejectsBadParamCount;
+begin
+  try
+    TdRelationSelectBuilder.BuildJoinSelectIn('tags', 'person_tags', 'tag_id', 'person_id', -1);
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Param count must be positive.', E.Message);
   end;
 end;
 

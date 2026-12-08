@@ -125,6 +125,16 @@ type
       const AIgnoreProperties: Boolean = True; AFieldQuote: String = ''); override;
   end;
 
+const
+  // Field name under which the batch join select (BuildJoinSelectIn)
+  // exposes the mapping table's local key: it tells which owner entity each
+  // result row belongs to. The column is selected FIRST, before t.*, so a
+  // FindField by this name resolves to the mapping key even when the target
+  // table pulls in a column of the same name (the driver then renames the
+  // target's copy, never ours).
+  dBatchOwnerKeyField = 'd_owner_key';
+
+type
   { TdRelationSelectBuilder - SELECT builder for relation queries }
 
   TdRelationSelectBuilder = class(TdObject)
@@ -134,6 +144,13 @@ type
     class function BuildJoinSelect(const ATargetTable, AMappingTable, AForeignKey, ALocalKey: string): string;
     class function SelectParamName(const AKeyColumn: string): string;
     class function JoinParamName(const ALocalKey: string): string;
+    // Batch variants: an IN (...) list with <AParamCount> individually named
+    // placeholders (see SelectInParamName) instead of a single parameter.
+    class function SelectInParamName(const AKeyColumn: string; const AIndex: Integer): string;
+    class function BuildSelectIn(const ATargetTable, AKeyColumn: string;
+      const AParamCount: Integer; const AOrderById: Boolean = False): string;
+    class function BuildJoinSelectIn(const ATargetTable, AMappingTable, AForeignKey,
+      ALocalKey: string; const AParamCount: Integer): string;
   end;
 
 var
@@ -438,6 +455,63 @@ begin
   Result := 'SELECT t.* FROM ' + ATargetTable + ' t INNER JOIN ' + AMappingTable + ' m ' +
     'ON t.id = m.' + AForeignKey + ' WHERE m.' + JoinParamName(ALocalKey) +
     ' = :' + JoinParamName(ALocalKey) + ' ORDER BY t.id';
+end;
+
+class function TdRelationSelectBuilder.SelectInParamName(const AKeyColumn: string;
+  const AIndex: Integer): string;
+begin
+  Result := AKeyColumn + '_' + IntToStr(AIndex);
+end;
+
+class function TdRelationSelectBuilder.BuildSelectIn(const ATargetTable, AKeyColumn: string;
+  const AParamCount: Integer; const AOrderById: Boolean): string;
+var
+  I: Integer;
+begin
+  if Trim(ATargetTable) = '' then
+    raise EdSqlBuilder.Create('Table name must not be empty.');
+  if Trim(AKeyColumn) = '' then
+    raise EdSqlBuilder.Create('Key column must not be empty.');
+  if AParamCount < 1 then
+    raise EdSqlBuilder.Create('Param count must be positive.');
+  Result := 'SELECT * FROM ' + ATargetTable + ' WHERE ' + AKeyColumn + ' IN (:' +
+    SelectInParamName(AKeyColumn, 0);
+  for I := 1 to Pred(AParamCount) do
+    Result := Result + ',:' + SelectInParamName(AKeyColumn, I);
+  Result := Result + ')';
+  if AOrderById then
+    Result := Result + ' ORDER BY id';
+end;
+
+class function TdRelationSelectBuilder.BuildJoinSelectIn(const ATargetTable, AMappingTable,
+  AForeignKey, ALocalKey: string; const AParamCount: Integer): string;
+var
+  I: Integer;
+  LocalColumn: string;
+begin
+  if Trim(ATargetTable) = '' then
+    raise EdSqlBuilder.Create('Table name must not be empty.');
+  if Trim(AMappingTable) = '' then
+    raise EdSqlBuilder.Create('Mapping table must not be empty.');
+  if Trim(AForeignKey) = '' then
+    raise EdSqlBuilder.Create('Foreign key must not be empty.');
+  if Trim(ALocalKey) = '' then
+    raise EdSqlBuilder.Create('Local key must not be empty.');
+  if AParamCount < 1 then
+    raise EdSqlBuilder.Create('Param count must be positive.');
+  // Same mapping-table convention as BuildJoinSelect: the local side lives
+  // under <localkey>_id. That column is carried through the result as the
+  // FIRST field under the dBatchOwnerKeyField name, so the batch loader can
+  // group rows by owner with a plain FindField even when the target table
+  // has a column of the same name (t.* cannot shadow an earlier column).
+  LocalColumn := JoinParamName(ALocalKey);
+  Result := 'SELECT m.' + LocalColumn + ' AS ' + dBatchOwnerKeyField +
+    ', t.* FROM ' + ATargetTable + ' t INNER JOIN ' + AMappingTable + ' m ' +
+    'ON t.id = m.' + AForeignKey + ' WHERE m.' + LocalColumn + ' IN (:' +
+    SelectInParamName(LocalColumn, 0);
+  for I := 1 to Pred(AParamCount) do
+    Result := Result + ',:' + SelectInParamName(LocalColumn, I);
+  Result := Result + ') ORDER BY t.id';
 end;
 
 end.
