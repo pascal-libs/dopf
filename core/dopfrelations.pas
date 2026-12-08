@@ -41,7 +41,6 @@ type
     FMappingTable: string; // For Many-to-Many
     FLocalKey: string;
     FLoadStrategy: TdLoadStrategy;
-    FLoaded: Boolean;
     FTargetTableName: string;
   public
     constructor Create(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
@@ -55,7 +54,6 @@ type
     property LocalKey: string read FLocalKey;
     property MappingTable: string read FMappingTable;
     property LoadStrategy: TdLoadStrategy read FLoadStrategy write FLoadStrategy;
-    property Loaded: Boolean read FLoaded write FLoaded;
   end;
 
   { TdRelationList }
@@ -71,34 +69,120 @@ type
     function GetRelations: TdRelationList;
     procedure SetRelationValue(const APropertyName: string; AValue: TObject);
     function GetRelationValue(const APropertyName: string): TObject;
+    // Per-instance loading state of a relation: the relation map itself is
+    // shared class metadata, so "loaded" cannot live on it
+    function IsRelationLoaded(const APropertyName: string): Boolean;
+    procedure MarkRelationLoaded(const APropertyName: string);
   end;
 
-  { TdRelationalEntity - base class for entities with relations }
+  { TdRelationalEntity - base class for entities with relations. The
+    relation map (ConfigureRelations) is class metadata: it is built once
+    per class by TdMetadataRegistry and shared by all instances; every
+    instance keeps only its relation values and its loaded flags. }
   TdRelationalEntity = class(TdObject, IdRelationalEntity)
   private
     FRelationValues: TStringList; // Stores pointers to objects
-  protected
-    FRelations: TdRelationList;
-    procedure InitializeRelations; virtual;
+    FLoadedRelations: TStringList; // Names of the relations loaded for THIS instance
   public
     constructor Create; virtual;
     destructor Destroy; override;
 
     // IdRelationalEntity interface methods
     procedure ConfigureRelations(ARelations: TdRelationList); virtual; abstract;
+    // The shared relation map of this entity's class (built once per
+    // class, see TdMetadataRegistry); treat it as read-only configuration
     function GetRelations: TdRelationList;
     procedure SetRelationValue(const APropertyName: string; AValue: TObject);
     function GetRelationValue(const APropertyName: string): TObject;
+    function IsRelationLoaded(const APropertyName: string): Boolean;
+    procedure MarkRelationLoaded(const APropertyName: string);
 
-    // Convenience methods for configuring relations
+    // Convenience methods for configuring relations: they add to the
+    // class' shared relation map and are normally called from
+    // ConfigureRelations.
+    //
+    // HasOne/HasMany: AForeignKey names the column of the TARGET table
+    // that holds the owner key (orders.person_id), ALocalKey names the key
+    // property of THIS entity (id) matched against it. The load reads
+    //   SELECT * FROM <target> WHERE <ForeignKey> = <LocalKey value>
     procedure HasOne(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
       const AForeignKey: string; const ALocalKey: string = 'id');
     procedure HasMany(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
       const AForeignKey: string; const ALocalKey: string = 'id');
+    // NOTE - for the reverse direction the parameter sides are swapped
+    // relative to HasMany: AForeignKey names the key column OF THE TARGET
+    // that the query matches (usually the target's primary key, person.id),
+    // ALocalKey names the property of THIS entity holding the reference
+    // value (orders.person_id). The load reads the same
+    //   SELECT * FROM <target> WHERE <ForeignKey> = <LocalKey value>
+    // but both identifiers point to the opposite sides.
     procedure BelongsTo(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
       const AForeignKey: string; const ALocalKey: string = 'id');
+    // The mapping table joins target rows (m.<AForeignKey> = target.id) to
+    // this entity; its local column follows the TdRelationSelectBuilder
+    // convention <ALocalKey>_id, so ALocalKey='id' means a column named
+    // id_id. The load reads
+    //   SELECT t.* FROM <target> t JOIN <mapping> m
+    //     ON t.id = m.<AForeignKey> WHERE m.<ALocalKey>_id = <LocalKey value>
     procedure BelongsToMany(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
       const AMappingTable, AForeignKey, ALocalKey: string);
+  end;
+
+  { TdRelationalEntityClass - class reference used by the lazy metadata
+    build to run the ConfigureRelations recipe of a concrete entity class }
+  TdRelationalEntityClass = class of TdRelationalEntity;
+
+  { TdClassMetadata - persistence metadata of one entity class: the table
+    name, the primary key property names and the relation map. One instance
+    exists per class, built lazily on first access and shared by every
+    instance of the class. The relation map is filled once by running the
+    class' ConfigureRelations (the HasMany & co. calls inside it land in
+    this list); it is owned here and is configuration, not per-row state. }
+  TdClassMetadata = class(TdObject)
+  private
+    FEntityClass: TClass;
+    FTableName: string;
+    FPrimaryKeys: TStrings;
+    FRelations: TdRelationList;
+  public
+    constructor Create(AEntityClass: TClass);
+    destructor Destroy; override;
+    property EntityClass: TClass read FEntityClass;
+    // The TdTableRegistry name at the moment the metadata was built
+    property TableName: string read FTableName;
+    // Entity key properties; holds dDefaultPrimaryKeyName until changed
+    property PrimaryKeys: TStrings read FPrimaryKeys;
+    property Relations: TdRelationList read FRelations;
+  end;
+
+  { TdMetadataRegistry - the register of per-class persistence metadata
+    (table + relations + primary keys), the companion of the class-to-table
+    TdTableRegistry. Metadata is built lazily on the first access to a
+    class: one temporary entity instance runs ConfigureRelations, the
+    resulting relation map becomes the class' shared metadata, and later
+    instances reuse it instead of rebuilding it in their constructors. }
+  TdMetadataRegistry = class(TdObject)
+  private
+    FMetadata: TStringList; // class name -> TdClassMetadata, owns objects
+    FBuildingClass: TClass;
+    FBuildingRelations: TdRelationList;
+    FBuildingMeta: TdClassMetadata;
+    constructor Create;
+    destructor Destroy; override;
+    class var FInstance: TdMetadataRegistry;
+  public
+    class function Instance: TdMetadataRegistry;
+    // Lazily built (once per class) metadata of AClass; AClass must
+    // inherit TdRelationalEntity
+    class function MetadataFor(AClass: TClass): TdClassMetadata;
+    // Shared relation map of AClass, a shortcut for MetadataFor(...).Relations
+    class function RelationsOf(AClass: TClass): TdRelationList;
+    // The relation list currently being configured for AClass, or nil
+    // outside a metadata build: HasMany & co. called inside
+    // ConfigureRelations resolve to this list, so the recipe lands in the
+    // list under construction instead of recursing into the registry
+    class function BuildingListFor(AClass: TClass): TdRelationList;
+    class procedure ClearRegistry;
   end;
 
   { TdGRelationalOpf - extended OPF with relation support }
@@ -140,18 +224,27 @@ type
 
   { TdGRelationalEntityOpf - simplified version for working with a single entity }
   generic TdGRelationalEntityOpf<T1, T2; T3: TObject> = class(specialize TdGEntityOpf<T1, T2, T3>)
+  private type
+    // Named alias of the relation engine specialization: inline
+    // specializations cannot be referenced twice in one scope
+    TEngine = specialize TdGRelationalOpf<T1, T2, T3>;
   private
+    // The shared relation engine behind the forwarding methods: created on
+    // first use and reused for every call instead of a fresh OPF per call
+    FRelEngine: TEngine;
+    function RelEngine: TEngine;
     function IsRelationalEntity: Boolean;
     function GetRelationalEntity: IdRelationalEntity;
   public
+    destructor Destroy; override;
     procedure LoadRelation(const ARelationName: string);
     procedure LoadRelationForEntity(AEntity: T3; const ARelationName: string);
     procedure LoadAllRelations;
     procedure LoadAllRelationsForEntity(AEntity: T3);
     function GetRelatedObject(const ARelationName: string): TObject;
-    function GetRelatedObject(aEntity: T3; const ARelationName: string): TObject;         
+    function GetRelatedObject(aEntity: T3; const ARelationName: string): TObject;
     function GetRelatedObjectForEntity(AEntity: T3; const ARelationName: string): TObject;
-    function GetRelatedObjectList(const ARelationName: string): TObjectList;     
+    function GetRelatedObjectList(const ARelationName: string): TObjectList;
     function GetRelatedObjectList(aEntity: T3; const ARelationName: string): TObjectList;
     function GetRelatedObjectListForEntity(AEntity: T3; const ARelationName: string): TObjectList;
     procedure SaveWithRelations;
@@ -160,9 +253,17 @@ type
   { Typed helper classes for safe type casting }
   { TdGRelatedObjectHelper }
   generic TdGRelatedObjectHelper<T: class> = class(TdObject)
+  public type
+    // Named alias of the typed list specialization: inline specializations
+    // cannot be referenced twice in one scope
+    TTypedList = specialize TFPGObjectList<T>;
   public
     class function SafeCast(AObject: TObject): T;
-    class function SafeCastList(AList: TObjectList): TObjectList;
+    // Typed view of a relation list: returns a non-owning TTypedList
+    // holding the entries that actually are T (others are skipped), an
+    // empty list for nil. The result list is the caller's to free; the
+    // items remain owned by their entity cache.
+    class function SafeCastList(AList: TObjectList): TTypedList;
   end;
 
 implementation
@@ -185,7 +286,6 @@ begin
   FLocalKey := ALocalKey;
   FMappingTable := AMappingTable;
   FLoadStrategy := lsLazy; // Lazy loading by default
-  FLoaded := False;
 end;
 
 { TdRelationList }
@@ -208,27 +308,49 @@ end;
 constructor TdRelationalEntity.Create;
 begin
   inherited Create;
-  FRelations := TdRelationList.Create;
   FRelationValues := TStringList.Create;
   FRelationValues.OwnsObjects := True; // Automatic memory management
-  InitializeRelations;
+  // Loaded flags are per-instance state (case-insensitive: relation names
+  // match SameText, like TdRelationList.FindByProperty); the relation map
+  // itself is NOT built here - it is shared per class in TdMetadataRegistry
+  // and built once by TdMetadataRegistry.MetadataFor, lazily on the first
+  // GetRelations call.
+  FLoadedRelations := TStringList.Create;
+  FLoadedRelations.CaseSensitive := False;
+  FLoadedRelations.Sorted := True;
+  FLoadedRelations.Duplicates := dupIgnore;
 end;
 
 destructor TdRelationalEntity.Destroy;
 begin
+  FLoadedRelations.Free;
   FRelationValues.Free;
-  FRelations.Free;
   inherited Destroy;
 end;
 
-procedure TdRelationalEntity.InitializeRelations;
+function TdRelationalEntity.GetRelations: TdRelationList;
+var
+  Building: TdRelationList;
 begin
-  ConfigureRelations(FRelations);
+  // Inside a metadata build for this class the registry hands out the
+  // relation list being filled, so HasMany & co. called from
+  // ConfigureRelations land in it instead of recursing into the registry.
+  Building := TdMetadataRegistry.BuildingListFor(ClassType);
+  if Building <> nil then
+    Result := Building
+  else
+    Result := TdMetadataRegistry.MetadataFor(ClassType).Relations;
 end;
 
-function TdRelationalEntity.GetRelations: TdRelationList;
+function TdRelationalEntity.IsRelationLoaded(const APropertyName: string): Boolean;
 begin
-  Result := FRelations;
+  Result := FLoadedRelations.IndexOf(APropertyName) >= 0;
+end;
+
+procedure TdRelationalEntity.MarkRelationLoaded(const APropertyName: string);
+begin
+  // Sorted + dupIgnore make the add itself idempotent
+  FLoadedRelations.Add(APropertyName);
 end;
 
 procedure TdRelationalEntity.SetRelationValue(const APropertyName: string; AValue: TObject);
@@ -259,29 +381,152 @@ end;
 procedure TdRelationalEntity.HasOne(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
   const AForeignKey: string; const ALocalKey: string);
 begin
-  FRelations.Add(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtOneToOne, AForeignKey,
+  GetRelations.Add(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtOneToOne, AForeignKey,
     ALocalKey));
 end;
 
 procedure TdRelationalEntity.HasMany(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
   const AForeignKey: string; const ALocalKey: string);
 begin
-  FRelations.Add(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtOneToMany, AForeignKey,
+  GetRelations.Add(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtOneToMany, AForeignKey,
     ALocalKey));
 end;
 
 procedure TdRelationalEntity.BelongsTo(const APropertyName: string; ATargetClass: TClass;
   const ATargetTableName: string; const AForeignKey: string; const ALocalKey: string);
 begin
-  FRelations.Add(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtManyToOne, AForeignKey,
+  GetRelations.Add(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtManyToOne, AForeignKey,
     ALocalKey));
 end;
 
 procedure TdRelationalEntity.BelongsToMany(const APropertyName: string; ATargetClass: TClass;
   const ATargetTableName: string; const AMappingTable, AForeignKey, ALocalKey: string);
 begin
-  FRelations.Add(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtManyToMany, AForeignKey,
+  GetRelations.Add(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtManyToMany, AForeignKey,
     ALocalKey, AMappingTable));
+end;
+
+{ TdClassMetadata }
+
+constructor TdClassMetadata.Create(AEntityClass: TClass);
+begin
+  inherited Create;
+  FEntityClass := AEntityClass;
+  FTableName := GetTableNameForClass(AEntityClass);
+  FPrimaryKeys := TStringList.Create;
+  FPrimaryKeys.Add(dDefaultPrimaryKeyName);
+  FRelations := TdRelationList.Create;
+end;
+
+destructor TdClassMetadata.Destroy;
+begin
+  FRelations.Free;
+  FPrimaryKeys.Free;
+  inherited Destroy;
+end;
+
+{ TdMetadataRegistry }
+
+constructor TdMetadataRegistry.Create;
+begin
+  inherited Create;
+  FMetadata := TStringList.Create;
+  FMetadata.Sorted := True;
+  FMetadata.Duplicates := dupError; // one metadata entry per class name
+  FMetadata.OwnsObjects := True;
+end;
+
+destructor TdMetadataRegistry.Destroy;
+begin
+  FMetadata.Free;
+  inherited Destroy;
+end;
+
+class function TdMetadataRegistry.Instance: TdMetadataRegistry;
+begin
+  if not Assigned(FInstance) then
+    FInstance := TdMetadataRegistry.Create;
+  Result := FInstance;
+end;
+
+class function TdMetadataRegistry.MetadataFor(AClass: TClass): TdClassMetadata;
+var
+  Reg: TdMetadataRegistry;
+  Index: Integer;
+  Meta: TdClassMetadata;
+  Entity: TdRelationalEntity;
+  ClassRef: TdRelationalEntityClass;
+  PrevClass: TClass;
+  PrevRelations: TdRelationList;
+  PrevMeta: TdClassMetadata;
+begin
+  if AClass = nil then
+    raise EdOpf.Create('Metadata entity class must not be nil.');
+  if not AClass.InheritsFrom(TdRelationalEntity) then
+    raise EdOpf.CreateFmt(
+      'Class "%s" does not support relations: relational entities must inherit TdRelationalEntity.',
+      [AClass.ClassName]);
+
+  Reg := Instance;
+  // Already under construction (a nested GetRelations of the class being
+  // built): hand out the metadata being filled instead of recursing
+  if Reg.FBuildingClass = AClass then
+    Exit(Reg.FBuildingMeta);
+
+  Index := Reg.FMetadata.IndexOf(AClass.ClassName);
+  if Index >= 0 then
+    Exit(TdClassMetadata(Reg.FMetadata.Objects[Index]));
+
+  Meta := TdClassMetadata.Create(AClass);
+  // One temporary instance carries the ConfigureRelations recipe of the
+  // class: it runs exactly once per class, its HasMany & co. calls resolve
+  // to the list under construction (see BuildingListFor), and the result
+  // becomes the shared metadata of every instance of the class.
+  PrevClass := Reg.FBuildingClass;
+  PrevRelations := Reg.FBuildingRelations;
+  PrevMeta := Reg.FBuildingMeta;
+  Reg.FBuildingClass := AClass;
+  Reg.FBuildingRelations := Meta.Relations;
+  Reg.FBuildingMeta := Meta;
+  try
+    ClassRef := TdRelationalEntityClass(AClass);
+    Entity := ClassRef.Create;
+    try
+      Entity.ConfigureRelations(Meta.Relations);
+    finally
+      Entity.Free;
+    end;
+  finally
+    Reg.FBuildingClass := PrevClass;
+    Reg.FBuildingRelations := PrevRelations;
+    Reg.FBuildingMeta := PrevMeta;
+  end;
+  Reg.FMetadata.AddObject(AClass.ClassName, Meta);
+  Result := Meta;
+end;
+
+class function TdMetadataRegistry.RelationsOf(AClass: TClass): TdRelationList;
+begin
+  Result := MetadataFor(AClass).Relations;
+end;
+
+class function TdMetadataRegistry.BuildingListFor(AClass: TClass): TdRelationList;
+begin
+  if Assigned(FInstance) and (FInstance.FBuildingClass = AClass) then
+    Result := FInstance.FBuildingRelations
+  else
+    Result := nil;
+end;
+
+class procedure TdMetadataRegistry.ClearRegistry;
+begin
+  if Assigned(FInstance) then
+  begin
+    FInstance.FMetadata.Clear; // frees the metadata objects
+    FInstance.FBuildingClass := nil;
+    FInstance.FBuildingRelations := nil;
+    FInstance.FBuildingMeta := nil;
+  end;
 end;
 
 { TdGRelationalOpf }
@@ -321,7 +566,7 @@ begin
     raise EdOpf.CreateFmt('Relation "%s" not found in entity "%s"',
       [ARelationName, AEntity.ClassName]);
 
-  if RelInfo.Loaded then
+  if RelEntity.IsRelationLoaded(ARelationName) then
     Exit; // Already loaded
 
   // Getting the name of the target table
@@ -413,7 +658,7 @@ begin
         end;
     end;
 
-    RelInfo.Loaded := True;
+    RelEntity.MarkRelationLoaded(ARelationName);
 
   finally
     TempQuery.Free;
@@ -625,7 +870,7 @@ begin
         raise EdOpf.CreateFmt('Relation "%s" not found in entity "%s"',
           [ARelationName, OwnerEntity.ClassName]);
 
-      if RelInfo.Loaded then
+      if RelEntity.IsRelationLoaded(ARelationName) then
         Continue; // already loaded, never overwrite
 
       RowOwnerKey := GetKeyPropValue(OwnerEntity, RelInfo.LocalKey);
@@ -829,7 +1074,7 @@ begin
       // The batch replaces the per-entity lazy load: later LoadRelation
       // calls must not re-query for these entities.
       for I := 0 to KeyMap.Count - 1 do
-        GetRelationalEntity(T3(KeyMap.Objects[I])).GetRelations.FindByProperty(ARelationName).Loaded := True;
+        GetRelationalEntity(T3(KeyMap.Objects[I])).MarkRelationLoaded(ARelationName);
     end;
   finally
     KeyMap.Free;
@@ -947,6 +1192,27 @@ end;
 
 { TdGRelationalEntityOpf }
 
+destructor TdGRelationalEntityOpf.Destroy;
+begin
+  FRelEngine.Free;
+  inherited Destroy;
+end;
+
+function TdGRelationalEntityOpf.RelEngine: TEngine;
+begin
+  // One engine per facade instead of a fresh OPF per call; rebuilt only
+  // when the table is replaced (SetTable), because the per-call engines
+  // it replaces always picked up the current table name.
+  if FRelEngine = nil then
+    FRelEngine := TEngine.Create(Connection, Table.Name)
+  else if FRelEngine.Table.Name <> Table.Name then
+  begin
+    FRelEngine.Free;
+    FRelEngine := TEngine.Create(Connection, Table.Name);
+  end;
+  Result := FRelEngine;
+end;
+
 function TdGRelationalEntityOpf.IsRelationalEntity: Boolean;
 begin
   Result := Supports(FEntity, IdRelationalEntity);
@@ -959,109 +1225,58 @@ begin
 end;
 
 procedure TdGRelationalEntityOpf.LoadRelation(const ARelationName: string);
-var
-  RelOpf: specialize TdGRelationalOpf<T1, T2, T3>;
 begin
-  RelOpf := specialize TdGRelationalOpf<T1, T2, T3>.Create(FConnection, FTable.Name);
-  try
-    RelOpf.LoadRelation(FEntity, ARelationName);
-  finally
-    RelOpf.Free;
-  end;
+  RelEngine.LoadRelation(FEntity, ARelationName);
 end;
 
 procedure TdGRelationalEntityOpf.LoadRelationForEntity(AEntity: T3; const ARelationName: string);
-var
-  RelOpf: specialize TdGRelationalOpf<T1, T2, T3>;
 begin
-  RelOpf := specialize TdGRelationalOpf<T1, T2, T3>.Create(FConnection, FTable.Name);
-  try
-    RelOpf.LoadRelation(AEntity, ARelationName);
-  finally
-    RelOpf.Free;
-  end;
+  RelEngine.LoadRelation(AEntity, ARelationName);
 end;
 
 procedure TdGRelationalEntityOpf.LoadAllRelations;
-var
-  RelOpf: specialize TdGRelationalOpf<T1, T2, T3>;
 begin
-  RelOpf := specialize TdGRelationalOpf<T1, T2, T3>.Create(FConnection, FTable.Name);
-  try
-    RelOpf.LoadAllRelations(FEntity);
-  finally
-    RelOpf.Free;
-  end;
+  RelEngine.LoadAllRelations(FEntity);
 end;
 
 procedure TdGRelationalEntityOpf.LoadAllRelationsForEntity(AEntity: T3);
-var
-  RelOpf: specialize TdGRelationalOpf<T1, T2, T3>;
 begin
-  RelOpf := specialize TdGRelationalOpf<T1, T2, T3>.Create(FConnection, FTable.Name);
-  try
-    RelOpf.LoadAllRelations(AEntity);
-  finally
-    RelOpf.Free;
-  end;
+  RelEngine.LoadAllRelations(AEntity);
 end;
 
 function TdGRelationalEntityOpf.GetRelatedObject(const ARelationName: string): TObject;
 begin
-  Result:=GetRelatedObject(FEntity, ARelationName);
+  Result := GetRelatedObject(FEntity, ARelationName);
 end;
 
 function TdGRelationalEntityOpf.GetRelatedObjectForEntity(AEntity: T3; const ARelationName: string): TObject;
-var
-  RelOpf: specialize TdGRelationalOpf<T1, T2, T3>;
 begin
-  RelOpf := specialize TdGRelationalOpf<T1, T2, T3>.Create(FConnection, FTable.Name);
-  try
-    Result := RelOpf.GetRelatedObject(AEntity, ARelationName);
-  finally
-    RelOpf.Free;
-  end;
+  Result := RelEngine.GetRelatedObject(AEntity, ARelationName);
 end;
 
 function TdGRelationalEntityOpf.GetRelatedObject(aEntity: T3; const ARelationName: string): TObject;
-var
-  RelOpf: specialize TdGRelationalOpf<T1, T2, T3>;
 begin
-  RelOpf := specialize TdGRelationalOpf<T1, T2, T3>.Create(FConnection, FTable.Name);
-  try
-    Result := RelOpf.GetRelatedObject(aEntity, ARelationName);
-  finally
-    RelOpf.Free;
-  end;
+  Result := RelEngine.GetRelatedObject(aEntity, ARelationName);
 end;
 
 function TdGRelationalEntityOpf.GetRelatedObjectList(const ARelationName: string): TObjectList;
 begin
-  Result:=GetRelatedObjectList(FEntity, ARelationName);
+  Result := GetRelatedObjectList(FEntity, ARelationName);
 end;
 
 function TdGRelationalEntityOpf.GetRelatedObjectList(aEntity: T3; const ARelationName: string): TObjectList;
-var
-  RelOpf: specialize TdGRelationalOpf<T1, T2, T3>;
 begin
-  RelOpf := specialize TdGRelationalOpf<T1, T2, T3>.Create(FConnection, FTable.Name);
-  try
-    Result := RelOpf.GetRelatedObjectList(AEntity, ARelationName);
-  finally
-    RelOpf.Free;
-  end;
+  Result := RelEngine.GetRelatedObjectList(aEntity, ARelationName);
 end;
 
 function TdGRelationalEntityOpf.GetRelatedObjectListForEntity(AEntity: T3; const ARelationName: string): TObjectList;
-var
-  RelOpf: specialize TdGRelationalOpf<T1, T2, T3>;
 begin
-  RelOpf := specialize TdGRelationalOpf<T1, T2, T3>.Create(FConnection, FTable.Name);
-  try
-    Result := RelOpf.GetRelatedObjectList(AEntity, ARelationName);
-  finally
-    RelOpf.Free;
-  end;
+  Result := RelEngine.GetRelatedObjectList(AEntity, ARelationName);
+end;
+
+procedure TdGRelationalEntityOpf.SaveWithRelations;
+begin
+  RelEngine.SaveWithRelations(FEntity);
 end;
 
 { TdGRelatedObjectHelper }
@@ -1074,12 +1289,13 @@ begin
     Result := nil;
 end;
 
-class function TdGRelatedObjectHelper.SafeCastList(AList: TObjectList): TObjectList;
+class function TdGRelatedObjectHelper.SafeCastList(AList: TObjectList): TdGRelatedObjectHelper.TTypedList;
 var
   I: Integer;
   CastedItem: T;
 begin
-  Result := TObjectList.Create(False); // Doesn't own objects
+  // Non-owning typed view: the items stay owned by their entity cache
+  Result := TTypedList.Create(False);
   if AList = nil then
     Exit;
 
@@ -1091,16 +1307,7 @@ begin
   end;
 end;
 
-procedure TdGRelationalEntityOpf.SaveWithRelations;
-var
-  RelOpf: specialize TdGRelationalOpf<T1, T2, T3>;
-begin
-  RelOpf := specialize TdGRelationalOpf<T1, T2, T3>.Create(FConnection, FTable.Name);
-  try
-    RelOpf.SaveWithRelations(FEntity);
-  finally
-    RelOpf.Free;
-  end;
-end;
+finalization
+  FreeAndNil(TdMetadataRegistry.FInstance);
 
 end.

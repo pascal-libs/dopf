@@ -8,28 +8,35 @@ uses
 
 type
 
+  TPerson = class;
   TOrder = class;
   TProfile = class;
+  TOrderItem = class;
 
   // Entities
-  { TPerson }
-  TPerson = class(TdRelationalEntity)
+  { TOrderItem }
+  TOrderItem = class(TdRelationalEntity)
   private
-    FId: Integer;
-    FName: string;
-    FEmail: string;
+    FId: Int64;
+    FOrderId: Int64;
+    FProductName: string;
+    FQuantity: Integer;
+    FPrice: Double;
   public
     procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
-    // Procedures for convenient access to relation data
-    function GetOrders: TObjectList;
-    function GetProfile: TProfile;
+
+    function GetOrder: TOrder;
   published
-    property id: Integer read FId write FId;
-    property Name: string read FName write FName;
-    property Email: string read FEmail write FEmail;
+    property Id: Int64 read FId write FId;
+    property OrderId: Int64 read FOrderId write FOrderId;
+    property ProductName: string read FProductName write FProductName;
+    property Quantity: Integer read FQuantity write FQuantity;
+    property Price: Double read FPrice write FPrice;
   end;
 
-  TOrderItem = class;
+  // Typed relation collections (TFPGObjectList): iterating them needs no
+  // casts and no SafeCast scaffolding
+  TOrderItemList = specialize TFPGObjectList<TOrderItem>;
 
   { TOrder }
   TOrder = class(TdRelationalEntity)
@@ -42,13 +49,15 @@ type
     procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
 
     function GetPerson: TPerson;
-    function GetOrderItems: TObjectList;
+    function GetOrderItems: TOrderItemList;
   published
     property Id: Int64 read FId write FId;
     property Person_Id: Int64 read FPersonId write FPersonId;
     property Amount: Double read FAmount write FAmount;
     property Order_Date: TDateTime read FOrderDate write FOrderDate;
   end;
+
+  TOrderList = specialize TFPGObjectList<TOrder>;
 
   { TProfile }
   TProfile = class(TdRelationalEntity)
@@ -68,24 +77,21 @@ type
     property Avatar: string read FAvatar write FAvatar;
   end;
 
-  { TOrderItem }
-  TOrderItem = class(TdRelationalEntity)
+  { TPerson }
+  TPerson = class(TdRelationalEntity)
   private
-    FId: Int64;
-    FOrderId: Int64;
-    FProductName: string;
-    FQuantity: Integer;
-    FPrice: Double;
+    FId: Integer;
+    FName: string;
+    FEmail: string;
   public
     procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
-
-    function GetOrder: TOrder;
+    // Procedures for convenient access to relation data
+    function GetOrders: TOrderList;
+    function GetProfile: TProfile;
   published
-    property Id: Int64 read FId write FId;
-    property OrderId: Int64 read FOrderId write FOrderId;
-    property ProductName: string read FProductName write FProductName;
-    property Quantity: Integer read FQuantity write FQuantity;
-    property Price: Double read FPrice write FPrice;
+    property id: Integer read FId write FId;
+    property Name: string read FName write FName;
+    property Email: string read FEmail write FEmail;
   end;
 
   // Types of the OPF
@@ -121,13 +127,21 @@ begin
   HasOne('Profile', TProfile, 'profiles', 'person_id', 'id');
 end;
 
-function TPerson.GetOrders: TObjectList;
+function TPerson.GetOrders: TOrderList;
 var
   PersonOpf: TPersonOpf;
+  RawList: TObjectList;
 begin
   PersonOpf := TPersonOpf.Create(GetConnection, 'person');
   try
-    Result := PersonOpf.GetRelatedObjectListForEntity(Self, 'Orders');
+    // GetRelatedObjectListForEntity returns a caller-owned copy: free it
+    // after building the typed view
+    RawList := PersonOpf.GetRelatedObjectListForEntity(Self, 'Orders');
+    try
+      Result := specialize TdGRelatedObjectHelper<TOrder>.SafeCastList(RawList);
+    finally
+      RawList.Free;
+    end;
   finally
     PersonOpf.Free;
   end;
@@ -172,13 +186,20 @@ begin
   end;
 end;
 
-function TOrder.GetOrderItems: TObjectList;
+function TOrder.GetOrderItems: TOrderItemList;
 var
   OrderOpf: TOrderOpf;
+  RawList: TObjectList;
 begin
   OrderOpf := TOrderOpf.Create(GetConnection, 'orders');
   try
-    Result := OrderOpf.GetRelatedObjectListForEntity(Self, 'OrderItems');
+    // caller-owned copy, freed after the typed view is built
+    RawList := OrderOpf.GetRelatedObjectListForEntity(Self, 'OrderItems');
+    try
+      Result := specialize TdGRelatedObjectHelper<TOrderItem>.SafeCastList(RawList);
+    finally
+      RawList.Free;
+    end;
   finally
     OrderOpf.Free;
   end;
@@ -357,9 +378,8 @@ end;
 procedure DemonstrateRelations;
 var
   personOpf: TPersonOpf;
-  orders: TObjectList;
+  orders: TOrderList;
   profile: TProfile;
-  i: Integer;
   aOrder: TOrder;
 begin
   WriteLn('');
@@ -384,18 +404,15 @@ begin
       else
         WriteLn('No profile found.');
 
-      // Load orders (One-to-Many)
+      // Load orders (One-to-Many): typed collection, no casts
       WriteLn('Loading orders...');
       orders := personOpf.Entity.GetOrders;
       if Assigned(orders) then
       try
         WriteLn('Orders count: ', orders.Count);
-        for i := 0 to orders.Count - 1 do
-        begin
-          aOrder := orders[i] as TOrder;
+        for aOrder in orders do
           WriteLn('  Order #', aOrder.Id, ': ', FormatFloat('0.00', aOrder.Amount), ' on ',
             DateTimeToStr(aOrder.Order_Date));
-        end;
       finally
         orders.Free;
       end;

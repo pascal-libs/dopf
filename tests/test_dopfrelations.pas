@@ -5,7 +5,7 @@ unit test_dOpfRelations;
 interface
 
 uses
-  fpcunit, testregistry, dOpfRelations, dSqlBuilder, Classes, SysUtils, fgl
+  fpcunit, testregistry, dOpfRelations, dOpf, dSqlBuilder, Classes, SysUtils, fgl
   ;
 
 type
@@ -36,6 +36,27 @@ type
     property Amount: Double read FAmount write FAmount;
   end;
 
+  { TSetupEntity - throwaway entity with no configured relations: the
+    fixture that mutates the class relation map at runtime must not
+    pollute the (shared, per-class) metadata of the other fixtures }
+  TSetupEntity = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  end;
+
+  { TMetaPerson / TMetaOrder - metadata build counters: every
+    ConfigureRelations run increments GMetaBuilds, so the "built once per
+    class" guarantee of TdMetadataRegistry can be asserted }
+  TMetaPerson = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  end;
+
+  TMetaOrder = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  end;
+
   { Test classes }
   TTestRelationInfo = class(TTestCase)
   published
@@ -55,6 +76,21 @@ type
     procedure TestConfigureRelations;
     procedure TestRelationSetupMethods;
     procedure TestRelationValueStorage;
+  end;
+
+  { TTestClassMetadata - per-class metadata registry (stage 10): metadata
+    built once per class, shared by all instances, loaded state per instance }
+  TTestClassMetadata = class(TTestCase)
+  protected
+    procedure SetUp; override;
+    procedure TearDown; override;
+  published
+    procedure TestMetadataBuiltOncePerClass;
+    procedure TestMetadataSharedAcrossInstances;
+    procedure TestLoadedStateIsPerInstance;
+    procedure TestClassMetadataProperties;
+    procedure TestClearRegistry;
+    procedure TestMetadataRejectsNonRelationalClass;
   end;
 
   TTestRelationSelectBuilder = class(TTestCase)
@@ -81,6 +117,9 @@ type
 
 implementation
 
+var
+  GMetaBuilds: Integer; // incremented by TMetaPerson.ConfigureRelations
+
 { TTestPerson }
 
 procedure TTestPerson.ConfigureRelations(ARelations: TdRelationList);
@@ -93,6 +132,28 @@ end;
 procedure TTestOrder.ConfigureRelations(ARelations: TdRelationList);
 begin
   BelongsTo('Person', TTestPerson, 'id', 'person_id');
+end;
+
+{ TSetupEntity }
+
+procedure TSetupEntity.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // no relations
+end;
+
+{ TMetaPerson }
+
+procedure TMetaPerson.ConfigureRelations(ARelations: TdRelationList);
+begin
+  Inc(GMetaBuilds);
+  HasMany('Orders', TMetaOrder, 'orders', 'person_id');
+end;
+
+{ TMetaOrder }
+
+procedure TMetaOrder.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // no relations
 end;
 
 { TTestRelationInfo }
@@ -109,7 +170,6 @@ begin
     AssertEquals('Relation type', Ord(rtOneToMany), Ord(RelInfo.RelationType));
     AssertEquals('Foreign key', 'person_id', RelInfo.ForeignKey);
     AssertEquals('Local key default', 'id', RelInfo.LocalKey);
-    AssertFalse('Should not be loaded initially', RelInfo.Loaded);
   finally
     RelInfo.Free;
   end;
@@ -126,9 +186,6 @@ begin
 
     RelInfo.LoadStrategy := lsEager;
     AssertEquals('Load strategy changed', Ord(lsEager), Ord(RelInfo.LoadStrategy));
-
-    RelInfo.Loaded := True;
-    AssertTrue('Loaded status changed', RelInfo.Loaded);
   finally
     RelInfo.Free;
   end;
@@ -215,41 +272,52 @@ end;
 
 procedure TTestRelationalEntity.TestRelationSetupMethods;
 var
-  Person: TTestPerson;
+  Entity, Entity2: TSetupEntity;
   Relations: TdRelationList;
   RelInfo: TdRelationInfo;
 begin
-  Person := TTestPerson.Create;
+  // The setup methods register relations in the class' SHARED relation
+  // map, so they run against a throwaway entity class instead of
+  // polluting the metadata used by the other fixtures
+  Entity := TSetupEntity.Create;
   try
-    Relations := Person.GetRelations;
-    Relations.Clear; // Clear automatically created relations
+    Relations := Entity.GetRelations;
+    AssertEquals('Fresh class has no relations', 0, Relations.Count);
 
     // Test HasOne
-    Person.HasOne('Profile', TTestPerson, 'persons', 'person_id');
+    Entity.HasOne('Profile', TTestPerson, 'persons', 'person_id');
     AssertEquals('Should have one relation after HasOne', 1, Relations.Count);
     RelInfo := Relations[0];
     AssertEquals('HasOne relation type', Ord(rtOneToOne), Ord(RelInfo.RelationType));
 
     // Test HasMany
-    Person.HasMany('Orders', TTestOrder, 'orders', 'person_id');
+    Entity.HasMany('Orders', TTestOrder, 'orders', 'person_id');
     AssertEquals('Should have two relations after HasMany', 2, Relations.Count);
     RelInfo := Relations[1];
     AssertEquals('HasMany relation type', Ord(rtOneToMany), Ord(RelInfo.RelationType));
 
     // Test BelongsTo
-    Person.BelongsTo('Company', TTestPerson, 'persons', 'company_id');
+    Entity.BelongsTo('Company', TTestPerson, 'persons', 'company_id');
     AssertEquals('Should have three relations after BelongsTo', 3, Relations.Count);
     RelInfo := Relations[2];
     AssertEquals('BelongsTo relation type', Ord(rtManyToOne), Ord(RelInfo.RelationType));
 
     // Test BelongsToMany
-    Person.BelongsToMany('Tags', TTestOrder, 'tags', 'person_tags', 'tag_id', 'person_id');
+    Entity.BelongsToMany('Tags', TTestOrder, 'tags', 'person_tags', 'tag_id', 'person_id');
     AssertEquals('Should have four relations after BelongsToMany', 4, Relations.Count);
     RelInfo := Relations[3];
     AssertEquals('BelongsToMany relation type', Ord(rtManyToMany), Ord(RelInfo.RelationType));
     AssertEquals('Mapping table', 'person_tags', RelInfo.MappingTable);
+
+    // The map is class metadata: a second instance sees the same list
+    Entity2 := TSetupEntity.Create;
+    try
+      AssertSame('Relation map is shared by the class', Relations, Entity2.GetRelations);
+    finally
+      Entity2.Free;
+    end;
   finally
-    Person.Free;
+    Entity.Free;
   end;
 end;
 
@@ -422,10 +490,124 @@ begin
   end;
 end;
 
+{ TTestClassMetadata }
+
+procedure TTestClassMetadata.SetUp;
+begin
+  inherited SetUp;
+  TdMetadataRegistry.ClearRegistry;
+  GMetaBuilds := 0;
+end;
+
+procedure TTestClassMetadata.TearDown;
+begin
+  TdMetadataRegistry.ClearRegistry;
+  inherited TearDown;
+end;
+
+procedure TTestClassMetadata.TestMetadataBuiltOncePerClass;
+var
+  People: array[0..999] of TMetaPerson;
+  I: Integer;
+begin
+  // 1000 instances of one class share the metadata: ConfigureRelations
+  // (the build counter) must run exactly once, on the first access
+  for I := 0 to High(People) do
+    People[I] := TMetaPerson.Create;
+  try
+    for I := 0 to High(People) do
+    begin
+      AssertNotNull('Relation map available for every instance', People[I].GetRelations);
+      AssertFalse('Nothing loaded on a fresh instance', People[I].IsRelationLoaded('Orders'));
+    end;
+    AssertEquals('ConfigureRelations must run once per class', 1, GMetaBuilds);
+  finally
+    for I := 0 to High(People) do
+      People[I].Free;
+  end;
+end;
+
+procedure TTestClassMetadata.TestMetadataSharedAcrossInstances;
+var
+  P1, P2: TMetaPerson;
+begin
+  P1 := TMetaPerson.Create;
+  P2 := TMetaPerson.Create;
+  try
+    AssertSame('Instances of one class share the relation map', P1.GetRelations, P2.GetRelations);
+    AssertEquals('Relations configured by the recipe', 1, P1.GetRelations.Count);
+  finally
+    P2.Free;
+    P1.Free;
+  end;
+end;
+
+procedure TTestClassMetadata.TestLoadedStateIsPerInstance;
+var
+  P1, P2: TMetaPerson;
+begin
+  P1 := TMetaPerson.Create;
+  P2 := TMetaPerson.Create;
+  try
+    AssertFalse(P1.IsRelationLoaded('Orders'));
+    P1.MarkRelationLoaded('Orders');
+    AssertTrue('Owner instance reports loaded', P1.IsRelationLoaded('Orders'));
+    AssertFalse('Loaded state must not leak to another instance of the same class',
+      P2.IsRelationLoaded('Orders'));
+    // marking again is idempotent and matches names SameText-style, like
+    // TdRelationList.FindByProperty does
+    P1.MarkRelationLoaded('Orders');
+    P1.MarkRelationLoaded('orders');
+    AssertTrue(P1.IsRelationLoaded('Orders'));
+  finally
+    P2.Free;
+    P1.Free;
+  end;
+end;
+
+procedure TTestClassMetadata.TestClassMetadataProperties;
+var
+  Meta: TdClassMetadata;
+begin
+  Meta := TdMetadataRegistry.MetadataFor(TMetaPerson);
+  AssertSame('Entity class round-trips', TMetaPerson, Meta.EntityClass);
+  AssertEquals('Primary key defaults to the standard key', 1, Meta.PrimaryKeys.Count);
+  AssertEquals('Primary key name', dDefaultPrimaryKeyName, Meta.PrimaryKeys[0]);
+  // no table registered for TMetaPerson: GetTableNameForClass falls back
+  // to the lowercased class name without the leading T
+  AssertEquals('Table name falls back to the mangled class name', 'metaperson', Meta.TableName);
+  AssertEquals('Relation map filled from ConfigureRelations', 1, Meta.Relations.Count);
+  AssertEquals('Relation property name', 'Orders', Meta.Relations[0].PropertyName);
+end;
+
+procedure TTestClassMetadata.TestClearRegistry;
+var
+  MetaBefore, MetaAfter: TdClassMetadata;
+begin
+  MetaBefore := TdMetadataRegistry.MetadataFor(TMetaPerson);
+  AssertEquals('Built on first access', 1, GMetaBuilds);
+  TdMetadataRegistry.ClearRegistry;
+  MetaAfter := TdMetadataRegistry.MetadataFor(TMetaPerson);
+  AssertNotSame('ClearRegistry forces a rebuild', MetaBefore, MetaAfter);
+  AssertEquals('ConfigureRelations runs again after the clear', 2, GMetaBuilds);
+end;
+
+procedure TTestClassMetadata.TestMetadataRejectsNonRelationalClass;
+begin
+  try
+    TdMetadataRegistry.MetadataFor(TObject);
+    Fail('MetadataFor must reject a class outside the TdRelationalEntity hierarchy');
+  except
+    on E: EdOpf do
+      AssertTrue('Expected the relations error', Pos('TdRelationalEntity', E.Message) > 0);
+  end;
+end;
+
 initialization
   RegisterTest(TTestRelationInfo);
   RegisterTest(TTestRelationList);
   RegisterTest(TTestRelationalEntity);
+  RegisterTest(TTestClassMetadata);
   RegisterTest(TTestRelationSelectBuilder);
 
 end.
