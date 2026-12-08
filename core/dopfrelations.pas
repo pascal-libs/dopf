@@ -269,10 +269,11 @@ type
     //
     // Only HasMany (rtOneToMany) and HasOne (rtOneToOne) relations are
     // supported: BelongsTo/BelongsToMany have no single-join shape - load
-    // them with LoadRelationForList. The entity class must inherit
-    // TdRelationalEntity, the relations come from its class metadata; a
-    // relational target also projects its configured key columns so the
-    // split can tell same-valued rows apart (a plain target does not).
+    // them with LoadRelationForList. The entity class and every requested
+    // relation's target must inherit TdRelationalEntity: the relations
+    // come from the class metadata, the targets are built through the
+    // typed class reference and identified by their configured key
+    // columns (plain targets load with LoadRelation/LoadRelationForList).
     // Children load shallow (their own relations stay unloaded); the
     // parents' requested relations are marked loaded, so a later
     // LoadRelation does not re-query. Child order within a relation is
@@ -1390,6 +1391,14 @@ begin
     if not (Rels[I].RelationType in [rtOneToMany, rtOneToOne]) then
       raise EdOpf.CreateFmt('Relation "%s" cannot be eager-joined: load it with LoadRelationForList.',
         [ARelationNames[I]]);
+    // The eager path is metadata-driven end to end: the children are
+    // built through the typed class reference (TClass.Create would
+    // static-bind TObject.Create in FPC and skip a virtual constructor's
+    // initialization) and identified by their configured key columns,
+    // which only the class metadata knows
+    if not Rels[I].TargetClass.InheritsFrom(TdRelationalEntity) then
+      raise EdOpf.CreateFmt('Target "%s" of relation "%s" is not a relational entity: eager loading needs TdRelationalEntity targets.',
+        [Rels[I].TargetClass.ClassName, ARelationNames[I]]);
 
     TargetTableName := Rels[I].TargetTableName;
     if TargetTableName.IsEmpty then
@@ -1414,16 +1423,12 @@ begin
     // The child identity of the split needs the target's database key
     // columns: two target rows that agree on every published value (the
     // target does not even publish its key) must not collapse into one
-    // attached child. A relational target takes its key columns from the
-    // class metadata; a plain target has none to project, its rows are
-    // told apart by the projected values only
-    if Rels[I].TargetClass.InheritsFrom(TdRelationalEntity) then
-    begin
-      TargetKeys := TdMetadataRegistry.MetadataFor(Rels[I].TargetClass).PrimaryKeys;
-      for J := 0 to Pred(TargetKeys.Count) do
-        if Pos(',' + LowerCase(TargetKeys[J]) + ',', ',' + Legs[I].Columns + ',') = 0 then
-          Legs[I].Columns := Legs[I].Columns + ',' + LowerCase(TargetKeys[J]);
-    end;
+    // attached child. The key columns come from the target's class
+    // metadata (the target is relational, checked above)
+    TargetKeys := TdMetadataRegistry.MetadataFor(Rels[I].TargetClass).PrimaryKeys;
+    for J := 0 to Pred(TargetKeys.Count) do
+      if Pos(',' + LowerCase(TargetKeys[J]) + ',', ',' + Legs[I].Columns + ',') = 0 then
+        Legs[I].Columns := Legs[I].Columns + ',' + LowerCase(TargetKeys[J]);
   end;
 
   // Parent columns follow the List convention (the published properties of
@@ -1614,10 +1619,9 @@ begin
         // list shifts indexes when a later parent sorts before an earlier
         // one (a string key 'abc' precedes 'b' in SQL but not in the
         // length-prefixed encoding), so indexes are no identity. The
-        // child tuple includes the target's key columns (projected for
-        // relational targets above), so distinct target rows are told
-        // apart even when their published values coincide; a plain
-        // target's rows are told apart by the projected values only
+        // child tuple includes the target's key columns (projected from
+        // the class metadata), so distinct target rows are told apart
+        // even when their published values coincide
         Rel := TdRelationalEntity(Parent);
         for R := 0 to High(Rels) do
           if not ChildKeyFields[R].IsNull then
@@ -1638,17 +1642,12 @@ begin
                 Continue; // Cartesian repeat of an already attached child
               AttachedKeys.Add(AttachKey);
             end;
-            // TClass.Create static-binds TObject.Create (TObject.Create is
-            // not virtual in FPC): called through the plain TClass it would
-            // build raw TObject instances and the field fill would write
-            // past their allocation. A relational target goes through the
-            // typed class reference, which dispatches the virtual
-            // constructor and builds a full entity; a plain target gets the
-            // raw TClass.Create, like LoadRelation's children
-            if Rels[R].TargetClass.InheritsFrom(TdRelationalEntity) then
-              Child := TdRelationalEntityClass(Rels[R].TargetClass).Create
-            else
-              Child := Rels[R].TargetClass.Create;
+            // Through the typed class reference: TClass.Create
+            // static-binds TObject.Create in FPC (TObject.Create is not
+            // virtual) and would skip a virtual constructor's
+            // initialization - the target is a relational entity, checked
+            // before the query was built
+            Child := TdRelationalEntityClass(Rels[R].TargetClass).Create;
             try
               dGetFields(Child, FQuery.Fields, ChildResolved[R], FQuery.Nulls, FQuery.UseUtf8);
             except

@@ -155,6 +155,15 @@ type
     property Title: string read FTitle write FTitle;
   end;
 
+  { TEagerPlain - a plain target: LoadWith refuses it, its construction
+    could not be dispatched through TClass }
+  TEagerPlain = class(TObject)
+  private
+    FTitle: string;
+  published
+    property Title: string read FTitle write FTitle;
+  end;
+
   { Parameter source for the condition test }
   { TEagerNameParams }
   TEagerNameParams = class(TdObject)
@@ -254,6 +263,8 @@ begin
   HasMany('Children', TEagerPerson, 'epersons', 'parentid', 'id');
   // the target publishes neither its key nor the ownerid foreign key
   HasMany('Loose', TEagerLoose, 'looses', 'ownerid', 'id');
+  // declared to prove the eager JOIN refuses a plain target
+  HasMany('Plain', TEagerPlain, 'looses', 'ownerid', 'id');
 end;
 
 { TEagerOrder }
@@ -1207,6 +1218,16 @@ begin
       on E: EdOpf do
         AssertTrue('Expected the eager-join refusal, got: ' + E.Message,
           Pos('LoadRelationForList', E.Message) > 0);
+    end;
+
+    // a plain target cannot be constructed or identified metadata-driven
+    try
+      PersonOpf.LoadWith(Persons, ['Plain']);
+      Fail('a plain target must be refused');
+    except
+      on E: EdOpf do
+        AssertTrue('Expected the plain-target refusal, got: ' + E.Message,
+          Pos('needs TdRelationalEntity targets', E.Message) > 0);
     end;
 
     try
