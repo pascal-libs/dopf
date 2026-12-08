@@ -46,6 +46,10 @@ type
     constructor Create(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
       ARelationType: TdRelationType; const AForeignKey: string; const ALocalKey: string = 'id';
       const AMappingTable: string = '');
+    // True when AOther declares the same relation: equal type, target
+    // class, table, keys and mapping table. The load strategy is a
+    // setting, not part of the declaration.
+    function IsSameDeclaration(AOther: TdRelationInfo): Boolean;
     property RelationType: TdRelationType read FRelationType;
     property PropertyName: string read FPropertyName;
     property TargetClass: TClass read FTargetClass;
@@ -106,8 +110,12 @@ type
     // Convenience methods for configuring relations: they declare a
     // relation in the class' shared relation map and are normally called
     // from ConfigureRelations. A relation name is unique per class:
-    // declaring a relation again under the same name replaces the earlier
-    // declaration (in place), so repeated declarations never grow the map.
+    // inside ConfigureRelations the latest declaration of a name wins.
+    // Once the class metadata is built, repeating the same declaration
+    // changes nothing (an entity may declare its relations in its
+    // constructor), and declaring a DIFFERENT relation under an existing
+    // name raises EdOpf: loaders hold the published declaration, so it
+    // is never replaced.
     //
     // HasOne/HasMany: AForeignKey names the column of the TARGET table
     // that holds the owner key (orders.person_id), ALocalKey names the key
@@ -329,6 +337,14 @@ begin
   FLoadStrategy := lsLazy; // Lazy loading by default
 end;
 
+function TdRelationInfo.IsSameDeclaration(AOther: TdRelationInfo): Boolean;
+begin
+  Result := (AOther <> nil) and (FRelationType = AOther.FRelationType) and
+    (FTargetClass = AOther.FTargetClass) and SameText(FTargetTableName, AOther.FTargetTableName) and
+    SameText(FForeignKey, AOther.FForeignKey) and SameText(FLocalKey, AOther.FLocalKey) and
+    SameText(FMappingTable, AOther.FMappingTable);
+end;
+
 { TdRelationList }
 
 function TdRelationList.FindByProperty(const APropertyName: string): TdRelationInfo;
@@ -411,19 +427,32 @@ end;
 procedure TdRelationalEntity.RegisterRelation(AInfo: TdRelationInfo);
 var
   Relations: TdRelationList;
-  I: Integer;
+  Existing: TdRelationInfo;
+  Name: string;
 begin
   Relations := GetRelations;
-  // The map is shared by the whole class, so a repeated declaration (an
-  // entity whose constructor registers its relations, for instance) must
-  // replace the earlier one instead of growing the map on every instance
-  for I := 0 to Relations.Count - 1 do
-    if SameText(Relations[I].PropertyName, AInfo.PropertyName) then
-    begin
-      Relations[I] := AInfo; // the list frees the replaced TdRelationInfo
-      Exit;
-    end;
-  Relations.Add(AInfo);
+  Existing := Relations.FindByProperty(AInfo.PropertyName);
+  if Existing = nil then
+    Relations.Add(AInfo)
+  // Inside the build the list is still private to the recipe, so the
+  // latest declaration of a name replaces the earlier one
+  else if TdMetadataRegistry.BuildingListFor(ClassType) <> nil then
+    Relations[Relations.IndexOf(Existing)] := AInfo // frees the replaced one
+  // The published map is read without a lock by loaders that keep the
+  // TdRelationInfo they found, so it is never modified after the build:
+  // a declaration repeated after the build (an entity declaring its
+  // relations in its constructor does so on every instance) is dropped
+  // when it matches the published one, and refused when it differs
+  else if Existing.IsSameDeclaration(AInfo) then
+    AInfo.Free
+  else
+  begin
+    Name := AInfo.PropertyName;
+    AInfo.Free;
+    raise EdOpf.CreateFmt(
+      'Relation "%s" of class "%s" is already declared: relation metadata is built once per class, a different relation cannot be registered afterwards.',
+      [Name, ClassType.ClassName]);
+  end;
 end;
 
 procedure TdRelationalEntity.SetRelationValue(const APropertyName: string; AValue: TObject);

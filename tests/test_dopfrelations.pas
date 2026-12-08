@@ -45,6 +45,13 @@ type
     procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
   end;
 
+  { TDualEntity - declares one relation twice in its recipe: the later
+    declaration of a name wins while the map is still being built }
+  TDualEntity = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  end;
+
   { TMetaPerson / TMetaOrder - metadata build counters: every
     ConfigureRelations run increments GMetaBuilds, so the "built once per
     class" guarantee of TdMetadataRegistry can be asserted }
@@ -109,7 +116,8 @@ type
     procedure TestConfigureRelations;
     procedure TestRelationSetupMethods;
     procedure TestRelationValueStorage;
-    procedure TestRelationRedeclarationReplaces;
+    procedure TestRelationRedeclaredInRecipeReplaces;
+    procedure TestRelationRedeclaredAfterBuild;
   end;
 
   { TTestClassMetadata - per-class metadata registry (stage 10): metadata
@@ -183,6 +191,14 @@ end;
 procedure TSetupEntity.ConfigureRelations(ARelations: TdRelationList);
 begin
   // no relations
+end;
+
+{ TDualEntity }
+
+procedure TDualEntity.ConfigureRelations(ARelations: TdRelationList);
+begin
+  HasMany('Dual', TTestOrder, 'orders', 'owner_id');
+  HasMany('Dual', TTestPerson, 'persons', 'person_id');
 end;
 
 { TMetaPerson }
@@ -423,26 +439,56 @@ begin
   end;
 end;
 
-procedure TTestRelationalEntity.TestRelationRedeclarationReplaces;
+procedure TTestRelationalEntity.TestRelationRedeclaredInRecipeReplaces;
+var
+  Entity: TDualEntity;
+  RelInfo: TdRelationInfo;
+begin
+  Entity := TDualEntity.Create;
+  try
+    // The map is still private to the recipe while it is being built, so
+    // the later declaration of a name simply replaces the earlier one
+    AssertEquals('One declaration per relation name', 1, Entity.GetRelations.Count);
+    RelInfo := Entity.GetRelations.FindByProperty('Dual');
+    AssertNotNull('The relation is found under its name', RelInfo);
+    AssertEquals('The latest declaration wins', TTestPerson, RelInfo.TargetClass);
+    AssertEquals('Latest declaration details', 'person_id', RelInfo.ForeignKey);
+  finally
+    Entity.Free;
+  end;
+end;
+
+procedure TTestRelationalEntity.TestRelationRedeclaredAfterBuild;
 var
   Entity: TSetupEntity;
   Before: Integer;
-  RelInfo: TdRelationInfo;
+  Published: TdRelationInfo;
 begin
   Entity := TSetupEntity.Create;
   try
-    // The map is shared per class: declaring a relation again under the
-    // same name replaces the earlier declaration instead of growing it
+    Entity.HasMany('Stable', TTestOrder, 'orders', 'owner_id');
     Before := Entity.GetRelations.Count;
+    Published := Entity.GetRelations.FindByProperty('Stable');
+    AssertNotNull('Declared once', Published);
 
-    Entity.HasMany('Redeclared', TTestOrder, 'tags', 'owner_id');
-    AssertEquals('A new relation name adds a declaration', Before + 1, Entity.GetRelations.Count);
+    // The published map is never modified: repeating the declaration is a
+    // no-op that keeps the very same TdRelationInfo (loaders may hold it)
+    Entity.HasMany('Stable', TTestOrder, 'orders', 'owner_id');
+    AssertEquals('A repeated declaration does not grow the map', Before, Entity.GetRelations.Count);
+    AssertSame('The published declaration stays in place', Published,
+      Entity.GetRelations.FindByProperty('Stable'));
 
-    Entity.HasMany('Redeclared', TTestPerson, 'persons', 'person_id');
-    AssertEquals('The same relation name keeps one declaration', Before + 1, Entity.GetRelations.Count);
-    RelInfo := Entity.GetRelations.FindByProperty('Redeclared');
-    AssertEquals('The latest declaration wins', TTestPerson, RelInfo.TargetClass);
-    AssertEquals('Latest declaration details', 'person_id', RelInfo.ForeignKey);
+    // A different relation under the same name cannot be registered
+    try
+      Entity.HasMany('Stable', TTestPerson, 'persons', 'person_id');
+      Fail('A different relation under an existing name must be refused');
+    except
+      on E: EdOpf do
+        AssertTrue('Expected the already-declared error', Pos('already declared', E.Message) > 0);
+    end;
+    AssertEquals('The refused declaration changes nothing', Before, Entity.GetRelations.Count);
+    AssertSame('The published declaration survives the refusal', Published,
+      Entity.GetRelations.FindByProperty('Stable'));
   finally
     Entity.Free;
   end;
@@ -802,16 +848,31 @@ end;
 procedure TTestClassMetadata.TestConstructorRegisteredRelationsDoNotGrow;
 var
   Entities: array[0..49] of TCtorEntity;
+  Published: TdRelationList;
+  Orders, Owner: TdRelationInfo;
   I: Integer;
 begin
   // A legacy entity registering its relations in its constructor must not
-  // grow the shared class map on every construction
+  // grow the shared class map on every construction - nor replace the
+  // published declarations: a loader on another thread may hold them
+  Published := TdMetadataRegistry.MetadataFor(TCtorEntity).Relations;
+  Orders := Published.FindByProperty('Orders');
+  Owner := Published.FindByProperty('Owner');
+  AssertNotNull('Orders declared', Orders);
+  AssertNotNull('Owner declared', Owner);
+
   for I := 0 to High(Entities) do
     Entities[I] := TCtorEntity.Create;
   try
     for I := 0 to High(Entities) do
+    begin
+      AssertSame('Every instance resolves the published map', Published, Entities[I].GetRelations);
       AssertEquals('One set of declarations regardless of the instance count', 2,
         Entities[I].GetRelations.Count);
+    end;
+    // the repeated constructor declarations left the published objects alone
+    AssertSame('Orders declaration kept', Orders, Published.FindByProperty('Orders'));
+    AssertSame('Owner declaration kept', Owner, Published.FindByProperty('Owner'));
   finally
     for I := 0 to High(Entities) do
       Entities[I].Free;
