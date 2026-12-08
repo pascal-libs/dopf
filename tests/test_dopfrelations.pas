@@ -6,7 +6,7 @@ interface
 
 uses
   fpcunit, testregistry, dOpfRelations, dOpf, dSqlBuilder, Classes, SysUtils, fgl,
-  Contnrs
+  Contnrs, test_clash_unit_a, test_clash_unit_b
   ;
 
 type
@@ -58,12 +58,36 @@ type
     procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
   end;
 
+  { TMetaSlowPerson - its recipe sleeps before counting itself in: the
+    pause keeps the metadata build open long enough for the other threads
+    of the concurrency test to arrive while it is still in progress }
+  TMetaSlowPerson = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  end;
+
   { TCtorEntity - registers its relations in its constructor: the legacy
     pattern that worked while every instance owned its relation list }
   TCtorEntity = class(TdRelationalEntity)
   public
     constructor Create; override;
     procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  end;
+
+  // Two classes sharing one short class name live in their own units
+  // (nested types get a qualified VMT name): test_clash_unit_a.TClashEntity
+  // and test_clash_unit_b.TClashEntity.
+
+  { TMetaBuildThread - hits the freshly cleared registry from its own thread }
+  TMetaBuildThread = class(TThread)
+  private
+    FConsistent: Boolean;
+  protected
+    procedure Execute; override;
+  public
+    // True when every instance of the thread resolved one and the same
+    // relation map holding the single declared relation
+    property Consistent: Boolean read FConsistent;
   end;
 
   { Test classes }
@@ -101,6 +125,8 @@ type
     procedure TestClassMetadataProperties;
     procedure TestClearRegistry;
     procedure TestMetadataRejectsNonRelationalClass;
+    procedure TestSameShortNameClassesKeepOwnMetadata;
+    procedure TestConcurrentFirstAccessBuildsOnce;
     procedure TestConstructorRegisteredRelationsDoNotGrow;
     procedure TestUnloadRelationResetsState;
   end;
@@ -131,6 +157,12 @@ implementation
 
 var
   GMetaBuilds: Integer; // incremented by TMetaPerson.ConfigureRelations
+  // incremented by TMetaSlowPerson.ConfigureRelations after its pause
+  GMetaSlowBuilds: Integer;
+  // Start barrier of the concurrency test: the threads count in, then
+  // wait for the release flag (read/written atomically)
+  GThreadsStarted: Integer;
+  GThreadsReleased: Integer;
 
 { TTestPerson }
 
@@ -168,6 +200,19 @@ begin
   // no relations
 end;
 
+{ TMetaSlowPerson }
+
+procedure TMetaSlowPerson.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // A plain build finishes in microseconds, faster than the competing
+  // threads line up: without the pause a lock-free registry passed the
+  // concurrency fixture 25 runs out of 25, with it (and the start
+  // barrier) it fails every run
+  Sleep(40);
+  Inc(GMetaSlowBuilds);
+  HasMany('Orders', TMetaOrder, 'orders', 'person_id');
+end;
+
 { TCtorEntity }
 
 constructor TCtorEntity.Create;
@@ -181,6 +226,36 @@ end;
 procedure TCtorEntity.ConfigureRelations(ARelations: TdRelationList);
 begin
   // the constructor registers the relations
+end;
+
+{ TMetaBuildThread }
+
+procedure TMetaBuildThread.Execute;
+var
+  Person: TMetaSlowPerson;
+  Relations, First: TdRelationList;
+  I: Integer;
+begin
+  First := nil;
+  FConsistent := True;
+  // Line up with the other threads before hitting the registry, so all
+  // of them arrive while the first build is still in progress
+  InterlockedIncrement(GThreadsStarted);
+  while InterlockedCompareExchange(GThreadsReleased, 0, 0) = 0 do
+    Sleep(1);
+  for I := 0 to 199 do
+  begin
+    Person := TMetaSlowPerson.Create;
+    try
+      Relations := Person.GetRelations;
+      if First = nil then
+        First := Relations;
+      if (Relations <> First) or (Relations.Count <> 1) then
+        FConsistent := False;
+    finally
+      Person.Free;
+    end;
+  end;
 end;
 
 { TTestRelationInfo }
@@ -549,6 +624,7 @@ begin
   inherited SetUp;
   TdMetadataRegistry.ClearRegistry;
   GMetaBuilds := 0;
+  GMetaSlowBuilds := 0;
 end;
 
 procedure TTestClassMetadata.TearDown;
@@ -633,14 +709,14 @@ begin
 end;
 
 procedure TTestClassMetadata.TestClearRegistry;
-var
-  MetaBefore, MetaAfter: TdClassMetadata;
 begin
-  MetaBefore := TdMetadataRegistry.MetadataFor(TMetaPerson);
+  TdMetadataRegistry.MetadataFor(TMetaPerson);
   AssertEquals('Built on first access', 1, GMetaBuilds);
+
   TdMetadataRegistry.ClearRegistry;
-  MetaAfter := TdMetadataRegistry.MetadataFor(TMetaPerson);
-  AssertNotSame('ClearRegistry forces a rebuild', MetaBefore, MetaAfter);
+  // The rebuilt object may well land on the address of the freed one, so
+  // the build counter - not the pointer - tells a rebuild apart
+  TdMetadataRegistry.MetadataFor(TMetaPerson);
   AssertEquals('ConfigureRelations runs again after the clear', 2, GMetaBuilds);
 end;
 
@@ -653,6 +729,74 @@ begin
     on E: EdOpf do
       AssertTrue('Expected the relations error', Pos('TdRelationalEntity', E.Message) > 0);
   end;
+end;
+
+procedure TTestClassMetadata.TestSameShortNameClassesKeepOwnMetadata;
+var
+  A, B: TdClassMetadata;
+  EntityA: test_clash_unit_a.TClashEntity;
+  EntityB: test_clash_unit_b.TClashEntity;
+begin
+  // The premise: two distinct classes sharing one short class name
+  AssertEquals('Premise: same short class name',
+    test_clash_unit_a.TClashEntity.ClassName, test_clash_unit_b.TClashEntity.ClassName);
+  AssertTrue('Premise: distinct classes',
+    TClass(test_clash_unit_a.TClashEntity) <> TClass(test_clash_unit_b.TClashEntity));
+
+  A := TdMetadataRegistry.MetadataFor(test_clash_unit_a.TClashEntity);
+  B := TdMetadataRegistry.MetadataFor(test_clash_unit_b.TClashEntity);
+  AssertNotSame('Classes are keyed by identity, not by class name', A, B);
+  AssertEquals('The first class keeps its own relation', 'FromA', A.Relations[0].PropertyName);
+  AssertEquals('The second class keeps its own relation', 'FromB', B.Relations[0].PropertyName);
+  AssertSame('Lookup stays stable for the first class',
+    A, TdMetadataRegistry.MetadataFor(test_clash_unit_a.TClashEntity));
+  AssertSame('Lookup stays stable for the second class',
+    B, TdMetadataRegistry.MetadataFor(test_clash_unit_b.TClashEntity));
+
+  // instances resolve the map of their own class
+  EntityA := test_clash_unit_a.TClashEntity.Create;
+  EntityB := test_clash_unit_b.TClashEntity.Create;
+  try
+    AssertSame('Instance of the first class', A.Relations, EntityA.GetRelations);
+    AssertSame('Instance of the second class', B.Relations, EntityB.GetRelations);
+  finally
+    EntityB.Free;
+    EntityA.Free;
+  end;
+end;
+
+procedure TTestClassMetadata.TestConcurrentFirstAccessBuildsOnce;
+const
+  ThreadCount = 8;
+var
+  Threads: array[0..ThreadCount - 1] of TMetaBuildThread;
+  Shared: TdRelationList;
+  I: Integer;
+begin
+  // Eight threads hit the same unregistered class at the same moment. The
+  // recipe of TMetaSlowPerson stays in progress for a while, so without a
+  // serialised build every thread would run it; with the lock it runs
+  // once and every thread ends up with the same relation map
+  GThreadsStarted := 0;
+  GThreadsReleased := 0;
+  for I := 0 to ThreadCount - 1 do
+    Threads[I] := TMetaBuildThread.Create(True);
+  for I := 0 to ThreadCount - 1 do
+    Threads[I].Start;
+  // wait until every thread is lined up, then release them together
+  while InterlockedCompareExchange(GThreadsStarted, 0, 0) < ThreadCount do
+    Sleep(1);
+  InterlockedExchange(GThreadsReleased, 1);
+
+  Shared := TdMetadataRegistry.MetadataFor(TMetaSlowPerson).Relations;
+  for I := 0 to ThreadCount - 1 do
+  begin
+    Threads[I].WaitFor;
+    AssertTrue('Thread ' + IntToStr(I) + ' saw one consistent relation map', Threads[I].Consistent);
+    Threads[I].Free;
+  end;
+  AssertEquals('ConfigureRelations runs once even under concurrent first access', 1, GMetaSlowBuilds);
+  AssertEquals('The shared map holds the single declared relation', 1, Shared.Count);
 end;
 
 procedure TTestClassMetadata.TestConstructorRegisteredRelationsDoNotGrow;

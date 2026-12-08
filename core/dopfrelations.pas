@@ -163,21 +163,33 @@ type
     property Relations: TdRelationList read FRelations;
   end;
 
+  { TdClassMetadataList - the registered per-class metadata objects }
+  TdClassMetadataList = class(specialize TFPGObjectList<TdClassMetadata>)
+  public
+    function FindByClass(AClass: TClass): TdClassMetadata;
+  end;
+
   { TdMetadataRegistry - the register of per-class persistence metadata
     (table + relations + primary keys), the companion of the class-to-table
     TdTableRegistry. Metadata is built lazily on the first access to a
     class: one temporary entity instance runs ConfigureRelations, the
     resulting relation map becomes the class' shared metadata, and later
-    instances reuse it instead of rebuilding it in their constructors. }
+    instances reuse it instead of rebuilding it in their constructors.
+    Entries are keyed by the class itself (two classes may share a short
+    class name), and builds are serialised, so ConfigureRelations runs
+    exactly once per class even when threads hit an unregistered class at
+    the same time. A recipe must not wait on another thread that touches
+    metadata: a build holds the registry lock until it finishes. }
   TdMetadataRegistry = class(TdObject)
   private
-    FMetadata: TStringList; // class name -> TdClassMetadata, owns objects
-    FBuildingClass: TClass;
-    FBuildingRelations: TdRelationList;
-    FBuildingMeta: TdClassMetadata;
+    FMetadata: TdClassMetadataList; // owns the TdClassMetadata objects
     constructor Create;
     destructor Destroy; override;
     class var FInstance: TdMetadataRegistry;
+    // Nestable on the calling thread: a build may resolve other classes'
+    // metadata (a nested MetadataFor) while holding the lock
+    class procedure Lock;
+    class procedure Unlock;
   public
     class function Instance: TdMetadataRegistry;
     // Lazily built (once per class) metadata of AClass; AClass must
@@ -185,11 +197,16 @@ type
     class function MetadataFor(AClass: TClass): TdClassMetadata;
     // Shared relation map of AClass, a shortcut for MetadataFor(...).Relations
     class function RelationsOf(AClass: TClass): TdRelationList;
-    // The relation list currently being configured for AClass, or nil
-    // outside a metadata build: HasMany & co. called inside
-    // ConfigureRelations resolve to this list, so the recipe lands in the
-    // list under construction instead of recursing into the registry
+    // The relation list currently being configured for AClass on the
+    // calling thread, or nil outside a metadata build: HasMany & co.
+    // called inside ConfigureRelations resolve to this list, so the
+    // recipe lands in the list under construction instead of recursing
+    // into the registry
     class function BuildingListFor(AClass: TClass): TdRelationList;
+    // Drops every registered class: each class is rebuilt on its next
+    // access. For tests and reconfiguration only: relation lists and
+    // TdRelationInfo references obtained before the clear become invalid,
+    // so call it while no entity is being loaded or saved.
     class procedure ClearRegistry;
   end;
 
@@ -279,6 +296,22 @@ implementation
 uses
   TypInfo, Variants, dOpfTableRegistry, DB, dSqlBuilder
   ;
+
+var
+  // Serialises metadata lookups and builds; the registry instance is
+  // created under it as well.
+  MetadataLock: TRTLCriticalSection;
+
+threadvar
+  // The metadata build in progress on the calling thread: HasMany & co.
+  // called from ConfigureRelations resolve to the list being filled.
+  // Thread-local, so a build never shows up in another thread's
+  // GetRelations (which finds the finished metadata under the lock).
+  GBuildingClass: TClass;
+  GBuildingRelations: TdRelationList;
+  GBuildingMeta: TdClassMetadata;
+  // Nesting depth of MetadataLock on the calling thread: > 0 while held
+  GLockDepth: Integer;
 
 { TdRelationInfo }
 
@@ -465,15 +498,39 @@ begin
   inherited Destroy;
 end;
 
+{ TdClassMetadataList }
+
+function TdClassMetadataList.FindByClass(AClass: TClass): TdClassMetadata;
+var
+  I: Integer;
+begin
+  Result := nil;
+  for I := 0 to Count - 1 do
+    if Items[I].EntityClass = AClass then
+      Exit(Items[I]);
+end;
+
 { TdMetadataRegistry }
 
 constructor TdMetadataRegistry.Create;
 begin
   inherited Create;
-  FMetadata := TStringList.Create;
-  FMetadata.Sorted := True;
-  FMetadata.Duplicates := dupError; // one metadata entry per class name
-  FMetadata.OwnsObjects := True;
+  // Owns the metadata objects: the list frees its items
+  FMetadata := TdClassMetadataList.Create;
+end;
+
+class procedure TdMetadataRegistry.Lock;
+begin
+  if GLockDepth = 0 then
+    EnterCriticalSection(MetadataLock);
+  Inc(GLockDepth);
+end;
+
+class procedure TdMetadataRegistry.Unlock;
+begin
+  Dec(GLockDepth);
+  if GLockDepth = 0 then
+    LeaveCriticalSection(MetadataLock);
 end;
 
 destructor TdMetadataRegistry.Destroy;
@@ -484,18 +541,20 @@ end;
 
 class function TdMetadataRegistry.Instance: TdMetadataRegistry;
 begin
-  if not Assigned(FInstance) then
-    FInstance := TdMetadataRegistry.Create;
-  Result := FInstance;
+  Lock;
+  try
+    if not Assigned(FInstance) then
+      FInstance := TdMetadataRegistry.Create;
+    Result := FInstance;
+  finally
+    Unlock;
+  end;
 end;
 
 class function TdMetadataRegistry.MetadataFor(AClass: TClass): TdClassMetadata;
 var
-  Reg: TdMetadataRegistry;
-  Index: Integer;
   Meta: TdClassMetadata;
   Entity: TdRelationalEntity;
-  ClassRef: TdRelationalEntityClass;
   PrevClass: TClass;
   PrevRelations: TdRelationList;
   PrevMeta: TdClassMetadata;
@@ -507,42 +566,53 @@ begin
       'Class "%s" does not support relations: relational entities must inherit TdRelationalEntity.',
       [AClass.ClassName]);
 
-  Reg := Instance;
-  // Already under construction (a nested GetRelations of the class being
-  // built): hand out the metadata being filled instead of recursing
-  if Reg.FBuildingClass = AClass then
-    Exit(Reg.FBuildingMeta);
+  // This thread is already building the class (a nested metadata request
+  // from its own recipe): hand out the metadata being filled
+  if GBuildingClass = AClass then
+    Exit(GBuildingMeta);
 
-  Index := Reg.FMetadata.IndexOf(AClass.ClassName);
-  if Index >= 0 then
-    Exit(TdClassMetadata(Reg.FMetadata.Objects[Index]));
-
-  Meta := TdClassMetadata.Create(AClass);
-  // One temporary instance carries the ConfigureRelations recipe of the
-  // class: it runs exactly once per class, its HasMany & co. calls resolve
-  // to the list under construction (see BuildingListFor), and the result
-  // becomes the shared metadata of every instance of the class.
-  PrevClass := Reg.FBuildingClass;
-  PrevRelations := Reg.FBuildingRelations;
-  PrevMeta := Reg.FBuildingMeta;
-  Reg.FBuildingClass := AClass;
-  Reg.FBuildingRelations := Meta.Relations;
-  Reg.FBuildingMeta := Meta;
+  // The lock covers the lookup and the whole build, so two threads hitting
+  // an unregistered class at once get one build and the same metadata
+  Lock;
   try
-    ClassRef := TdRelationalEntityClass(AClass);
-    Entity := ClassRef.Create;
+    Result := Instance.FMetadata.FindByClass(AClass);
+    if Result <> nil then
+      Exit;
+
+    Meta := TdClassMetadata.Create(AClass);
+    // One temporary instance carries the ConfigureRelations recipe of the
+    // class: it runs exactly once per class, its HasMany & co. calls resolve
+    // to the list under construction (see BuildingListFor), and the result
+    // becomes the shared metadata of every instance of the class.
+    PrevClass := GBuildingClass;
+    PrevRelations := GBuildingRelations;
+    PrevMeta := GBuildingMeta;
+    GBuildingClass := AClass;
+    GBuildingRelations := Meta.Relations;
+    GBuildingMeta := Meta;
     try
-      Entity.ConfigureRelations(Meta.Relations);
+      try
+        Entity := TdRelationalEntityClass(AClass).Create;
+        try
+          Entity.ConfigureRelations(Meta.Relations);
+        finally
+          Entity.Free;
+        end;
+        Instance.FMetadata.Add(Meta); // the list owns it from here on
+      except
+        // a failed recipe leaves no half-built metadata behind
+        Meta.Free;
+        raise;
+      end;
     finally
-      Entity.Free;
+      GBuildingClass := PrevClass;
+      GBuildingRelations := PrevRelations;
+      GBuildingMeta := PrevMeta;
     end;
+    Result := Meta;
   finally
-    Reg.FBuildingClass := PrevClass;
-    Reg.FBuildingRelations := PrevRelations;
-    Reg.FBuildingMeta := PrevMeta;
+    Unlock;
   end;
-  Reg.FMetadata.AddObject(AClass.ClassName, Meta);
-  Result := Meta;
 end;
 
 class function TdMetadataRegistry.RelationsOf(AClass: TClass): TdRelationList;
@@ -552,20 +622,19 @@ end;
 
 class function TdMetadataRegistry.BuildingListFor(AClass: TClass): TdRelationList;
 begin
-  if Assigned(FInstance) and (FInstance.FBuildingClass = AClass) then
-    Result := FInstance.FBuildingRelations
+  if GBuildingClass = AClass then
+    Result := GBuildingRelations
   else
     Result := nil;
 end;
 
 class procedure TdMetadataRegistry.ClearRegistry;
 begin
-  if Assigned(FInstance) then
-  begin
-    FInstance.FMetadata.Clear; // frees the metadata objects
-    FInstance.FBuildingClass := nil;
-    FInstance.FBuildingRelations := nil;
-    FInstance.FBuildingMeta := nil;
+  Lock;
+  try
+    Instance.FMetadata.Clear; // frees the metadata objects
+  finally
+    Unlock;
   end;
 end;
 
@@ -1347,7 +1416,11 @@ begin
   end;
 end;
 
+initialization
+  InitCriticalSection(MetadataLock);
+
 finalization
   FreeAndNil(TdMetadataRegistry.FInstance);
+  DoneCriticalSection(MetadataLock);
 
 end.
