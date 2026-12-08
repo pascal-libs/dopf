@@ -106,6 +106,70 @@ type
     procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
   end;
 
+  { TChainEntity / TChainEnd / TChainLinkOf - a dependency chain of
+    metadata builds: the recipe of a link resolves the metadata of the
+    next link (TNext), so building the first link nests the builds of
+    every link after it. TChainLink01..TChainLink40 are one
+    specialisation per link. The counter and the nested build live in the
+    base class: the body of a global generic cannot reference unit-level
+    symbols directly (FPC 3.2.2) }
+  TChainEntity = class(TdRelationalEntity)
+  protected
+    // Counts the link in and nests the build of ANext (none for nil)
+    procedure LinkBuilt(ANext: TClass);
+  end;
+
+  TChainEnd = class(TChainEntity)
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  end;
+
+  generic TChainLinkOf<TNext: TObject> = class(TChainEntity)
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  end;
+
+  TChainLink01 = specialize TChainLinkOf<TChainEnd>;
+  TChainLink02 = specialize TChainLinkOf<TChainLink01>;
+  TChainLink03 = specialize TChainLinkOf<TChainLink02>;
+  TChainLink04 = specialize TChainLinkOf<TChainLink03>;
+  TChainLink05 = specialize TChainLinkOf<TChainLink04>;
+  TChainLink06 = specialize TChainLinkOf<TChainLink05>;
+  TChainLink07 = specialize TChainLinkOf<TChainLink06>;
+  TChainLink08 = specialize TChainLinkOf<TChainLink07>;
+  TChainLink09 = specialize TChainLinkOf<TChainLink08>;
+  TChainLink10 = specialize TChainLinkOf<TChainLink09>;
+  TChainLink11 = specialize TChainLinkOf<TChainLink10>;
+  TChainLink12 = specialize TChainLinkOf<TChainLink11>;
+  TChainLink13 = specialize TChainLinkOf<TChainLink12>;
+  TChainLink14 = specialize TChainLinkOf<TChainLink13>;
+  TChainLink15 = specialize TChainLinkOf<TChainLink14>;
+  TChainLink16 = specialize TChainLinkOf<TChainLink15>;
+  TChainLink17 = specialize TChainLinkOf<TChainLink16>;
+  TChainLink18 = specialize TChainLinkOf<TChainLink17>;
+  TChainLink19 = specialize TChainLinkOf<TChainLink18>;
+  TChainLink20 = specialize TChainLinkOf<TChainLink19>;
+  TChainLink21 = specialize TChainLinkOf<TChainLink20>;
+  TChainLink22 = specialize TChainLinkOf<TChainLink21>;
+  TChainLink23 = specialize TChainLinkOf<TChainLink22>;
+  TChainLink24 = specialize TChainLinkOf<TChainLink23>;
+  TChainLink25 = specialize TChainLinkOf<TChainLink24>;
+  TChainLink26 = specialize TChainLinkOf<TChainLink25>;
+  TChainLink27 = specialize TChainLinkOf<TChainLink26>;
+  TChainLink28 = specialize TChainLinkOf<TChainLink27>;
+  TChainLink29 = specialize TChainLinkOf<TChainLink28>;
+  TChainLink30 = specialize TChainLinkOf<TChainLink29>;
+  TChainLink31 = specialize TChainLinkOf<TChainLink30>;
+  TChainLink32 = specialize TChainLinkOf<TChainLink31>;
+  TChainLink33 = specialize TChainLinkOf<TChainLink32>;
+  TChainLink34 = specialize TChainLinkOf<TChainLink33>;
+  TChainLink35 = specialize TChainLinkOf<TChainLink34>;
+  TChainLink36 = specialize TChainLinkOf<TChainLink35>;
+  TChainLink37 = specialize TChainLinkOf<TChainLink36>;
+  TChainLink38 = specialize TChainLinkOf<TChainLink37>;
+  TChainLink39 = specialize TChainLinkOf<TChainLink38>;
+  TChainLink40 = specialize TChainLinkOf<TChainLink39>;
+
   // Two classes sharing one short class name live in their own units
   // (nested types get a qualified VMT name): test_clash_unit_a.TClashEntity
   // and test_clash_unit_b.TClashEntity.
@@ -162,6 +226,7 @@ type
     procedure TestSameShortNameClassesKeepOwnMetadata;
     procedure TestSameShortNameClassesKeepOwnTableName;
     procedure TestCircularRecipeDependencyIsReported;
+    procedure TestLongDependencyChainIsBuilt;
     procedure TestConcurrentFirstAccessBuildsOnce;
     procedure TestConstructorRegisteredRelationsDoNotGrow;
     procedure TestUnloadRelationResetsState;
@@ -195,6 +260,8 @@ var
   GMetaBuilds: Integer; // incremented by TMetaPerson.ConfigureRelations
   // incremented by TMetaSlowPerson.ConfigureRelations after its pause
   GMetaSlowBuilds: Integer;
+  // incremented by TChainEntity.LinkBuilt, i.e. once per chain link built
+  GChainBuilds: Integer;
   // Start barrier of the concurrency test: the threads count in, then
   // wait for the release flag (read/written atomically)
   GThreadsStarted: Integer;
@@ -304,6 +371,29 @@ end;
 procedure TCtorEntity.ConfigureRelations(ARelations: TdRelationList);
 begin
   // the constructor registers the relations
+end;
+
+{ TChainEntity }
+
+procedure TChainEntity.LinkBuilt(ANext: TClass);
+begin
+  Inc(GChainBuilds);
+  if ANext <> nil then
+    TdMetadataRegistry.MetadataFor(ANext); // nest the build of the next link
+end;
+
+{ TChainEnd }
+
+procedure TChainEnd.ConfigureRelations(ARelations: TdRelationList);
+begin
+  LinkBuilt(nil); // the chain ends here
+end;
+
+{ TChainLinkOf }
+
+procedure TChainLinkOf.ConfigureRelations(ARelations: TdRelationList);
+begin
+  LinkBuilt(TNext);
 end;
 
 { TMetaBuildThread }
@@ -936,6 +1026,21 @@ begin
   end;
   AssertEquals('Unrelated classes still build their metadata', 1,
     TdMetadataRegistry.MetadataFor(TMetaPerson).Relations.Count);
+end;
+
+procedure TTestClassMetadata.TestLongDependencyChainIsBuilt;
+begin
+  // The recipe of every chain link resolves the metadata of the next one,
+  // so asking for the first link nests a build per link: a chain longer
+  // than any fixed nesting limit is acyclic and must be built completely
+  GChainBuilds := 0;
+  TdMetadataRegistry.MetadataFor(TChainLink40);
+  AssertEquals('Every link of the chain, and its end, was built', 41, GChainBuilds);
+
+  // the links built on the way down are registered: nothing is built again
+  TdMetadataRegistry.MetadataFor(TChainLink01);
+  TdMetadataRegistry.MetadataFor(TChainEnd);
+  AssertEquals('The links built by the chain stay registered', 41, GChainBuilds);
 end;
 
 procedure TTestClassMetadata.TestConcurrentFirstAccessBuildsOnce;

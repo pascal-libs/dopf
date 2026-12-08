@@ -314,14 +314,6 @@ uses
   TypInfo, Variants, dOpfTableRegistry, DB, dSqlBuilder
   ;
 
-const
-  // Maximum number of metadata builds nested into each other on one
-  // thread: a recipe may resolve the metadata of other classes, whose
-  // recipes may resolve more. A class is never built twice in such a
-  // chain (that is reported as a circular dependency), so the depth is
-  // bounded by the number of distinct entity classes involved.
-  dMaxMetadataBuildDepth = 32;
-
 var
   // Serialises metadata lookups and builds; the registry instance is
   // created under it as well.
@@ -333,9 +325,16 @@ threadvar
   // resolve to the list being filled, and a class found on the stack is
   // never built again (see TdMetadataRegistry.MetadataFor). Thread-local,
   // so a build never shows up in another thread's GetRelations (which
-  // finds the finished metadata under the lock).
-  GBuildStack: array[0..dMaxMetadataBuildDepth - 1] of TdClassMetadata;
-  GBuildDepth: Integer;
+  // finds the finished metadata under the lock). It holds class
+  // references only and grows with the chain of nested builds - a recipe
+  // may resolve the metadata of other classes, whose recipes may resolve
+  // more - so its depth is bounded by the number of distinct entity
+  // classes only: a class on the stack is never built again. The list is
+  // an object created by the outermost build of the thread and freed when
+  // that build ends, not a managed threadvar such as a dynamic array:
+  // FPC does not finalize managed threadvars when a thread ends, so every
+  // thread would leak its stack.
+  GBuildStack: TList;
   // Nesting depth of MetadataLock on the calling thread: > 0 while held
   GLockDepth: Integer;
 
@@ -638,18 +637,13 @@ begin
       Exit;
 
     Meta := TdClassMetadata.Create(AClass);
-    if GBuildDepth >= dMaxMetadataBuildDepth then
-    begin
-      Meta.Free;
-      raise EdOpf.CreateFmt('Relation metadata builds are nested deeper than %d classes.',
-        [dMaxMetadataBuildDepth]);
-    end;
     // One temporary instance carries the ConfigureRelations recipe of the
     // class: it runs exactly once per class, its HasMany & co. calls resolve
     // to the list under construction (see BuildingListFor), and the result
     // becomes the shared metadata of every instance of the class.
-    GBuildStack[GBuildDepth] := Meta;
-    Inc(GBuildDepth);
+    if GBuildStack = nil then
+      GBuildStack := TList.Create;
+    GBuildStack.Add(Pointer(Meta));
     try
       try
         Entity := TdRelationalEntityClass(AClass).Create;
@@ -665,8 +659,9 @@ begin
         raise;
       end;
     finally
-      Dec(GBuildDepth);
-      GBuildStack[GBuildDepth] := nil;
+      GBuildStack.Delete(GBuildStack.Count - 1);
+      if GBuildStack.Count = 0 then
+        FreeAndNil(GBuildStack); // nothing outlives the outermost build
     end;
     Result := Meta;
   finally
@@ -679,9 +674,11 @@ var
   I: Integer;
 begin
   Result := nil;
-  for I := 0 to GBuildDepth - 1 do
-    if GBuildStack[I].EntityClass = AClass then
-      Exit(GBuildStack[I]);
+  if GBuildStack = nil then
+    Exit; // no build in progress on the calling thread
+  for I := 0 to GBuildStack.Count - 1 do
+    if TdClassMetadata(GBuildStack[I]).EntityClass = AClass then
+      Exit(TdClassMetadata(GBuildStack[I]));
 end;
 
 class function TdMetadataRegistry.RelationsOf(AClass: TClass): TdRelationList;
