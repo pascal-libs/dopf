@@ -256,10 +256,12 @@ type
     // Eager loading: the parents of AEntities and their HasMany/HasOne
     // relations arrive in ONE query - every requested relation adds a
     // LEFT JOIN leg to the parent select and its columns come back aliased
-    // under the relation name (d_Orders_id, ...). Parents are created here
-    // (deduplicated by the primary key, ordered by it) and appended to
-    // AEntities like List does; children are split off the wide result and
-    // attached to the parent of their row, so no key matching is needed.
+    // under the relation name (d_Orders_id, ...), never longer than a
+    // server keeps it (dEagerAliasMaxLength in dSqlBuilder). Parents are
+    // created here (deduplicated by the primary key, ordered by it) and
+    // appended to AEntities like List does; children are split off the
+    // wide result and attached to the parent of their row, so no key
+    // matching is needed.
     // A HasMany parent keeps an empty list when no child rows exist; a
     // HasOne without a matching row keeps its value unset, and duplicated
     // target rows load the first one only. Returns True when parents were
@@ -1323,6 +1325,7 @@ var
   Column: string;
   Rest: string;
   Idx: Integer;
+  KeyIdx: Integer;
   I, J, K, R: Integer;
   RowHasNull: Boolean;
 
@@ -1498,6 +1501,7 @@ begin
     // into this relation's child identity
     SetLength(ExpectedAliases, 0);
     SetLength(ExpectedColumns, 0);
+    KeyIdx := -1;
     Rest := Legs[R].Columns;
     while Rest <> '' do
     begin
@@ -1515,9 +1519,14 @@ begin
       Column := Trim(Column);
       SetLength(ExpectedAliases, Length(ExpectedAliases) + 1);
       SetLength(ExpectedColumns, Length(ExpectedColumns) + 1);
+      // the names the builder emitted: past the alias length limit a
+      // column's alias carries its position in the leg's list
       ExpectedAliases[High(ExpectedAliases)] :=
-        TdRelationSelectBuilder.EagerColumnAlias(Rels[R].PropertyName, Column);
+        TdRelationSelectBuilder.EagerColumnAlias(Rels[R].PropertyName, Column,
+          R, High(ExpectedAliases));
       ExpectedColumns[High(ExpectedColumns)] := Column;
+      if SameText(Column, Rels[R].ForeignKey) then
+        KeyIdx := High(ExpectedAliases);
     end;
     J := 0;
     for I := 0 to Pred(FQuery.Fields.Count) do
@@ -1532,12 +1541,16 @@ begin
           Inc(J);
         end;
     SetLength(ChildFieldIdx[R], J);
-    ChildKeyFields[R] := FQuery.Fields.FindField(
-      TdRelationSelectBuilder.EagerColumnAlias(Rels[R].PropertyName, Rels[R].ForeignKey));
+    // The join key was projected into the leg's column list (see the
+    // legs above): the field that tells a child row from an empty join
+    // miss is one of the expected ones
+    if KeyIdx < 0 then
+      raise EdOpf.CreateFmt('Column "%s" not found in the result set of relation "%s".',
+        [Rels[R].ForeignKey, ARelationNames[R]]);
+    ChildKeyFields[R] := FQuery.Fields.FindField(ExpectedAliases[KeyIdx]);
     if ChildKeyFields[R] = nil then
       raise EdOpf.CreateFmt('Column "%s" not found in the result set of relation "%s".',
-        [TdRelationSelectBuilder.EagerColumnAlias(Rels[R].PropertyName, Rels[R].ForeignKey),
-         ARelationNames[R]]);
+        [ExpectedAliases[KeyIdx], ARelationNames[R]]);
   end;
 
   Seen := TStringList.Create;

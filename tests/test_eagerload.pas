@@ -155,6 +155,23 @@ type
     property Title: string read FTitle write FTitle;
   end;
 
+  { TEagerNote - target of the long-named relations: its text column is
+  longer than an eager alias may be }
+  TEagerNote = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FOwnerId: Int64;
+    FTextOfTheNoteAsItWasEnteredByTheBackOfficeClerkOnDutyDuringTheAudit: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property OwnerId: Int64 read FOwnerId write FOwnerId;
+    property TextOfTheNoteAsItWasEnteredByTheBackOfficeClerkOnDutyDuringTheAudit: string
+      read FTextOfTheNoteAsItWasEnteredByTheBackOfficeClerkOnDutyDuringTheAudit
+      write FTextOfTheNoteAsItWasEnteredByTheBackOfficeClerkOnDutyDuringTheAudit;
+  end;
+
   { TEagerPlain - a plain target: LoadWith refuses it, its construction
     could not be dispatched through TClass }
   TEagerPlain = class(TObject)
@@ -202,8 +219,11 @@ type
     function InvoicesOf(AEntity: TEagerPerson): TObjectList;
     function ProfileOf(AEntity: TEagerPerson): TEagerProfile;
     function ChildrenOf(AEntity: TEagerPerson): TObjectList;
+    function NotesOf(AEntity: TEagerPerson; const ARelationName: string): TObjectList;
+    function NoteText(ANote: TObject): string;
     function FindPerson(AList: TEPersonOpf.TEntities; AId: Int64): TEagerPerson;
     function FindDoc(AList: TEDocOpf.TEntities; const AId: string): TEagerDoc;
+    procedure AssertAliasesBounded(const AMsg: string);
   protected
     procedure SetUp; override;
     procedure TearDown; override;
@@ -214,6 +234,7 @@ type
     procedure TestTwoRelationsOneQuery;
     procedure TestTwoRelationsNoCartesianDuplicates;
     procedure TestSharedPrefixAliasesStaySeparate;
+    procedure TestLongNamesLoadUnderIndexAliases;
     procedure TestOneToOneEager;
     procedure TestEagerMarksRelationsLoaded;
     procedure TestSelfReferentialHasMany;
@@ -238,9 +259,12 @@ type
     function InvoicesLeg: TdEagerJoinLeg;
   published
     procedure TestAliases;
+    procedure TestAliasLengthLimit;
+    procedure TestLongNamesTakeIndexAliases;
     procedure TestSingleLegGolden;
     procedure TestTwoLegsGolden;
     procedure TestValidation;
+    procedure TestDuplicateColumnAliasRefused;
   end;
 
 implementation
@@ -248,6 +272,13 @@ implementation
 uses
   sqlite3conn
   ;
+
+const
+  // A relation name longer than an eager alias made of it: d_ + the name
+  // overshoots the default alias length limit
+  LongNoteRelation = 'NotesEnteredByTheBackOfficeClerksForTheExternalAuditorsOfTheFiscalYear';
+  // The enotes text column, the long published property name lowercased
+  LongNoteColumn = 'textofthenoteasitwasenteredbythebackofficeclerkondutyduringtheaudit';
 
 { TEagerPerson }
 
@@ -265,6 +296,11 @@ begin
   HasMany('Loose', TEagerLoose, 'looses', 'ownerid', 'id');
   // declared to prove the eager JOIN refuses a plain target
   HasMany('Plain', TEagerPlain, 'looses', 'ownerid', 'id');
+  // one target under two names: the short name keeps its natural table
+  // alias, the long one overshoots the alias length limit with its table
+  // alias alone; the target's text column overshoots it under either name
+  HasMany('Notes', TEagerNote, 'enotes', 'ownerid', 'id');
+  HasMany(LongNoteRelation, TEagerNote, 'enotes', 'ownerid', 'id');
 end;
 
 { TEagerOrder }
@@ -343,6 +379,13 @@ begin
   // reciprocal side is not exercised in these tests
 end;
 
+{ TEagerNote }
+
+procedure TEagerNote.ConfigureRelations({%H-}ARelations: TdRelationList);
+begin
+  // reciprocal side is not exercised in these tests
+end;
+
 { TTestEagerLoad }
 
 procedure THookedPersonOpf.GetFields(AEntity: TObject);
@@ -409,6 +452,17 @@ begin
   Result := TObjectList(AEntity.GetRelationValue('Children'));
 end;
 
+function TTestEagerLoad.NotesOf(AEntity: TEagerPerson;
+  const ARelationName: string): TObjectList;
+begin
+  Result := TObjectList(AEntity.GetRelationValue(ARelationName));
+end;
+
+function TTestEagerLoad.NoteText(ANote: TObject): string;
+begin
+  Result := TEagerNote(ANote).TextOfTheNoteAsItWasEnteredByTheBackOfficeClerkOnDutyDuringTheAudit;
+end;
+
 function TTestEagerLoad.FindPerson(AList: TEPersonOpf.TEntities; AId: Int64): TEagerPerson;
 var
   I: Integer;
@@ -427,6 +481,38 @@ begin
   for I := 0 to Pred(AList.Count) do
     if AList[I].Id = AId then
       Exit(AList[I]);
+end;
+
+// Every " AS <alias>" of the logged eager select fits dEagerAliasMaxLength
+// and no two are equal: a server truncates a longer one and renames a
+// repeated one, and the loader would then read the wrong fields
+procedure TTestEagerLoad.AssertAliasesBounded(const AMsg: string);
+var
+  Aliases: TStringList;
+  Rest, Alias: string;
+  P, Stop: Integer;
+begin
+  Aliases := TStringList.Create;
+  try
+    Rest := AMsg;
+    while Pos(' AS ', Rest) > 0 do
+    begin
+      Rest := Copy(Rest, Pos(' AS ', Rest) + 4, MaxInt);
+      Stop := Pos(',', Rest);
+      P := Pos(' FROM ', Rest);
+      if (P > 0) and ((Stop = 0) or (P < Stop)) then
+        Stop := P;
+      AssertTrue('an alias ends at the next column or at FROM', Stop > 0);
+      Alias := Copy(Rest, 1, Pred(Stop));
+      AssertTrue('alias "' + Alias + '" fits the server''s identifier limit',
+        Length(Alias) <= dEagerAliasMaxLength);
+      AssertEquals('alias "' + Alias + '" is used once', -1, Aliases.IndexOf(Alias));
+      Aliases.Add(Alias);
+    end;
+    AssertTrue('the eager select aliases its child columns', Aliases.Count > 0);
+  finally
+    Aliases.Free;
+  end;
 end;
 
 procedure TTestEagerLoad.SetUp;
@@ -457,6 +543,9 @@ begin
   Exec('create table compitems (id integer primary key, compid varchar(30))');
   Exec('create table looses (id integer primary key, ownerid integer, title varchar(100))');
   Exec('create table edoc_looses (id integer primary key, docid varchar(20), title varchar(100))');
+  // the text column carries the long published property name, lowercased
+  Exec('create table enotes (id integer primary key, ownerid integer, '
+    + LongNoteColumn + ' varchar(200))');
 
   // SQLdb auto-starts a transaction on the schema statements; close it so
   // every test starts with no active transaction.
@@ -701,6 +790,99 @@ begin
     AssertEquals(10, TEagerOrder(Orders[0]).Id);
     AssertEquals(11, TEagerOrder(Orders[1]).Id);
     AssertEquals(100, TEagerOrder(Orders[0]).Amount);
+  finally
+    Persons.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestLongNamesLoadUnderIndexAliases;
+var
+  Opf: TEPersonOpf;
+  Persons: TEPersonOpf.TEntities;
+  Notes: TObjectList;
+  SavedMaxLength: Integer;
+begin
+  // codex review round 8: PostgreSQL truncates an identifier past its
+  // 63-byte limit, so a longer alias would come back under a name the
+  // loader never looks for. Such an alias takes its index form, and the
+  // loader reads exactly the names the builder wrote: the Orders leg
+  // stays natural, the Notes leg keeps its table alias but its long
+  // column goes under d_1_2, the leg of the long relation name goes under
+  // d_2 with its long column under d_2_2
+  Exec('insert into epersons (id, name) values (1, ''alice'')');
+  Exec('insert into epersons (id, name) values (2, ''bob'')');
+  Exec('insert into orders (id, personid, amount) values (1, 1, 10)');
+  Exec('insert into enotes (id, ownerid, ' + LongNoteColumn + ') values (10, 1, ''first'')');
+  Exec('insert into enotes (id, ownerid, ' + LongNoteColumn + ') values (11, 1, ''second'')');
+  Exec('insert into enotes (id, ownerid, ' + LongNoteColumn + ') values (12, 2, ''third'')');
+  Opf := TEPersonOpf.Create(FConnection, 'epersons');
+  Persons := TEPersonOpf.TEntities.Create;
+  try
+    StartCounting;
+    AssertTrue(Opf.LoadWith(Persons, ['Orders', 'Notes', LongNoteRelation]));
+    AssertEquals('still one query', 1, FQueries);
+    AssertAliasesBounded(FLastLog);
+    AssertTrue('the long relation is joined under its index form',
+      Pos('join enotes d_2 on d_2.ownerid = epersons.id', Lowercase(FLastLog)) > 0);
+    AssertEquals(2, Persons.Count);
+
+    // the leg between the two keeps all of its natural aliases
+    AssertEquals('order of person 1', 1, OrdersOf(Persons[0]).Count);
+    AssertEquals(10, TEagerOrder(OrdersOf(Persons[0])[0]).Amount);
+
+    // a short relation name with a long column: the table keeps its
+    // natural alias, the long column is found under its index form
+    Notes := NotesOf(Persons[0], 'Notes');
+    AssertEquals('notes of person 1', 2, Notes.Count);
+    AssertEquals(10, TEagerNote(Notes[0]).Id);
+    AssertEquals('join key under its natural alias', 1, TEagerNote(Notes[0]).OwnerId);
+    AssertEquals('first', NoteText(Notes[0]));
+    AssertEquals(11, TEagerNote(Notes[1]).Id);
+    AssertEquals('second', NoteText(Notes[1]));
+
+    // a relation name too long for its table alias: the whole leg under
+    // its index forms
+    Notes := NotesOf(Persons[0], LongNoteRelation);
+    AssertEquals('notes of the long relation', 2, Notes.Count);
+    AssertEquals(11, TEagerNote(Notes[1]).Id);
+    AssertEquals('join key under the index-form table alias', 1,
+      TEagerNote(Notes[1]).OwnerId);
+    AssertEquals('second', NoteText(Notes[1]));
+
+    Notes := NotesOf(Persons[1], 'Notes');
+    AssertEquals('notes of person 2', 1, Notes.Count);
+    AssertEquals('third', NoteText(Notes[0]));
+    AssertEquals(1, NotesOf(Persons[1], LongNoteRelation).Count);
+
+    // a server with a shorter identifier limit: the join keys of both
+    // legs move to their index forms too, the loader must find them there
+    SavedMaxLength := dEagerAliasMaxLength;
+    try
+      dEagerAliasMaxLength := 12;
+      Persons.Clear;
+      StartCounting;
+      AssertTrue(Opf.LoadWith(Persons, ['Orders', 'Notes']));
+      AssertEquals('one query under the shorter limit', 1, FQueries);
+      AssertAliasesBounded(FLastLog);
+      AssertEquals(2, Persons.Count);
+
+      AssertEquals('order of person 1', 1, OrdersOf(Persons[0]).Count);
+      AssertEquals('order found under its index-form join key', 1,
+        TEagerOrder(OrdersOf(Persons[0])[0]).PersonId);
+      AssertEquals(10, TEagerOrder(OrdersOf(Persons[0])[0]).Amount);
+
+      Notes := NotesOf(Persons[0], 'Notes');
+      AssertEquals(2, Notes.Count);
+      AssertEquals(10, TEagerNote(Notes[0]).Id);
+      AssertEquals(1, TEagerNote(Notes[0]).OwnerId);
+      AssertEquals('first', NoteText(Notes[0]));
+      AssertEquals(11, TEagerNote(Notes[1]).Id);
+      AssertEquals('second', NoteText(Notes[1]));
+      AssertEquals('third', NoteText(NotesOf(Persons[1], 'Notes')[0]));
+    finally
+      dEagerAliasMaxLength := SavedMaxLength;
+    end;
   finally
     Persons.Free;
     Opf.Free;
@@ -1269,8 +1451,84 @@ end;
 
 procedure TTestEagerSelectBuilder.TestAliases;
 begin
-  AssertEquals('d_Orders', TdRelationSelectBuilder.EagerAlias('Orders'));
-  AssertEquals('d_Orders_id', TdRelationSelectBuilder.EagerColumnAlias('Orders', 'id'));
+  AssertEquals('d_Orders', TdRelationSelectBuilder.EagerAlias('Orders', 0));
+  AssertEquals('d_Orders_id',
+    TdRelationSelectBuilder.EagerColumnAlias('Orders', 'id', 0, 0));
+end;
+
+procedure TTestEagerSelectBuilder.TestAliasLengthLimit;
+var
+  Relation, Column: string;
+  SavedMaxLength: Integer;
+begin
+  // codex review round 8: PostgreSQL truncates an identifier past its
+  // 63-byte limit. d_ + the relation name is the longest natural table
+  // alias, one byte more takes the index form
+  Relation := StringOfChar('R', dEagerAliasMaxLength - 2);
+  AssertEquals('d_' + Relation, TdRelationSelectBuilder.EagerAlias(Relation, 0));
+  AssertEquals('the index form names the leg', 'd_3',
+    TdRelationSelectBuilder.EagerAlias(Relation + 'R', 3));
+
+  // d_ + relation + _ + column is the longest natural column alias
+  Column := StringOfChar('c', dEagerAliasMaxLength - 2 - Length('Orders') - 1);
+  AssertEquals('d_Orders_' + Column,
+    TdRelationSelectBuilder.EagerColumnAlias('Orders', Column, 0, 7));
+  AssertEquals('the index form names the leg and the column', 'd_3_7',
+    TdRelationSelectBuilder.EagerColumnAlias('Orders', Column + 'c', 3, 7));
+
+  // under a relation past the limit the table takes its index form, and a
+  // column alias hangs on to it as long as it fits
+  Column := StringOfChar('c', dEagerAliasMaxLength - 3);
+  AssertEquals('d_3_id',
+    TdRelationSelectBuilder.EagerColumnAlias(Relation + 'R', 'id', 3, 0));
+  AssertEquals('d_3_2',
+    TdRelationSelectBuilder.EagerColumnAlias(Relation + 'R', Column, 3, 2));
+
+  // the limit is the server's: a shorter one moves short names over too
+  SavedMaxLength := dEagerAliasMaxLength;
+  try
+    dEagerAliasMaxLength := 12;
+    AssertEquals('d_Orders_id',
+      TdRelationSelectBuilder.EagerColumnAlias('Orders', 'id', 0, 0));
+    AssertEquals('d_0_1',
+      TdRelationSelectBuilder.EagerColumnAlias('Orders', 'personid', 0, 1));
+    AssertEquals('d_1', TdRelationSelectBuilder.EagerAlias('Orders_Archive', 1));
+  finally
+    dEagerAliasMaxLength := SavedMaxLength;
+  end;
+end;
+
+procedure TTestEagerSelectBuilder.TestLongNamesTakeIndexAliases;
+var
+  Orders, Notes, Wide: TdEagerJoinLeg;
+  LongRelation, LongColumn: string;
+begin
+  // three legs: a natural one, a long column under a short relation name,
+  // and a relation name too long for its table alias. Every alias stays
+  // inside the limit and none repeats
+  LongRelation := StringOfChar('R', dEagerAliasMaxLength - 1);
+  LongColumn := StringOfChar('c', dEagerAliasMaxLength - 3);
+  Orders := OrdersLeg;
+  Notes := OrdersLeg;
+  Notes.PropertyName := 'Notes';
+  Notes.TableName := 'notes';
+  Notes.Columns := 'id,personid,' + LongColumn;
+  Wide := Notes;
+  Wide.PropertyName := LongRelation;
+
+  AssertEquals(
+    'SELECT persons.id,'
+    + ' d_Orders.id AS d_Orders_id, d_Orders.personid AS d_Orders_personid,'
+    + ' d_Orders.amount AS d_Orders_amount,'
+    + ' d_Notes.id AS d_Notes_id, d_Notes.personid AS d_Notes_personid,'
+    + ' d_Notes.' + LongColumn + ' AS d_1_2,'
+    + ' d_2.id AS d_2_id, d_2.personid AS d_2_personid,'
+    + ' d_2.' + LongColumn + ' AS d_2_2'
+    + ' FROM persons'
+    + ' LEFT JOIN orders d_Orders ON d_Orders.personid = persons.id'
+    + ' LEFT JOIN notes d_Notes ON d_Notes.personid = persons.id'
+    + ' LEFT JOIN notes d_2 ON d_2.personid = persons.id',
+    TdRelationSelectBuilder.BuildEagerSelect('persons', 'id', [Orders, Notes, Wide]));
 end;
 
 procedure TTestEagerSelectBuilder.TestSingleLegGolden;
@@ -1363,7 +1621,7 @@ begin
   end;
 
   try
-    TdRelationSelectBuilder.EagerAlias('');
+    TdRelationSelectBuilder.EagerAlias('', 0);
     Fail('an empty relation name must be refused');
   except
     on E: EdSqlBuilder do
@@ -1371,11 +1629,34 @@ begin
   end;
 
   try
-    TdRelationSelectBuilder.EagerColumnAlias('Orders', '');
+    TdRelationSelectBuilder.EagerColumnAlias('Orders', '', 0, 0);
     Fail('an empty column name must be refused');
   except
     on E: EdSqlBuilder do
       AssertEquals('Column name must not be empty.', E.Message);
+  end;
+end;
+
+procedure TTestEagerSelectBuilder.TestDuplicateColumnAliasRefused;
+var
+  Orders, Archive: TdEagerJoinLeg;
+begin
+  // relation Orders with a column Archive_total and relation Orders_Archive
+  // with a column total both spell d_Orders_Archive_total: a driver would
+  // rename the second field and the first would answer for both relations
+  Orders := OrdersLeg;
+  Orders.Columns := 'id,Archive_total';
+  Archive := OrdersLeg;
+  Archive.PropertyName := 'Orders_Archive';
+  Archive.TableName := 'orders_archive';
+  Archive.Columns := 'id,total';
+
+  try
+    TdRelationSelectBuilder.BuildEagerSelect('persons', 'id', [Orders, Archive]);
+    Fail('a column alias used twice must be refused');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Duplicate eager column alias "d_Orders_Archive_total".', E.Message);
   end;
 end;
 

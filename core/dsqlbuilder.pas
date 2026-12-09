@@ -140,6 +140,11 @@ const
   // d_Orders_id, d_Orders_personid, ... Same d_-family as
   // dBatchOwnerKeyField: a parent property named like a column alias would
   // receive the child value (a documented limitation of the eager path).
+  // Past dEagerAliasMaxLength an alias takes its index form: the leg's
+  // table becomes d_<leg index>, a column alias that is still too long
+  // d_<leg index>_<column index>. An index form never meets a natural
+  // alias - a relation name is an identifier and does not start with a
+  // digit
   dEagerAliasPrefix = 'd_';
 
 type
@@ -149,7 +154,8 @@ type
     relation name. }
   TdEagerJoinLeg = record
     // The relation's property name: the joined-table alias and the aliased
-    // result columns are derived from it (d_Orders, d_Orders_id, ...)
+    // result columns are derived from it (d_Orders, d_Orders_id, ...) as
+    // long as they fit dEagerAliasMaxLength
     PropertyName: string;
     // The joined (target) table
     TableName: string;
@@ -161,7 +167,9 @@ type
     ParentKeyColumn: string;
     // Plain comma-separated list of the joined table's columns (the target
     // entity's published properties, no spaces); each is selected as
-    // <alias>.<column> AS <alias>_<column>
+    // <alias>.<column> AS <alias>_<column>. The order is part of the
+    // contract: an alias past dEagerAliasMaxLength carries the column's
+    // index in this list
     Columns: string;
   end;
 
@@ -185,15 +193,30 @@ type
     // child columns aliased per relation (see TdEagerJoinLeg). The parent
     // columns are emitted table-qualified (a joined child table may carry
     // same-named columns); the statement ends after the JOINs - a caller
-    // condition and the ordering sit between it and the tail
-    class function EagerAlias(const APropertyName: string): string;
-    class function EagerColumnAlias(const APropertyName, AColumn: string): string;
+    // condition and the ordering sit between it and the tail.
+    //
+    // EagerAlias is the joined-table alias of leg ALegIndex (d_Orders),
+    // EagerColumnAlias the alias of its column AColumnIndex (d_Orders_id):
+    // the names BuildEagerSelect emits and the eager loader looks its
+    // child fields up by. Past dEagerAliasMaxLength they take their index
+    // form (see dEagerAliasPrefix) - ALegIndex is the leg's position in
+    // the join list, AColumnIndex the column's in the leg's column list
+    class function EagerAlias(const APropertyName: string;
+      const ALegIndex: Integer): string;
+    class function EagerColumnAlias(const APropertyName, AColumn: string;
+      const ALegIndex, AColumnIndex: Integer): string;
     class function BuildEagerSelect(const ATable, AParentColumns: string;
       const AJoins: array of TdEagerJoinLeg): string;
   end;
 
 var
   dDefaultPrimaryKeyName: ShortString = 'id';
+  // Longest eager alias, in bytes, a server keeps as it was written. The
+  // default is PostgreSQL's identifier limit: the server truncates a
+  // longer alias silently, and the eager loader would look the child
+  // columns up by names that never come back. Lower it for a server with
+  // a shorter limit (Firebird 3: 31)
+  dEagerAliasMaxLength: Integer = 63;
 
 implementation
 
@@ -553,18 +576,26 @@ begin
   Result := Result + ') ORDER BY t.id';
 end;
 
-class function TdRelationSelectBuilder.EagerAlias(const APropertyName: string): string;
+class function TdRelationSelectBuilder.EagerAlias(const APropertyName: string;
+  const ALegIndex: Integer): string;
 begin
   if Trim(APropertyName) = '' then
     raise EdSqlBuilder.Create('Relation name must not be empty.');
   Result := dEagerAliasPrefix + APropertyName;
+  // longer than the server keeps it: the index form, which the loader
+  // derives from the same leg index
+  if Length(Result) > dEagerAliasMaxLength then
+    Result := dEagerAliasPrefix + IntToStr(ALegIndex);
 end;
 
-class function TdRelationSelectBuilder.EagerColumnAlias(const APropertyName, AColumn: string): string;
+class function TdRelationSelectBuilder.EagerColumnAlias(const APropertyName,
+  AColumn: string; const ALegIndex, AColumnIndex: Integer): string;
 begin
   if Trim(AColumn) = '' then
     raise EdSqlBuilder.Create('Column name must not be empty.');
-  Result := EagerAlias(APropertyName) + '_' + AColumn;
+  Result := EagerAlias(APropertyName, ALegIndex) + '_' + AColumn;
+  if Length(Result) > dEagerAliasMaxLength then
+    Result := dEagerAliasPrefix + IntToStr(ALegIndex) + '_' + IntToStr(AColumnIndex);
 end;
 
 class function TdRelationSelectBuilder.BuildEagerSelect(const ATable,
@@ -572,6 +603,7 @@ class function TdRelationSelectBuilder.BuildEagerSelect(const ATable,
 var
   I, J: Integer;
   Qualified: string;
+  Emitted: array of string;
 
   // Appends AColumns (comma-separated, optional spaces) to AList as
   // ATable-qualified columns; raises when a list holds an empty name.
@@ -607,15 +639,20 @@ var
   end;
 
   // Appends AColumns (a plain comma-separated list without spaces) to
-  // AResult as qualified and aliased select items of AAlias:
+  // AResult as the select items of leg ALegIndex, the relation
+  // APropertyName's table columns under their aliases:
   //   d_Orders.id AS d_Orders_id, d_Orders.personid AS d_Orders_personid
-  // Raises when a list holds an empty column name.
-  procedure AppendAliasedColumns(var AResult: string; const AColumns, AAlias: string);
+  // Raises when a list holds an empty column name, and when a column would
+  // reuse the alias of another one (Emitted keeps the aliases so far)
+  procedure AppendAliasedColumns(var AResult: string; const AColumns,
+    APropertyName: string; const ALegIndex: Integer);
   var
-    Rest, Column: string;
-    P: Integer;
+    Rest, Column, Alias, TableAlias: string;
+    P, ColumnIndex, K: Integer;
   begin
+    TableAlias := EagerAlias(APropertyName, ALegIndex);
     Rest := AColumns;
+    ColumnIndex := 0;
     while Rest <> '' do
     begin
       P := Pos(',', Rest);
@@ -629,11 +666,24 @@ var
         Column := Copy(Rest, 1, Pred(P));
         Delete(Rest, 1, P);
       end;
-      if Trim(Column) = '' then
+      Column := Trim(Column);
+      if Column = '' then
         raise EdSqlBuilder.Create('Join column list must not hold empty names.');
+      Alias := EagerColumnAlias(APropertyName, Column, ALegIndex, ColumnIndex);
+      // The eager loader finds a child field by its alias: under a second
+      // column of the same name the driver renames one of them, and the
+      // other would answer for both. The names can really meet - relation
+      // Orders with a column Archive_total and relation Orders_Archive
+      // with a column total both spell d_Orders_Archive_total
+      for K := 0 to High(Emitted) do
+        if SameText(Emitted[K], Alias) then
+          raise EdSqlBuilder.CreateFmt('Duplicate eager column alias "%s".', [Alias]);
+      SetLength(Emitted, Length(Emitted) + 1);
+      Emitted[High(Emitted)] := Alias;
+      Inc(ColumnIndex);
       if AResult <> '' then
         AResult := AResult + ', ';
-      AResult := AResult + AAlias + '.' + Column + ' AS ' + AAlias + '_' + Column;
+      AResult := AResult + TableAlias + '.' + Column + ' AS ' + Alias;
     end;
   end;
 
@@ -646,7 +696,7 @@ begin
     raise EdSqlBuilder.Create('Eager join list must not be empty.');
   for I := 0 to High(AJoins) do
   begin
-    EagerAlias(AJoins[I].PropertyName); // raises on an empty relation name
+    EagerAlias(AJoins[I].PropertyName, I); // raises on an empty relation name
     if Trim(AJoins[I].TableName) = '' then
       raise EdSqlBuilder.Create('Join table name must not be empty.');
     if Trim(AJoins[I].KeyColumn) = '' then
@@ -666,11 +716,11 @@ begin
   AppendQualifiedColumns(Qualified, AParentColumns);
   Result := 'SELECT ' + Qualified;
   for I := 0 to High(AJoins) do
-    AppendAliasedColumns(Result, AJoins[I].Columns, EagerAlias(AJoins[I].PropertyName));
+    AppendAliasedColumns(Result, AJoins[I].Columns, AJoins[I].PropertyName, I);
   Result := Result + ' FROM ' + ATable;
   for I := 0 to High(AJoins) do
     Result := Result + ' LEFT JOIN ' + AJoins[I].TableName + ' ' +
-      EagerAlias(AJoins[I].PropertyName) + ' ON ' + EagerAlias(AJoins[I].PropertyName) +
+      EagerAlias(AJoins[I].PropertyName, I) + ' ON ' + EagerAlias(AJoins[I].PropertyName, I) +
       '.' + AJoins[I].KeyColumn + ' = ' + ATable + '.' + AJoins[I].ParentKeyColumn;
 end;
 
