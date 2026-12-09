@@ -382,12 +382,6 @@ type
     FQuery: T2;
     FTable: TTable;
     FUpdateKind: TdOpfUpdateKind;
-    // Resolved field mapping for the running row loop: PopulateEntities
-    // sets it before the loop and restores it afterwards, so the virtual
-    // GetFields (and any override of it) fills every row through the
-    // mapping built once for the result set instead of re-resolving
-    // per row. nil outside row loops.
-    FResolvedFields: TdFieldProps;
     // cached write statements: SQL of a stable table configuration does not
     // change between calls, so Add/Modify/Remove reuse it instead of
     // rebuilding it (and a builder instance) on every call
@@ -411,6 +405,13 @@ type
     procedure InvalidateSqlCache;
     procedure CheckBuilderTableName;
   protected
+    // Resolved field mapping for the running row loop: PopulateEntities
+    // sets it before the loop and restores it afterwards, so the virtual
+    // GetFields (and any override of it) fills every row through the
+    // mapping built once for the result set instead of re-resolving
+    // per row. nil outside row loops. Protected so relation loaders in
+    // dOpfRelations can publish their own mappings to the same hook.
+    FResolvedFields: TdFieldProps;
     function CreateTable: TTable; virtual;
     procedure FreeTable; virtual;
     procedure CheckEntity(AEntity: T3); virtual;

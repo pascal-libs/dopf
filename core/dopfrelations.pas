@@ -253,6 +253,36 @@ type
       const AMaxInParams: Integer = dMaxRelationInParams;
       const AKeyCaseInsensitive: Boolean = False);
 
+    // Eager loading: the parents of AEntities and their HasMany/HasOne
+    // relations arrive in ONE query - every requested relation adds a
+    // LEFT JOIN leg to the parent select and its columns come back aliased
+    // under the relation name (d_Orders_id, ...), never longer than a
+    // server keeps it (dEagerAliasMaxLength in dSqlBuilder). Parents are
+    // created here (deduplicated by the primary key, ordered by it) and
+    // appended to AEntities like List does; children are split off the
+    // wide result and attached to the parent of their row, so no key
+    // matching is needed.
+    // A HasMany parent keeps an empty list when no child rows exist; a
+    // HasOne without a matching row keeps its value unset, and duplicated
+    // target rows load the first one only. Returns True when parents were
+    // found, like List. ACondition filters the parent rows (qualify parent
+    // columns with the table name when a joined child table carries a
+    // same-named column), AParams supplies its parameter values.
+    //
+    // Only HasMany (rtOneToMany) and HasOne (rtOneToOne) relations are
+    // supported: BelongsTo/BelongsToMany have no single-join shape - load
+    // them with LoadRelationForList. The entity class and every requested
+    // relation's target must inherit TdRelationalEntity: the relations
+    // come from the class metadata, the targets are built through the
+    // typed class reference and identified by their configured key
+    // columns (plain targets load with LoadRelation/LoadRelationForList).
+    // Children load shallow (their own relations stay unloaded); the
+    // parents' requested relations are marked loaded, so a later
+    // LoadRelation does not re-query. Child order within a relation is
+    // unspecified - one ORDER BY cannot sort every relation at once.
+    function LoadWith(AEntities: TEntities; const ARelationNames: array of string;
+      AParams: TObject = nil; const ACondition: string = ''): Boolean;
+
     // Getting related data (returns TObject, needs type casting)
     function GetRelatedObject(AEntity: T3; const ARelationName: string): TObject;
     function GetRelatedObjectList(AEntity: T3; const ARelationName: string): TObjectList;
@@ -283,6 +313,10 @@ type
     procedure LoadRelationForEntity(AEntity: T3; const ARelationName: string);
     procedure LoadAllRelations;
     procedure LoadAllRelationsForEntity(AEntity: T3);
+    // Eager load of a list of entities with their HasMany/HasOne relations
+    // in one query, see TdGRelationalOpf.LoadWith
+    function LoadWith(AEntities: TEntities; const ARelationNames: array of string;
+      AParams: TObject = nil; const ACondition: string = ''): Boolean;
     function GetRelatedObject(const ARelationName: string): TObject;
     function GetRelatedObject(aEntity: T3; const ARelationName: string): TObject;
     function GetRelatedObjectForEntity(AEntity: T3; const ARelationName: string): TObject;
@@ -1261,6 +1295,403 @@ begin
   end;
 end;
 
+function TdGRelationalOpf.LoadWith(AEntities: TEntities;
+  const ARelationNames: array of string; AParams: TObject;
+  const ACondition: string): Boolean;
+var
+  Relations: TdRelationList;
+  Rels: array of TdRelationInfo;
+  Legs: array of TdEagerJoinLeg;
+  TargetTableName: string;
+  TargetKeys: TStrings;
+  ChildResolved: array of TdFieldProps;
+  ChildFieldIdx: array of array of Integer;
+  ChildKeyFields: array of TField;
+  PkFields: array of TField;
+  ParentResolved: TdFieldProps;
+  SavedResolved: TdFieldProps;
+  ParentColumns: string;
+  OrderColumns: string;
+  Seen: TStringList;
+  AttachedKeys: TStringList;
+  ExpectedAliases: array of string;
+  ExpectedColumns: array of string;
+  Parent: T3;
+  Rel: TdRelationalEntity;
+  Child: TObject;
+  RowKey: string;
+  AttachKey: string;
+  Tuple: string;
+  Column: string;
+  Rest: string;
+  Idx: Integer;
+  KeyIdx: Integer;
+  I, J, K, R: Integer;
+  RowHasNull: Boolean;
+
+  // Comma-separated list of AClass' published property names (the columns
+  // the join leg selects and dGetFields fills), lowercased like
+  // TdGSelectBuilder.MakeFields lowercases the parent columns. A procedure
+  // instead of a function: FPC rejects a second function result inside a
+  // generic method (Duplicate identifier $result)
+  procedure PublishedColumns(AClass: TClass; out AColumns: string);
+  var
+    Props: PPropList;
+    Count, K: Integer;
+  begin
+    AColumns := '';
+    Count := GetPropList(PTypeInfo(AClass.ClassInfo), Props);
+    try
+      for K := 0 to Pred(Count) do
+      begin
+        if AColumns <> '' then
+          AColumns := AColumns + ',';
+        AColumns := AColumns + LowerCase(Props^[K]^.Name);
+      end;
+    finally
+      if Assigned(Props) then
+        FreeMem(Props);
+    end;
+  end;
+
+begin
+  if AEntities = nil then
+    raise EdOpf.Create('Entity list must not be nil.');
+  if Length(ARelationNames) < 1 then
+    raise EdOpf.Create('At least one relation name is required.');
+  // A repeated name would join the same table twice under one alias
+  for I := 1 to High(ARelationNames) do
+    for J := 0 to Pred(I) do
+      if ARelationNames[I] = ARelationNames[J] then
+        raise EdOpf.CreateFmt('Relation "%s" is listed twice in the eager load.',
+          [ARelationNames[I]]);
+
+  CheckTableName;
+  if FTable.PrimaryKeys.Count < 1 then
+    raise EdOpf.CreateFmt('Table "%s" declares no primary keys: the eager load deduplicates parent rows by them.',
+      [FTable.Name]);
+
+  // LoadWith has no entity instances to ask for the relation map: it comes
+  // from the class metadata (built once per class by TdMetadataRegistry),
+  // which requires the entity class to inherit TdRelationalEntity - the
+  // per-instance Supports() of the other loaders cannot run without an
+  // instance
+  if not T3.InheritsFrom(TdRelationalEntity) then
+    raise EdOpf.CreateFmt('Entity "%s" does not support relations', [T3.ClassName]);
+  Relations := TdMetadataRegistry.RelationsOf(T3);
+
+  SetLength(Rels, Length(ARelationNames));
+  SetLength(Legs, Length(ARelationNames));
+  for I := 0 to High(ARelationNames) do
+  begin
+    Rels[I] := Relations.FindByProperty(ARelationNames[I]);
+    if Rels[I] = nil then
+      raise EdOpf.CreateFmt('Relation "%s" not found in entity "%s"',
+        [ARelationNames[I], T3.ClassName]);
+    // A single LEFT JOIN leg pairs the parent with the child rows of one
+    // table; BelongsTo/BelongsToMany have no such shape - the batch loader
+    // is their one-query path
+    if not (Rels[I].RelationType in [rtOneToMany, rtOneToOne]) then
+      raise EdOpf.CreateFmt('Relation "%s" cannot be eager-joined: load it with LoadRelationForList.',
+        [ARelationNames[I]]);
+    // The eager path is metadata-driven end to end: the children are
+    // built through the typed class reference (TClass.Create would
+    // static-bind TObject.Create in FPC and skip a virtual constructor's
+    // initialization) and identified by their configured key columns,
+    // which only the class metadata knows
+    if not Rels[I].TargetClass.InheritsFrom(TdRelationalEntity) then
+      raise EdOpf.CreateFmt('Target "%s" of relation "%s" is not a relational entity: eager loading needs TdRelationalEntity targets.',
+        [Rels[I].TargetClass.ClassName, ARelationNames[I]]);
+
+    TargetTableName := Rels[I].TargetTableName;
+    if TargetTableName.IsEmpty then
+      TargetTableName := GetTableNameForClass(Rels[I].TargetClass);
+    Legs[I].PropertyName := Rels[I].PropertyName;
+    Legs[I].TableName := TargetTableName;
+    Legs[I].KeyColumn := Rels[I].ForeignKey;
+    Legs[I].ParentKeyColumn := Rels[I].LocalKey;
+    // The child columns the leg selects: the target's published properties,
+    // exactly what dGetFields fills. A target without published properties
+    // has nothing to select and nothing to fill
+    PublishedColumns(Rels[I].TargetClass, Legs[I].Columns);
+    if Legs[I].Columns = '' then
+      raise EdOpf.CreateFmt('Target entity "%s" of relation "%s" publishes no fields to select.',
+        [Rels[I].TargetClass.ClassName, ARelationNames[I]]);
+    // The join key is a table column, not necessarily a published property
+    // of the target (the lazy path reads it from SELECT *): project it
+    // even when no property will receive it - the loader needs the aliased
+    // field to tell a child row from an empty join miss
+    if Pos(',' + LowerCase(Rels[I].ForeignKey) + ',', ',' + Legs[I].Columns + ',') = 0 then
+      Legs[I].Columns := Legs[I].Columns + ',' + LowerCase(Rels[I].ForeignKey);
+    // The child identity of the split needs the target's database key
+    // columns: two target rows that agree on every published value (the
+    // target does not even publish its key) must not collapse into one
+    // attached child. The key columns come from the target's class
+    // metadata (the target is relational, checked above)
+    TargetKeys := TdMetadataRegistry.MetadataFor(Rels[I].TargetClass).PrimaryKeys;
+    for J := 0 to Pred(TargetKeys.Count) do
+      if Pos(',' + LowerCase(TargetKeys[J]) + ',', ',' + Legs[I].Columns + ',') = 0 then
+        Legs[I].Columns := Legs[I].Columns + ',' + LowerCase(TargetKeys[J]);
+  end;
+
+  // Parent columns follow the List convention (the published properties of
+  // T3); the builder emits them table-qualified, because the JOIN legs
+  // bring tables that may carry same-named columns. The relation SQL path
+  // works without quoting, see TdRelationSelectBuilder
+  TSelectBuilder.MakeFields(FTable, ParentColumns, True, '');
+  // The split reads every primary key column even when the table
+  // configuration filters it out of the projection (WatchedFields/
+  // IgnoredFields): the row identity outweighs what the fill hydrates,
+  // so the missing keys are added to the select list
+  for I := 0 to Pred(FTable.PrimaryKeys.Count) do
+    if Pos(',' + LowerCase(FTable.PrimaryKeys[I]) + ',', ',' + ParentColumns + ',') = 0 then
+      ParentColumns := ParentColumns + ',' + LowerCase(FTable.PrimaryKeys[I]);
+  // Parents stream back in primary key order; every key column is
+  // qualified with the table name because the child tables carry
+  // same-named columns
+  OrderColumns := '';
+  for I := 0 to Pred(FTable.PrimaryKeys.Count) do
+  begin
+    if OrderColumns <> '' then
+      OrderColumns := OrderColumns + ',';
+    OrderColumns := OrderColumns + FTable.Name + '.' + FTable.PrimaryKeys[I];
+  end;
+
+  SetSql(TdRelationSelectBuilder.BuildEagerSelect(FTable.Name, ParentColumns, Legs));
+  // the caller's condition sits before the sort, and the parents stream
+  // back in primary key order - the statement tail is the loader's (the
+  // builder stops after the JOINs), every key column is qualified with the
+  // table name because the child tables carry same-named columns
+  if ACondition <> '' then
+    FQuery.SQL.Add('where ' + ACondition);
+  FQuery.SQL.Add('order by ' + OrderColumns);
+  if Assigned(AParams) then
+    dSetParams(AParams, FQuery.Params, FQuery.Nulls, FQuery.UseUtf8);
+  FQuery.Open;
+  Result := FQuery.Count > 0;
+  if not Result then
+    Exit;
+
+  // One RTTI mapping per result set for the parents (aliased child columns
+  // resolve to nil - no parent property carries the d_<relation> prefix,
+  // that is the alias convention) and one per relation for the children
+  // (prefix stripped, matched like dResolveFields matches)
+  ParentResolved := dResolveFields(T3, FQuery.Fields);
+
+  SetLength(PkFields, FTable.PrimaryKeys.Count);
+  for I := 0 to High(PkFields) do
+  begin
+    PkFields[I] := FQuery.Fields.FindField(FTable.PrimaryKeys[I]);
+    if PkFields[I] = nil then
+      raise EdOpf.CreateFmt('Column "%s" not found in the result set of the eager load.',
+        [FTable.PrimaryKeys[I]]);
+  end;
+
+  SetLength(ChildResolved, Length(Rels));
+  SetLength(ChildFieldIdx, Length(Rels));
+  SetLength(ChildKeyFields, Length(Rels));
+  for R := 0 to High(Rels) do
+  begin
+    SetLength(ChildResolved[R], FQuery.Fields.Count);
+    SetLength(ChildFieldIdx[R], FQuery.Fields.Count);
+    // The select list is built from the legs, so the field names a
+    // relation emits are known exactly: match by the full alias. A
+    // prefix check would misfile a sibling relation whose name shares
+    // the prefix (d_Orders vs d_Orders_Archive), its values would bleed
+    // into this relation's child identity
+    SetLength(ExpectedAliases, 0);
+    SetLength(ExpectedColumns, 0);
+    KeyIdx := -1;
+    Rest := Legs[R].Columns;
+    while Rest <> '' do
+    begin
+      J := Pos(',', Rest);
+      if J = 0 then
+      begin
+        Column := Rest;
+        Rest := '';
+      end
+      else
+      begin
+        Column := Copy(Rest, 1, Pred(J));
+        Delete(Rest, 1, J);
+      end;
+      Column := Trim(Column);
+      SetLength(ExpectedAliases, Length(ExpectedAliases) + 1);
+      SetLength(ExpectedColumns, Length(ExpectedColumns) + 1);
+      // the names the builder emitted: past the alias length limit a
+      // column's alias carries its position in the leg's list
+      ExpectedAliases[High(ExpectedAliases)] :=
+        TdRelationSelectBuilder.EagerColumnAlias(Rels[R].PropertyName, Column,
+          R, High(ExpectedAliases));
+      ExpectedColumns[High(ExpectedColumns)] := Column;
+      if SameText(Column, Rels[R].ForeignKey) then
+        KeyIdx := High(ExpectedAliases);
+    end;
+    J := 0;
+    for I := 0 to Pred(FQuery.Fields.Count) do
+      for K := 0 to High(ExpectedAliases) do
+        if SameText(FQuery.Fields[I].FieldName, ExpectedAliases[K]) then
+        begin
+          Column := ExpectedColumns[K];
+          ChildResolved[R][I] := GetPropInfo(PTypeInfo(Rels[R].TargetClass.ClassInfo), Column);
+          // the child's projected columns are its identity for the split
+          // (see the attach loop below)
+          ChildFieldIdx[R][J] := I;
+          Inc(J);
+        end;
+    SetLength(ChildFieldIdx[R], J);
+    // The join key was projected into the leg's column list (see the
+    // legs above): the field that tells a child row from an empty join
+    // miss is one of the expected ones
+    if KeyIdx < 0 then
+      raise EdOpf.CreateFmt('Column "%s" not found in the result set of relation "%s".',
+        [Rels[R].ForeignKey, ARelationNames[R]]);
+    ChildKeyFields[R] := FQuery.Fields.FindField(ExpectedAliases[KeyIdx]);
+    if ChildKeyFields[R] = nil then
+      raise EdOpf.CreateFmt('Column "%s" not found in the result set of relation "%s".',
+        [ExpectedAliases[KeyIdx], ARelationNames[R]]);
+  end;
+
+  Seen := TStringList.Create;
+  AttachedKeys := TStringList.Create;
+  try
+    // Parent keys compare exactly (SQLite TEXT, PostgreSQL, ...), like the
+    // List identity they replace; the same settings for the attached-child
+    // bookkeeping below
+    Seen.CaseSensitive := True;
+    Seen.Sorted := True;
+    Seen.Duplicates := dupIgnore;
+    AttachedKeys.CaseSensitive := True;
+    AttachedKeys.Sorted := True;
+    AttachedKeys.Duplicates := dupIgnore;
+    FQuery.First;
+    while not FQuery.EOF do
+    begin
+      // The parent of the row, deduplicated by its primary key: the LEFT
+      // JOIN repeats the parent columns once per child row. Rows with a
+      // NULL key have no identity and are skipped (nothing to attach a
+      // child to, and they would duplicate on every child row). Key
+      // components are length-prefixed, so the framing cannot be faked by
+      // a component holding the delimiter: the composite key ('a', 'b')
+      // and the single key 'a<delimiter>b' stay distinct
+      RowKey := '';
+      RowHasNull := False;
+      for I := 0 to High(PkFields) do
+        if PkFields[I].IsNull then
+        begin
+          RowHasNull := True;
+          Break;
+        end
+        else
+        begin
+          Column := PkFields[I].AsString;
+          RowKey := RowKey + IntToStr(Length(Column)) + ':' + Column;
+        end;
+      if not RowHasNull then
+      begin
+        if Seen.Find(RowKey, Idx) then
+          Parent := T3(Seen.Objects[Idx])
+        else
+        begin
+          Parent := T3.Create;
+          try
+            // Hydrate through the virtual GetFields like List does, so an
+            // OPF subclass override keeps working on eager parents; the
+            // resolved mapping is published to the hook the same way
+            // PopulateEntities publishes one
+            SavedResolved := FResolvedFields;
+            FResolvedFields := ParentResolved;
+            try
+              GetFields(Parent);
+            finally
+              FResolvedFields := SavedResolved;
+            end;
+          except
+            Parent.Free;
+            raise;
+          end;
+          AEntities.Add(Parent);
+          Seen.AddObject(RowKey, Parent);
+          // HasMany parents own their list right away, so child rows can
+          // append while streaming and parents without rows keep an empty
+          // list instead of nil, like LoadRelation
+          Rel := TdRelationalEntity(Parent);
+          for R := 0 to High(Rels) do
+            if Rels[R].RelationType = rtOneToMany then
+              Rel.SetRelationValue(Rels[R].PropertyName, TObjectList.Create(True));
+        end;
+
+        // The children of the row: the JOIN already paired them with this
+        // parent, no key matching is needed. With more than one relation
+        // the LEFT JOIN legs multiply the parent's rows - every
+        // combination of one child per relation arrives as its own result
+        // row - so a (relation, child values) pair already attached to
+        // this parent is a Cartesian repeat, not another child: skip it.
+        // The set is keyed by the parent's framed key: the sorted Seen
+        // list shifts indexes when a later parent sorts before an earlier
+        // one (a string key 'abc' precedes 'b' in SQL but not in the
+        // length-prefixed encoding), so indexes are no identity. The
+        // child tuple includes the target's key columns (projected from
+        // the class metadata), so distinct target rows are told apart
+        // even when their published values coincide
+        Rel := TdRelationalEntity(Parent);
+        for R := 0 to High(Rels) do
+          if not ChildKeyFields[R].IsNull then
+          begin
+            Tuple := '';
+            for I := 0 to High(ChildFieldIdx[R]) do
+              if FQuery.Fields[ChildFieldIdx[R][I]].IsNull then
+                Tuple := Tuple + 'N:'
+              else
+              begin
+                Column := FQuery.Fields[ChildFieldIdx[R][I]].AsString;
+                Tuple := Tuple + IntToStr(Length(Column)) + ':' + Column;
+              end;
+            AttachKey := RowKey + '|' + IntToStr(R) + '|' + Tuple;
+            if Rels[R].RelationType = rtOneToMany then
+            begin
+              if AttachedKeys.Find(AttachKey, J) then
+                Continue; // Cartesian repeat of an already attached child
+              AttachedKeys.Add(AttachKey);
+            end;
+            // Through the typed class reference: TClass.Create
+            // static-binds TObject.Create in FPC (TObject.Create is not
+            // virtual) and would skip a virtual constructor's
+            // initialization - the target is a relational entity, checked
+            // before the query was built
+            Child := TdRelationalEntityClass(Rels[R].TargetClass).Create;
+            try
+              dGetFields(Child, FQuery.Fields, ChildResolved[R], FQuery.Nulls, FQuery.UseUtf8);
+            except
+              Child.Free;
+              raise;
+            end;
+            if Rels[R].RelationType = rtOneToMany then
+              TObjectList(Rel.GetRelationValue(Rels[R].PropertyName)).Add(Child)
+            // first matching row wins, like the single-entity LoadRelation
+            // reading one record; SetRelationValue frees the stored value,
+            // so the surplus duplicates are dropped here instead
+            else if Rel.GetRelationValue(Rels[R].PropertyName) = nil then
+              Rel.SetRelationValue(Rels[R].PropertyName, Child)
+            else
+              Child.Free;
+          end;
+      end;
+      FQuery.Next;
+    end;
+
+    // The eager load replaces the per-entity lazy load for the parents it
+    // created: later LoadRelation calls must not re-query
+    for I := 0 to Pred(Seen.Count) do
+      for R := 0 to High(Rels) do
+        TdRelationalEntity(Seen.Objects[I]).MarkRelationLoaded(Rels[R].PropertyName);
+  finally
+    AttachedKeys.Free;
+    Seen.Free;
+  end;
+end;
+
 function TdGRelationalOpf.GetRelatedObject(AEntity: T3; const ARelationName: string): TObject;
 var
   RelEntity: IdRelationalEntity;
@@ -1380,7 +1811,12 @@ function TdGRelationalEntityOpf.RelEngine: TEngine;
 begin
   // One engine per facade instead of a fresh OPF per call; rebuilt only
   // when the table is replaced (SetTable), because the per-call engines
-  // it replaces always picked up the current table name.
+  // it replaces always picked up the current table name. The rest of the
+  // facade's table configuration is copied over on every call: the
+  // callers configure the facade's table (primary keys, ignored and
+  // watched fields), and the loaders read them from the engine's own
+  // table object - LoadWith, for one, deduplicates the parent rows by
+  // the configured primary keys.
   if FRelEngine = nil then
     FRelEngine := TEngine.Create(Connection, Table.Name)
   else if FRelEngine.Table.Name <> Table.Name then
@@ -1388,6 +1824,9 @@ begin
     FRelEngine.Free;
     FRelEngine := TEngine.Create(Connection, Table.Name);
   end;
+  FRelEngine.Table.PrimaryKeys.Assign(Table.PrimaryKeys);
+  FRelEngine.Table.IgnoredFields.Assign(Table.IgnoredFields);
+  FRelEngine.Table.WatchedFields.Assign(Table.WatchedFields);
   Result := FRelEngine;
 end;
 
@@ -1420,6 +1859,13 @@ end;
 procedure TdGRelationalEntityOpf.LoadAllRelationsForEntity(AEntity: T3);
 begin
   RelEngine.LoadAllRelations(AEntity);
+end;
+
+function TdGRelationalEntityOpf.LoadWith(AEntities: TEntities;
+  const ARelationNames: array of string; AParams: TObject;
+  const ACondition: string): Boolean;
+begin
+  Result := RelEngine.LoadWith(AEntities, ARelationNames, AParams, ACondition);
 end;
 
 function TdGRelationalEntityOpf.GetRelatedObject(const ARelationName: string): TObject;
