@@ -177,7 +177,12 @@ end.
 `LoadWith` on the relational OPF loads a list of parents together with their
 HasMany and HasOne relations in ONE query: every requested relation adds a
 LEFT JOIN leg to the parent select, and its columns come back aliased under
-the relation name (`d_Orders_id`, ...). Parents are created by the call
+the relation name (`d_Orders_id`, ...). The aliases stay inside the
+identifier limit of the server: one longer than `dEagerAliasMaxLength`
+(63 bytes by default - PostgreSQL's limit; lower it for a server with a
+shorter one, Firebird 3 allows 31) takes an index form instead - the
+relation's table becomes `d_0`, a column `d_0_2` for the third column of
+the first relation. Parents are created by the call
 (deduplicated by the primary key, ordered by it) and appended to the list
 like `List` does.
 
@@ -204,7 +209,14 @@ Semantics and limits:
   them with `LoadRelationForList`, the one-query `WHERE ... IN (...)`
   batch loader.
 - `LoadWith` reads the relations from the class' shared metadata, so the
-  entity class must inherit `TdRelationalEntity`.
+  entity class must inherit `TdRelationalEntity`, and so must the target
+  of every requested relation - plain targets load with `LoadRelation`
+  and `LoadRelationForList`.
+- No two columns of one eager select may spell the same alias: relation
+  `Orders` with a column `Archive_total` and relation `Orders_Archive` with
+  a column `total` both spell `d_Orders_Archive_total`. The builder refuses
+  such a pair with `EdSqlBuilder` rather than let one field answer for both
+  relations.
 - Children load shallow: their own relations stay unloaded. The order of
   children within a relation is not guaranteed (one ORDER BY cannot sort
   every relation at once); parents stream back in primary key order.
