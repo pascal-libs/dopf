@@ -226,6 +226,77 @@ Semantics and limits:
   like a per-entity `LoadRelation` does; a HasOne without a matching row
   keeps its value unset.
 
+## Typed criteria API (filtering, ordering, paging)
+
+Business code does not need SQL strings for its searches: the `Find` and
+`List` overloads take a `TdCriteria` object and render it into the same
+select the string condition used to sit in — the WHERE fragment, the
+ORDER BY and the LIMIT/OFFSET.
+
+Before (the string condition is deprecated, removed in dOPF 4.0):
+
+```pascal
+opf.Entity.Name := '%a%';
+opf.Find(pers, 'name like (:name)');
+```
+
+After:
+
+```pascal
+crit := TdCriteria.Create;
+try
+  crit.Like('name', '%a%').OrderBy('id', False);
+  opf.List(pers, crit);
+finally
+  crit.Free;
+end;
+```
+
+The comparison terms: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`,
+`In_` (a Pascal list of values), `IsNull`, `IsNotNull`. Every term joins
+the previous ones with AND; a preceding `Or_`/`And_` call sets the
+connector for exactly the next term. AND binds tighter than OR, so
+
+```pascal
+crit.Eq('id', 1).Eq('age', 2).Or_.Eq('id', 3).And_.Eq('age', 4);
+```
+
+renders `id = 1 AND age = 2 OR id = 3 AND age = 4` — SQL precedence, no
+parentheses needed. `Group` embeds another criteria object as a
+parenthesized term (it adopts and frees the argument):
+
+```pascal
+crit.Eq('id', 1).Group(TdCriteria.Create.Eq('age', 2).Or_.Eq('age', 3));
+// id = 1 AND (age = 2 OR age = 3)
+```
+
+`OrderBy(field)` appends to the ORDER BY list (`AAscending = False` for
+DESC); `Limit(count, offset)` adds the paging clause. The clause is
+`LIMIT n OFFSET m`: SQLite, MySQL/MariaDB and PostgreSQL take it as is,
+and the SQLdb broker refuses the servers whose pagination syntax differs
+(Firebird, MSSQL, Oracle, ...) with an `EdQuery` — their explicit-SQL
+`Search` path remains.
+
+The values always travel as bound parameters (`:d_c0`, ...), never
+interpolated into the SQL text; a null or unassigned value raises
+`EdSqlBuilder` (`IsNull`/`IsNotNull` express that), and field names must
+be plain identifiers — they reach the SQL quoted (`FieldQuote`).
+
+Notes:
+
+- The caller owns the criteria object — the OPF never frees a passed
+  object, like the params object of `Search`. `Group` is the exception:
+  it adopts and frees its argument, so it takes the chained
+  `TdCriteria.Create` inline.
+- `Find(entity, criteria)` fills the entity, `Find(entity, list,
+  criteria)` fills both, `List(list, criteria)` fills the list; the
+  entity-level wrappers (the OPF specialized over one entity) take the
+  same overloads without the entity argument.
+- A full statement passed to the string `Find` is no longer detected:
+  the select-detection heuristic is gone, raw SQL keeps its explicit
+  `Search`/`List` entry points.
+- The demo in `demos/query` uses the criteria API with no SQL strings.
+
 ## Transactions
 
 All queries of a connector share a single transaction, and with FPC SQLdb it
