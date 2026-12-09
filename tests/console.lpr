@@ -7,7 +7,7 @@ uses
   test_insertbuilder, test_dclasses, test_dopf, test_dutils,
   test_transactions, test_dOpfRelations, test_dOpfTableRegistry,
   test_dOpfRelations_Extended, test_dOpfRelations_save, test_lastinsertid,
-  test_readpath, test_batchload, test_eagerload
+  test_readpath, test_batchload, test_eagerload, test_criteria
   ;
 type
 
