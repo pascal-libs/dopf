@@ -122,6 +122,13 @@ type
     function RowsAffected: Int64; override;
     class function LastInsertIdSql(const AConnectorType: string): string;
     function GetLastInsertId: Int64; override;
+    // LIMIT/OFFSET of the criteria pagination, classified by the
+    // ConnectorType like LastInsertIdSql: the standard clause for the
+    // *sqlite*, *mysql*, *mariadb* and *postgres* types, an EdQuery for
+    // the rest - their pagination syntax differs and Search takes the
+    // explicit SQL instead
+    class procedure CheckLimitClauseSupported(const AConnectorType: string);
+    function LimitClause(const ACount, AOffset: Integer): string; override;
     function Locate(const AKeyFields: string;const AKeyValues: Variant;
       const AOptions: TLocateOptions = []): Boolean; override;
     function Param(const AName: string): TParam; override;
@@ -713,6 +720,30 @@ begin
   finally
     Q.Free;
   end;
+end;
+
+class procedure TdSQLdbQueryBroker.CheckLimitClauseSupported(
+  const AConnectorType: string);
+var
+  T: string;
+begin
+  // The registered ConnectorType of fcl-db is driver dependent and MySQL
+  // reports several spellings (mysql, mysql50, mariadb, ...), so the
+  // classification is by substring, like LastInsertIdSql does
+  T := LowerCase(AConnectorType);
+  if not ((Pos('sqlite', T) > 0) or (Pos('mysql', T) > 0) or
+    (Pos('mariadb', T) > 0) or (Pos('postgres', T) > 0)) then
+    raise EdQuery.CreateFmt(
+      'Criteria pagination is not supported for connector type "%s" - ' +
+      'use Search with an explicit SQL statement.', [AConnectorType]);
+end;
+
+function TdSQLdbQueryBroker.LimitClause(const ACount, AOffset: Integer): string;
+begin
+  if not Assigned(FCon) then
+    raise EdQuery.Create('LimitClause requires an assigned connection.');
+  CheckLimitClauseSupported(FCon.ConnectorType);
+  Result := inherited LimitClause(ACount, AOffset);
 end;
 
 function TdSQLdbQueryBroker.Locate(const AKeyFields: string;
