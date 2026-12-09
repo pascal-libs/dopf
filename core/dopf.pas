@@ -225,6 +225,10 @@ type
     procedure Execute; virtual;
     function RowsAffected: Int64; virtual;
     function GetLastInsertId: Int64; virtual;
+    // The LIMIT/OFFSET clause of a criteria select (TdCriteria pagination).
+    // Standard SQL by default; a broker of a server with a different
+    // pagination syntax overrides it (see TdSQLdbQueryBroker)
+    function LimitClause(const ACount, AOffset: Integer): string; virtual;
     function Locate(const AKeyFields: string;const AKeyValues: Variant;
       const AOptions: TLocateOptions = []): Boolean; virtual;
     function Param(const AName: string): TParam; virtual;
@@ -419,6 +423,8 @@ type
     procedure CheckTableName; virtual;
     function InternalFind(AEntity: T3; const ACondition: string;
       const AFillingObjectFilter: Boolean): Boolean;
+    function InternalCriteriaFind(AEntity: T3; AEntities: TEntities;
+      ACriteria: TdCriteria; const AFillingObjectFilter: Boolean): Boolean;
     procedure PopulateEntities(AEntities: TEntities); virtual;
     procedure DoUpdating(AEntity: T3); virtual;
     procedure DoUpdated(AEntity: T3); virtual;
@@ -436,15 +442,27 @@ type
     procedure GetFields(AEntity: TObject); virtual;
     function Get(AEntity: T3;
       const AFillingObjectFilter: Boolean = True): Boolean; virtual;
+    // The string-condition Find is superseded by the typed criteria
+    // overloads (the values travel as bound parameters, ORDER BY and
+    // LIMIT/OFFSET come from the criteria object); raw SQL keeps its
+    // explicit Search entry point. Both removed in dOPF 4.0
     function Find(AEntity: T3; const ACondition: string;
       const AFillingObjectFilter: Boolean = True): Boolean; overload; virtual;
+      deprecated 'Use the typed criteria overload (pass a TdCriteria); raw SQL stays on Search. The string condition is removed in dOPF 4.0.';
     function Find(AEntity: T3; AEntities: TEntities; const ACondition: string;
+      const AFillingObjectFilter: Boolean = True): Boolean; overload; virtual;
+      deprecated 'Use the typed criteria overload (pass a TdCriteria); raw SQL stays on Search. The string condition is removed in dOPF 4.0.';
+    function Find(AEntity: T3; ACriteria: TdCriteria;
+      const AFillingObjectFilter: Boolean = True): Boolean; overload; virtual;
+    function Find(AEntity: T3; AEntities: TEntities;
+      ACriteria: TdCriteria;
       const AFillingObjectFilter: Boolean = True): Boolean; overload; virtual;
     function Search(AEntity: T3; AEntities: TEntities;
       AParams: TObject = nil; const ASql: string = '';
       const AFillingObjectFilter: Boolean = True): Boolean; virtual;
     function List(AEntities: TEntities; AParams: TObject = nil;
-      const ASql: string = ''): Boolean; virtual;
+      const ASql: string = ''): Boolean; overload; virtual;
+    function List(AEntities: TEntities; ACriteria: TdCriteria): Boolean; overload; virtual;
     procedure Add(AEntity: T3;
       const AIgnorePrimaryKeys: Boolean = True); virtual;
     procedure Modify(AEntity: T3;
@@ -483,11 +501,21 @@ type
     function Get(const AFillingObjectFilter: Boolean = True): Boolean; overload;
     function Find(const ACondition: string;
       const AFillingObjectFilter: Boolean = True): Boolean; overload;
+      deprecated 'Use the typed criteria overload (pass a TdCriteria); raw SQL stays on Search. The string condition is removed in dOPF 4.0.';
     function Find(AEntities: TEntities; const ACondition: string;
+      const AFillingObjectFilter: Boolean = True): Boolean; overload;
+      deprecated 'Use the typed criteria overload (pass a TdCriteria); raw SQL stays on Search. The string condition is removed in dOPF 4.0.';
+    function Find(ACriteria: TdCriteria;
+      const AFillingObjectFilter: Boolean = True): Boolean; overload;
+    function Find(AEntities: TEntities; ACriteria: TdCriteria;
       const AFillingObjectFilter: Boolean = True): Boolean; overload;
     function List(AEntities: TEntities;
       AParams: TObject = nil; const ASql: string = '';
       const AFillingObjectFilter: Boolean = True): Boolean; overload;
+    // reintroduce: the inherited TdGOpf.List(AEntities, AParams, ASql)
+    // stays shadowed here (as it was before the criteria overload), which
+    // keeps the entity-level overload group self-contained
+    function List(AEntities: TEntities; ACriteria: TdCriteria): Boolean; reintroduce; overload;
     function Search(AEntities: TEntities;
       AParams: TObject = nil; const ASql: string = '';
       const AFillingObjectFilter: Boolean = True): Boolean; overload;
@@ -1226,6 +1254,17 @@ begin
   // returns 0 instead of raising, so TdGOpf.Add keeps working with any
   // custom broker - the key property is then left untouched.
   Result := 0;
+end;
+
+function TdQueryBroker.LimitClause(const ACount, AOffset: Integer): string;
+begin
+  // Standard SQL pagination: SQLite, MySQL/MariaDB, PostgreSQL and the
+  // other LIMIT/OFFSET dialects. Servers with a different syntax get
+  // their clause from a broker override (the driver knowledge lives in
+  // the broker, like GetLastInsertId does)
+  Result := 'LIMIT ' + IntToStr(ACount);
+  if AOffset > 0 then
+    Result := Result + ' OFFSET ' + IntToStr(AOffset);
 end;
 
 function TdQueryBroker.RowsAffected: Int64;
@@ -2215,21 +2254,58 @@ function TdGOpf.InternalFind(AEntity: T3; const ACondition: string;
 var
   FS: string = '';
 begin
-  if ShortCompareText(Copy(ACondition, 1, 7), 'select ') = 0 then
-    SetSql(ACondition)
-  else
-  begin
-    CheckTableName;
-    TSelectBuilder.MakeFields(FTable, FS, True, FFieldQuote);
-    SetSql('select ' + FS + ' from ' + FTable.Name);
-    if ACondition <> '' then
-      FQuery.SQL.Add('where ' + ACondition);
-  end;
+  // A string condition is a WHERE fragment only: the select-detection
+  // heuristic is gone (typed criteria made it pointless), raw SQL keeps
+  // its explicit Search entry point
+  CheckTableName;
+  TSelectBuilder.MakeFields(FTable, FS, True, FFieldQuote);
+  SetSql('select ' + FS + ' from ' + FTable.Name);
+  if ACondition <> '' then
+    FQuery.SQL.Add('where ' + ACondition);
   SetParams(AEntity);
   FQuery.Open;
   Result := FQuery.Count > 0;
   if Result and AFillingObjectFilter then
     GetFields(AEntity);
+end;
+
+function TdGOpf.InternalCriteriaFind(AEntity: T3; AEntities: TEntities;
+  ACriteria: TdCriteria; const AFillingObjectFilter: Boolean): Boolean;
+var
+  FS: string = '';
+  Bindings: TdParamBindings;
+  WhereSql, OrderSql: string;
+begin
+  if ACriteria = nil then
+    raise EdOpf.Create('Criteria must not be nil.');
+  CheckTableName;
+  if Assigned(AEntity) then
+    CheckEntity(AEntity);
+  if Assigned(AEntities) then
+    CheckEntities(AEntities);
+  TSelectBuilder.MakeFields(FTable, FS, True, FFieldQuote);
+  SetSql('select ' + FS + ' from ' + FTable.Name);
+  WhereSql := TdCriteriaBuilder.BuildWhere(ACriteria, FFieldQuote, Bindings);
+  if WhereSql <> '' then
+    FQuery.SQL.Add('where ' + WhereSql);
+  OrderSql := TdCriteriaBuilder.BuildOrderBy(ACriteria, FFieldQuote);
+  if OrderSql <> '' then
+    FQuery.SQL.Add('order by ' + OrderSql);
+  if ACriteria.HasLimit then
+    FQuery.SQL.Add(FQuery.Broker.LimitClause(ACriteria.LimitCount,
+      ACriteria.LimitOffset));
+  // The bindings go in after the full statement text: the SQLdb engine
+  // parses the named placeholders out of the SQL (the order Search uses)
+  TdCriteriaBuilder.ApplyBindings(Bindings, FQuery.Params);
+  FQuery.Open;
+  Result := FQuery.Count > 0;
+  if Result then
+  begin
+    if Assigned(AEntity) and AFillingObjectFilter then
+      GetFields(AEntity);
+    if Assigned(AEntities) then
+      PopulateEntities(AEntities);
+  end;
 end;
 
 procedure TdGOpf.PopulateEntities(AEntities: TEntities);
@@ -2318,6 +2394,25 @@ begin
   Result := InternalFind(AEntity, ACondition, AFillingObjectFilter);
   if Result then
     PopulateEntities(AEntities);
+end;
+
+function TdGOpf.Find(AEntity: T3; ACriteria: TdCriteria;
+  const AFillingObjectFilter: Boolean): Boolean;
+begin
+  Result := InternalCriteriaFind(AEntity, nil, ACriteria, AFillingObjectFilter);
+end;
+
+function TdGOpf.Find(AEntity: T3; AEntities: TEntities;
+  ACriteria: TdCriteria; const AFillingObjectFilter: Boolean): Boolean;
+begin
+  Result := InternalCriteriaFind(AEntity, AEntities, ACriteria,
+    AFillingObjectFilter);
+end;
+
+function TdGOpf.List(AEntities: TEntities; ACriteria: TdCriteria): Boolean;
+begin
+  // no entity to fill: List fills the list only, like the SQL overload
+  Result := InternalCriteriaFind(nil, AEntities, ACriteria, False);
 end;
 
 function TdGOpf.Search(AEntity: T3; AEntities: TEntities; AParams: TObject;
@@ -2524,13 +2619,39 @@ end;
 function TdGEntityOpf.Find(const ACondition: string;
   const AFillingObjectFilter: Boolean): Boolean;
 begin
-  Result := inherited Find(FEntity, ACondition, AFillingObjectFilter);
+  // the deprecated string path: InternalFind directly (inherited Find is
+  // marked deprecated and would warn on every package build)
+  CheckEntity(FEntity);
+  Result := InternalFind(FEntity, ACondition, AFillingObjectFilter);
 end;
 
 function TdGEntityOpf.Find(AEntities: TEntities; const ACondition: string;
   const AFillingObjectFilter: Boolean): Boolean;
 begin
-  Result := inherited Find(FEntity, AEntities, ACondition, AFillingObjectFilter);
+  CheckEntity(FEntity);
+  CheckEntities(AEntities);
+  Result := InternalFind(FEntity, ACondition, AFillingObjectFilter);
+  if Result then
+    PopulateEntities(AEntities);
+end;
+
+function TdGEntityOpf.Find(ACriteria: TdCriteria;
+  const AFillingObjectFilter: Boolean): Boolean;
+begin
+  Result := InternalCriteriaFind(FEntity, nil, ACriteria, AFillingObjectFilter);
+end;
+
+function TdGEntityOpf.Find(AEntities: TEntities; ACriteria: TdCriteria;
+  const AFillingObjectFilter: Boolean): Boolean;
+begin
+  Result := InternalCriteriaFind(FEntity, AEntities, ACriteria,
+    AFillingObjectFilter);
+end;
+
+function TdGEntityOpf.List(AEntities: TEntities;
+  ACriteria: TdCriteria): Boolean;
+begin
+  Result := InternalCriteriaFind(nil, AEntities, ACriteria, False);
 end;
 
 function TdGEntityOpf.List(AEntities: TEntities; AParams: TObject;
