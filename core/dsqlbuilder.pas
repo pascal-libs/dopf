@@ -18,7 +18,7 @@ unit dSqlBuilder;
 interface
 
 uses
-  dClasses, dUtils, Classes, SysUtils, TypInfo;
+  dClasses, dUtils, DB, Variants, FGL, Classes, SysUtils, TypInfo;
 
 type
   EdTable = class(EdException);
@@ -125,7 +125,150 @@ type
       const AIgnoreProperties: Boolean = True; AFieldQuote: String = ''); override;
   end;
 
+  { Typed criteria }
+
+  { One node of the criteria tree: a comparison leaf (ckEq..ckIsNotNull,
+    carries Field and Value) or a boolean group (ckAnd/ckOr, carries the
+    child nodes). Built by TdCriteria, rendered by TdCriteriaBuilder. }
+  TdCriterionKind = (
+    ckAnd, ckOr,
+    ckEq, ckNe, ckGt, ckGte, ckLt, ckLte,
+    ckLike, ckIn, ckIsNull, ckIsNotNull
+  );
+
+  TdCriterion = class;
+
+  TdCriterionList = specialize TFPGObjectList<TdCriterion>;
+
+  TdCriterionValues = array of Variant;
+
+  TdOrdering = record
+    Field: string;
+    Ascending: Boolean;
+  end;
+
+  TdOrderings = array of TdOrdering;
+
+  TdCriterion = class(TdObject)
+  private
+    FKind: TdCriterionKind;
+    FField: string;
+    FValue: Variant;
+    FValues: TdCriterionValues; // ckIn leaves hold the IN list here
+    FChildren: TdCriterionList;
+  public
+    constructor Create(AKind: TdCriterionKind);
+    destructor Destroy; override;
+    property Kind: TdCriterionKind read FKind;
+    property Field: string read FField write FField;
+    property Value: Variant read FValue write FValue;
+    property Values: TdCriterionValues read FValues write FValues;
+    property Children: TdCriterionList read FChildren;
+  end;
+
+  { One bound value produced by TdCriteriaBuilder.BuildWhere: applied to
+    the query parameters after the whole statement text is assembled (the
+    SQLdb engine parses the named placeholders out of the SQL text). }
+  TdParamBinding = record
+    Name: string;
+    DataType: TFieldType;
+    Value: Variant;
+  end;
+
+  TdParamBindings = array of TdParamBinding;
+
+  { Typed criteria for the OPF Find/List overloads: a tree of comparison
+    terms (Eq/Ne/Gt/Gte/Lt/Lte/Like/In/IsNull/IsNotNull) connected by AND
+    and OR, an ORDER BY list and a LIMIT/OFFSET clause. Values travel as
+    bound parameters only - nothing is interpolated into the SQL text.
+
+    Fluent usage: every method returns the receiver, so the calls chain.
+    A term joins the previous ones with AND unless a preceding And_/Or_
+    call set another connector for it (the connector is consumed once;
+    AND is the default). AND binds tighter than OR, so
+      Eq('a', 1).Or_.Eq('b', 2).And_.Eq('c', 3)
+    renders "a = 1 OR b = 2 AND c = 3" - SQL precedence, no parens needed.
+    Group adopts the tree of another TdCriteria as a parenthesized term.
+
+    The caller owns the object - the OPF never frees a passed criteria. }
+  TdCriteria = class(TdObject)
+  private
+    // The tree is kept in DNF-lite shape: an OR group whose children are
+    // AND runs. Every term joins the current AND run; an Or_ connector
+    // starts a new run. Only list Add operations build it - a slot
+    // replacement would free the replaced node (TFPGObjectList frees a
+    // replaced slot item), and Group embeds the adopted sub-criteria root
+    // as a plain term of the current run
+    FRoot: TdCriterion;                 // the OR group; nil until the first term
+    FCurrentRun: TdCriterion;           // the AND run new terms join
+    FOrderings: TdOrderings;
+    FHasLimit: Boolean;
+    FLimitCount: Integer;
+    FLimitOffset: Integer;
+    FPendingConnector: TdCriterionKind; // consumed by the next added term
+    function Comparison(AKind: TdCriterionKind; const AField: string;
+      const AValue: Variant): TdCriterion;
+    function FieldOnlyCriterion(AKind: TdCriterionKind;
+      const AField: string): TdCriterion;
+    procedure AddTerm(ATerm: TdCriterion);
+    class procedure ValidateField(const AField: string);
+    class procedure ValidateValue(const AValue: Variant);
+    function GetOrderCount: Integer;
+    function GetOrdering(AIndex: Integer): TdOrdering;
+  public
+    destructor Destroy; override;
+    function Eq(const AField: string; const AValue: Variant): TdCriteria;
+    function Ne(const AField: string; const AValue: Variant): TdCriteria;
+    function Gt(const AField: string; const AValue: Variant): TdCriteria;
+    function Gte(const AField: string; const AValue: Variant): TdCriteria;
+    function Lt(const AField: string; const AValue: Variant): TdCriteria;
+    function Lte(const AField: string; const AValue: Variant): TdCriteria;
+    function Like(const AField: string; const APattern: Variant): TdCriteria;
+    function In_(const AField: string;
+      const AValues: array of const): TdCriteria;
+    function IsNull(const AField: string): TdCriteria;
+    function IsNotNull(const AField: string): TdCriteria;
+    function And_: TdCriteria;
+    function Or_: TdCriteria;
+    function Group(AGroupCriteria: TdCriteria): TdCriteria;
+    function OrderBy(const AField: string;
+      const AAscending: Boolean = True): TdCriteria;
+    function Limit(const ACount: Integer;
+      const AOffset: Integer = 0): TdCriteria;
+    property Root: TdCriterion read FRoot;
+    property HasLimit: Boolean read FHasLimit;
+    property LimitCount: Integer read FLimitCount;
+    property LimitOffset: Integer read FLimitOffset;
+    property OrderCount: Integer read GetOrderCount;
+    property Orderings[AIndex: Integer]: TdOrdering read GetOrdering;
+  end;
+
+  { Renders a TdCriteria tree into the WHERE/ORDER BY parts of a select. }
+  TdCriteriaBuilder = class(TdObject)
+  public
+    // TFieldType the value binds to; raises EdSqlBuilder for a type the
+    // parameter layer cannot carry (also used by TdCriteria validation)
+    class function FieldTypeOf(const AValue: Variant): TFieldType;
+    // Renders the criteria tree as a WHERE fragment (without the 'where'
+    // keyword; '' for an empty criteria) and collects the value bindings
+    class function BuildWhere(ACriteria: TdCriteria; const AFieldQuote: String;
+      out ABindings: TdParamBindings): string;
+    // Applies the BuildWhere bindings to AParams: placeholders the broker
+    // parsed out of the statement text are filled, the missing ones are
+    // created. Call after the whole SQL text is in place, before Open
+    class procedure ApplyBindings(const ABindings: TdParamBindings;
+      AParams: TParams);
+    // Renders the ORDER BY list (without the 'order by' keyword; '' for none)
+    class function BuildOrderBy(ACriteria: TdCriteria;
+      const AFieldQuote: String): string;
+  end;
+
 const
+  // Name prefix of the bound parameters the criteria renderer emits
+  // (d_c0, d_c0_1, ...): the d_ family keeps them apart from the entity
+  // property parameters, like dBatchOwnerKeyField and dEagerAliasPrefix do
+  dCriteriaParamPrefix = 'd_c';
+
   // Field name under which the batch join select (BuildJoinSelectIn)
   // exposes the mapping table's local key: it tells which owner entity each
   // result row belongs to. The column is selected FIRST, before t.*, so a
@@ -722,6 +865,476 @@ begin
     Result := Result + ' LEFT JOIN ' + AJoins[I].TableName + ' ' +
       EagerAlias(AJoins[I].PropertyName, I) + ' ON ' + EagerAlias(AJoins[I].PropertyName, I) +
       '.' + AJoins[I].KeyColumn + ' = ' + ATable + '.' + AJoins[I].ParentKeyColumn;
+end;
+
+{ Typed criteria }
+
+// TVarRec (an array-of-const element) to Variant: the types the criteria
+// IN list carries. Anything else is refused - a criteria value never
+// reaches the SQL text unquoted
+function VarRecToVariant(const AValue: TVarRec): Variant;
+begin
+  case AValue.VType of
+    vtInteger: Result := AValue.VInteger;
+    vtInt64: Result := AValue.VInt64^;
+    vtQWord: Result := AValue.VQWord^;
+    vtBoolean: Result := AValue.VBoolean;
+    vtExtended: Result := AValue.VExtended^;
+    vtCurrency: Result := AValue.VCurrency^;
+    vtVariant: Result := AValue.VVariant^;
+    vtChar: Result := AValue.VChar;
+    vtWideChar: Result := AValue.VWideChar;
+    vtString: Result := AValue.VString^;
+    vtPChar: Result := AValue.VPChar;
+    vtAnsiString: Result := AnsiString(AValue.VAnsiString);
+    vtWideString: Result := WideString(AValue.VWideString);
+    vtUnicodeString: Result := UnicodeString(AValue.VUnicodeString);
+  else
+    raise EdSqlBuilder.Create('Unsupported criteria IN value type.');
+  end;
+end;
+
+// The comparison word of a value-taking criterion
+function CriteriaOperatorWord(AKind: TdCriterionKind): string;
+begin
+  case AKind of
+    ckEq: Result := '=';
+    ckNe: Result := '<>';
+    ckGt: Result := '>';
+    ckGte: Result := '>=';
+    ckLt: Result := '<';
+    ckLte: Result := '<=';
+    ckLike: Result := 'LIKE';
+  else
+    raise EdSqlBuilder.Create('Criteria kind does not take a comparison operator.');
+  end;
+end;
+
+{ TdCriterion }
+
+constructor TdCriterion.Create(AKind: TdCriterionKind);
+begin
+  inherited Create;
+  FKind := AKind;
+  FChildren := TdCriterionList.Create;
+end;
+
+destructor TdCriterion.Destroy;
+begin
+  FChildren.Free;
+  inherited Destroy;
+end;
+
+{ TdCriteria }
+
+destructor TdCriteria.Destroy;
+begin
+  FRoot.Free;
+  inherited Destroy;
+end;
+
+class procedure TdCriteria.ValidateField(const AField: string);
+var
+  I: Integer;
+begin
+  if AField = '' then
+    raise EdSqlBuilder.Create('Criteria field name must not be empty.');
+  // a plain identifier only: the name reaches the SQL text quoted, so a
+  // quote, space or dot would either break the statement or break out of
+  // the column context
+  if not (AField[1] in ['A'..'Z', 'a'..'z', '_']) then
+    raise EdSqlBuilder.CreateFmt(
+      'Criteria field name must be a plain identifier: "%s".', [AField]);
+  for I := 2 to Length(AField) do
+    if not (AField[I] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) then
+      raise EdSqlBuilder.CreateFmt(
+        'Criteria field name must be a plain identifier: "%s".', [AField]);
+end;
+
+class procedure TdCriteria.ValidateValue(const AValue: Variant);
+begin
+  if VarIsNull(AValue) or VarIsEmpty(AValue) then
+    raise EdSqlBuilder.Create(
+      'Criteria values must not be null: use IsNull/IsNotNull instead.');
+  // raises on a type the parameter layer cannot carry
+  TdCriteriaBuilder.FieldTypeOf(AValue);
+end;
+
+function TdCriteria.Comparison(AKind: TdCriterionKind; const AField: string;
+  const AValue: Variant): TdCriterion;
+begin
+  Result := TdCriterion.Create(AKind);
+  Result.Field := AField;
+  Result.Value := AValue;
+end;
+
+function TdCriteria.FieldOnlyCriterion(AKind: TdCriterionKind;
+  const AField: string): TdCriterion;
+begin
+  Result := TdCriterion.Create(AKind);
+  Result.Field := AField;
+end;
+
+procedure TdCriteria.AddTerm(ATerm: TdCriterion);
+var
+  Connector: TdCriterionKind;
+begin
+  Connector := FPendingConnector;
+  FPendingConnector := ckAnd; // a connector binds exactly the next term
+  if FRoot = nil then
+  begin
+    FCurrentRun := TdCriterion.Create(ckAnd);
+    FRoot := TdCriterion.Create(ckOr);
+    FRoot.Children.Add(FCurrentRun);
+  end
+  else if Connector = ckOr then
+  begin
+    // OR binds looser: the AND run closes and a new one starts
+    FCurrentRun := TdCriterion.Create(ckAnd);
+    FRoot.Children.Add(FCurrentRun);
+  end;
+  FCurrentRun.Children.Add(ATerm);
+end;
+
+function TdCriteria.Eq(const AField: string; const AValue: Variant): TdCriteria;
+begin
+  ValidateField(AField);
+  ValidateValue(AValue);
+  AddTerm(Comparison(ckEq, AField, AValue));
+  Result := Self;
+end;
+
+function TdCriteria.Ne(const AField: string; const AValue: Variant): TdCriteria;
+begin
+  ValidateField(AField);
+  ValidateValue(AValue);
+  AddTerm(Comparison(ckNe, AField, AValue));
+  Result := Self;
+end;
+
+function TdCriteria.Gt(const AField: string; const AValue: Variant): TdCriteria;
+begin
+  ValidateField(AField);
+  ValidateValue(AValue);
+  AddTerm(Comparison(ckGt, AField, AValue));
+  Result := Self;
+end;
+
+function TdCriteria.Gte(const AField: string; const AValue: Variant): TdCriteria;
+begin
+  ValidateField(AField);
+  ValidateValue(AValue);
+  AddTerm(Comparison(ckGte, AField, AValue));
+  Result := Self;
+end;
+
+function TdCriteria.Lt(const AField: string; const AValue: Variant): TdCriteria;
+begin
+  ValidateField(AField);
+  ValidateValue(AValue);
+  AddTerm(Comparison(ckLt, AField, AValue));
+  Result := Self;
+end;
+
+function TdCriteria.Lte(const AField: string; const AValue: Variant): TdCriteria;
+begin
+  ValidateField(AField);
+  ValidateValue(AValue);
+  AddTerm(Comparison(ckLte, AField, AValue));
+  Result := Self;
+end;
+
+function TdCriteria.Like(const AField: string; const APattern: Variant): TdCriteria;
+begin
+  ValidateField(AField);
+  ValidateValue(APattern);
+  AddTerm(Comparison(ckLike, AField, APattern));
+  Result := Self;
+end;
+
+function TdCriteria.In_(const AField: string;
+  const AValues: array of const): TdCriteria;
+var
+  N: TdCriterion;
+  Vs: TdCriterionValues;
+  I: Integer;
+begin
+  ValidateField(AField);
+  if Length(AValues) < 1 then
+    raise EdSqlBuilder.Create('Criteria IN list must not be empty.');
+  N := TdCriterion.Create(ckIn);
+  try
+    N.Field := AField;
+    SetLength(Vs, Length(AValues));
+    for I := 0 to High(AValues) do
+      Vs[I] := VarRecToVariant(AValues[I]);
+    N.Values := Vs;
+    AddTerm(N);
+  except
+    N.Free;
+    raise;
+  end;
+  Result := Self;
+end;
+
+function TdCriteria.IsNull(const AField: string): TdCriteria;
+begin
+  ValidateField(AField);
+  AddTerm(FieldOnlyCriterion(ckIsNull, AField));
+  Result := Self;
+end;
+
+function TdCriteria.IsNotNull(const AField: string): TdCriteria;
+begin
+  ValidateField(AField);
+  AddTerm(FieldOnlyCriterion(ckIsNotNull, AField));
+  Result := Self;
+end;
+
+function TdCriteria.And_: TdCriteria;
+begin
+  FPendingConnector := ckAnd;
+  Result := Self;
+end;
+
+function TdCriteria.Or_: TdCriteria;
+begin
+  FPendingConnector := ckOr;
+  Result := Self;
+end;
+
+function TdCriteria.Group(AGroupCriteria: TdCriteria): TdCriteria;
+var
+  Sub: TdCriterion;
+begin
+  if AGroupCriteria = nil then
+    raise EdSqlBuilder.Create('Group criteria must not be nil.');
+  Sub := AGroupCriteria.FRoot;
+  if Sub = nil then
+    raise EdSqlBuilder.Create('Group criteria must hold at least one term.');
+  // the receiver adopts the sub-criteria root (an OR group owning the
+  // whole subtree) and frees the argument; the root joins the current run
+  // as a plain term - an OR group inside AND context renders parenthesized
+  AGroupCriteria.FRoot := nil;
+  AGroupCriteria.FCurrentRun := nil;
+  try
+    AddTerm(Sub);
+  except
+    Sub.Free;
+    raise;
+  end;
+  AGroupCriteria.Free;
+  Result := Self;
+end;
+
+function TdCriteria.OrderBy(const AField: string;
+  const AAscending: Boolean): TdCriteria;
+var
+  I: Integer;
+begin
+  ValidateField(AField);
+  SetLength(FOrderings, Length(FOrderings) + 1);
+  I := High(FOrderings);
+  FOrderings[I].Field := AField;
+  FOrderings[I].Ascending := AAscending;
+  Result := Self;
+end;
+
+function TdCriteria.Limit(const ACount: Integer;
+  const AOffset: Integer): TdCriteria;
+begin
+  if ACount < 0 then
+    raise EdSqlBuilder.Create('Criteria limit count must not be negative.');
+  if AOffset < 0 then
+    raise EdSqlBuilder.Create('Criteria limit offset must not be negative.');
+  FHasLimit := True;
+  FLimitCount := ACount;
+  FLimitOffset := AOffset;
+  Result := Self;
+end;
+
+function TdCriteria.GetOrderCount: Integer;
+begin
+  Result := Length(FOrderings);
+end;
+
+function TdCriteria.GetOrdering(AIndex: Integer): TdOrdering;
+begin
+  if (AIndex < 0) or (AIndex > High(FOrderings)) then
+    raise EdSqlBuilder.Create('Criteria ordering index out of range.');
+  Result := FOrderings[AIndex];
+end;
+
+{ TdCriteriaBuilder }
+
+class function TdCriteriaBuilder.FieldTypeOf(const AValue: Variant): TFieldType;
+begin
+  case VarType(AValue) of
+    varShortInt, varSmallInt, varByte, varWord, varInteger:
+      Result := ftInteger;
+    varLongWord, varInt64, varQWord:
+      Result := ftLargeint;
+    varSingle, varDouble:
+      Result := ftFloat;
+    varCurrency:
+      Result := ftCurrency;
+    varBoolean:
+      Result := ftBoolean;
+    varDate:
+      Result := ftDateTime;
+    varString, varOleStr, varUString:
+      Result := ftString;
+  else
+    raise EdSqlBuilder.CreateFmt('Unsupported criteria value type (VarType %d).',
+      [VarType(AValue)]);
+  end;
+end;
+
+class function TdCriteriaBuilder.BuildWhere(ACriteria: TdCriteria;
+  const AFieldQuote: String; out ABindings: TdParamBindings): string;
+var
+  Bindings: TdParamBindings;
+  Seq: Integer;
+
+  // The next criteria parameter name: d_c0, d_c1, ... (see
+  // dCriteriaParamPrefix); an IN list takes one base name and suffixes
+  // the element index (d_c0_0, d_c0_1, ...)
+  function NextParam: string;
+  begin
+    Result := dCriteriaParamPrefix + IntToStr(Seq);
+    Inc(Seq);
+  end;
+
+  procedure RecordBinding(const AName: string; const AValue: Variant);
+  begin
+    SetLength(Bindings, Length(Bindings) + 1);
+    Bindings[High(Bindings)].Name := AName;
+    Bindings[High(Bindings)].DataType := FieldTypeOf(AValue);
+    Bindings[High(Bindings)].Value := AValue;
+  end;
+
+  // One tree node: a comparison leaf or a (possibly parenthesized) group.
+  // An OR group nested in AND context takes parens - AND binds tighter,
+  // so an AND group inside OR context and both groups inside their own
+  // kind render bare
+  function RenderCriterion(ANode: TdCriterion;
+    AParentKind: TdCriterionKind): string; forward;
+
+  // The children of a group joined by its connector word
+  function RenderGroup(AGroup: TdCriterion): string;
+  var
+    I: Integer;
+  begin
+    if AGroup.Children.Count = 0 then
+      raise EdSqlBuilder.Create('Criteria group must not be empty.');
+    Result := '';
+    for I := 0 to AGroup.Children.Count - 1 do
+    begin
+      if Result <> '' then
+        if AGroup.Kind = ckAnd then
+          Result := Result + ' AND '
+        else
+          Result := Result + ' OR ';
+      Result := Result + RenderCriterion(AGroup.Children[I], AGroup.Kind);
+    end;
+  end;
+
+  function RenderCriterion(ANode: TdCriterion;
+    AParentKind: TdCriterionKind): string;
+  var
+    I: Integer;
+    P, Name0: string;
+  begin
+    case ANode.Kind of
+      ckAnd, ckOr:
+        begin
+          Result := RenderGroup(ANode);
+          if (ANode.Kind = ckOr) and (AParentKind = ckAnd) and
+            (ANode.Children.Count > 1) then
+            Result := '(' + Result + ')';
+        end;
+      ckIsNull:
+        Result := AFieldQuote + ANode.Field + AFieldQuote + ' IS NULL';
+      ckIsNotNull:
+        Result := AFieldQuote + ANode.Field + AFieldQuote + ' IS NOT NULL';
+      ckIn:
+        begin
+          if Length(ANode.Values) = 0 then
+            raise EdSqlBuilder.Create('Criteria IN list must not be empty.');
+          Name0 := NextParam; // d_c<seq>, suffixed with the element index
+          Result := AFieldQuote + ANode.Field + AFieldQuote + ' IN (';
+          for I := 0 to High(ANode.Values) do
+          begin
+            if I > 0 then
+              Result := Result + ', ';
+            P := Name0 + '_' + IntToStr(I);
+            RecordBinding(P, ANode.Values[I]);
+            Result := Result + ':' + P;
+          end;
+          Result := Result + ')';
+        end;
+    else
+      P := NextParam;
+      RecordBinding(P, ANode.Value);
+      Result := AFieldQuote + ANode.Field + AFieldQuote + ' ' +
+        CriteriaOperatorWord(ANode.Kind) + ' :' + P;
+    end;
+  end;
+
+begin
+  ABindings := nil;
+  Bindings := nil;
+  Seq := 0;
+  if (ACriteria = nil) or (ACriteria.Root = nil) then
+    Exit('');
+  Result := RenderCriterion(ACriteria.Root, ckOr); // the root is never parenthesized
+  ABindings := Bindings;
+end;
+
+class procedure TdCriteriaBuilder.ApplyBindings(
+  const ABindings: TdParamBindings; AParams: TParams);
+var
+  I: Integer;
+  P: TParam;
+begin
+  if not Assigned(AParams) then
+    raise EdSqlBuilder.Create('AParams must not be nil.');
+  for I := 0 to High(ABindings) do
+  begin
+    P := AParams.FindParam(ABindings[I].Name);
+    if P = nil then
+      P := AParams.CreateParam(ABindings[I].DataType, ABindings[I].Name, ptInput);
+    P.DataType := ABindings[I].DataType;
+    case ABindings[I].DataType of
+      ftInteger: P.AsInteger := ABindings[I].Value;
+      ftLargeint: P.AsLargeInt := ABindings[I].Value;
+      ftFloat: P.AsFloat := ABindings[I].Value;
+      ftCurrency: P.AsCurrency := ABindings[I].Value;
+      ftBoolean: P.AsBoolean := ABindings[I].Value;
+      ftDateTime: P.AsDateTime := ABindings[I].Value;
+      ftString: P.AsString := ABindings[I].Value;
+    end;
+  end;
+end;
+
+class function TdCriteriaBuilder.BuildOrderBy(ACriteria: TdCriteria;
+  const AFieldQuote: String): string;
+var
+  I: Integer;
+begin
+  Result := '';
+  if ACriteria = nil then
+    Exit('');
+  for I := 0 to ACriteria.OrderCount - 1 do
+  begin
+    if Result <> '' then
+      Result := Result + ', ';
+    Result := Result + AFieldQuote + ACriteria.Orderings[I].Field + AFieldQuote;
+    if ACriteria.Orderings[I].Ascending then
+      Result := Result + ' asc'
+    else
+      Result := Result + ' desc';
+  end;
 end;
 
 end.
