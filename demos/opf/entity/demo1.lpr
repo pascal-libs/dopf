@@ -3,7 +3,7 @@ program demo1;
 {$mode objfpc}{$H+}
 
 uses
-  dOpf, dSQLdbBroker, dbutils, person, sysutils;
+  dOpf, dSQLdbBroker, dSqlBuilder, dbutils, person, sysutils;
 
 type
   Topf = specialize TdGSQLdbEntityOpf<TPerson>;
@@ -12,6 +12,7 @@ var
   i: TPerson;
   pers: Topf.TEntities;
   opf: Topf;
+  crit: TdCriteria;
 begin
   opf := Topf.Create(dbutils.con, 'person');
   pers := Topf.TEntities.Create;
@@ -66,14 +67,24 @@ begin
     WriteLn('Done.');
 
     WriteLn('Find Silvio Clécio by name');
-    opf.Entity.Name := 'Silvio Clécio';
-    opf.Find('name = :name');
+    crit := TdCriteria.Create;
+    try
+      crit.Eq('name', 'Silvio Clécio');
+      opf.Find(crit);
+    finally
+      crit.Free;
+    end;
     WriteLn(opf.Entity.Id, ', ', opf.Entity.Name);
     WriteLn('Done.');
 
     WriteLn('Search for names containing "a"');
-    opf.Entity.Name := '%a%';
-    opf.Find(pers, 'name like (:name)');
+    crit := TdCriteria.Create;
+    try
+      crit.Like('name', '%a%');
+      opf.Find(pers, crit);
+    finally
+      crit.Free;
+    end;
     for i in pers do
       WriteLn(i.Id, ', ', i.Name);
     pers.Clear;
@@ -87,9 +98,13 @@ begin
     WriteLn('Done.');
 
     WriteLn('Search for names containing "a" (order by id DESC)');
-    opf.Entity.Name := '%a%';
-    opf.Search(pers, nil,
-      'select * from person where name like (:name) order by id desc');
+    crit := TdCriteria.Create;
+    try
+      crit.Like('name', '%a%').OrderBy('id', False);
+      opf.Find(pers, crit);
+    finally
+      crit.Free;
+    end;
     for i in pers do
       WriteLn(i.Id, ', ', i.Name);
     pers.Clear;
