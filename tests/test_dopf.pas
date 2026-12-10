@@ -237,7 +237,7 @@ begin
       Fail('Expected exception');
     except
       on E: EdQuery do
-        AssertTrue(Pos('Invalid owner class', E.Message) > 0);
+        AssertTrue(Pos('Invalid connection class', E.Message) > 0);
     end;
   finally
     O.Free;

@@ -1818,11 +1818,14 @@ begin
   // table object - LoadWith, for one, deduplicates the parent rows by
   // the configured primary keys.
   if FRelEngine = nil then
-    FRelEngine := TEngine.Create(Connection, Table.Name)
+    // the engine is owned by this facade (Self as the component owner):
+    // it dies with the facade even when the facade itself was created
+    // with the connection as its owner and the connection dies first
+    FRelEngine := TEngine.Create(Self, Connection, Table.Name)
   else if FRelEngine.Table.Name <> Table.Name then
   begin
     FRelEngine.Free;
-    FRelEngine := TEngine.Create(Connection, Table.Name);
+    FRelEngine := TEngine.Create(Self, Connection, Table.Name);
   end;
   FRelEngine.Table.PrimaryKeys.Assign(Table.PrimaryKeys);
   FRelEngine.Table.IgnoredFields.Assign(Table.IgnoredFields);

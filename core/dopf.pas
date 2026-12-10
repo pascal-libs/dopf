@@ -292,6 +292,12 @@ type
     procedure CheckReadonlyStatement(const AMethod: string); virtual;
   public
     constructor Create(AOwner: TComponent); override;
+    // The owner and the connection split apart: AOwner is the component
+    // owner (nil included) and AConnection is the T2 the query talks to.
+    // The OPF builds its internal query with itself as the owner, so the
+    // query dies with the OPF - a connection destroyed before its OPFs can
+    // never free the query behind their backs
+    constructor Create(AOwner, AConnection: TComponent); reintroduce; overload;
     destructor Destroy; override;
     procedure GetFields(AEntity: TObject);
     procedure SetFields(AEntity: TObject);
@@ -408,6 +414,10 @@ type
     procedure SetTable(AValue: TTable);
     procedure InvalidateSqlCache;
     procedure CheckBuilderTableName;
+    // Builds FConnection/FQuery/FTable for both constructors: the query is
+    // owned by this OPF (T2.Create(Self, AConnection)), so the whole
+    // statement machinery dies with the OPF no matter who owns the OPF
+    procedure InitConnection(AConnection: T1; const ATableName: string);
   protected
     // Resolved field mapping for the running row loop: PopulateEntities
     // sets it before the loop and restores it afterwards, so the virtual
@@ -429,8 +439,16 @@ type
     procedure DoUpdating(AEntity: T3); virtual;
     procedure DoUpdated(AEntity: T3); virtual;
   public
+    // AOwner is the component owner (the connection keeps standing for it,
+    // so OPFs created with this constructor die with the connection);
+    // AConnection is the T1 the OPF talks to
     constructor Create(AConnection: T1;
-      const ATableName: string); reintroduce; virtual;
+      const ATableName: string); reintroduce; virtual; overload;
+    // The owner and the connection split apart: AOwner is the component
+    // owner (nil included - the caller frees the OPF, which is how the
+    // session keeps the only reference), AConnection is the T1
+    constructor Create(AOwner: TComponent; AConnection: T1;
+      const ATableName: string); reintroduce; virtual; overload;
     destructor Destroy; override;
     procedure GetFieldNames(out AFieldNames: string); virtual;
     procedure GetConditions(out APairs: string;
@@ -496,7 +514,9 @@ type
     procedure FreeEntity; virtual;
   public
     constructor Create(AConnection: T1;
-      const ATableName: string); reintroduce; override;
+      const ATableName: string); reintroduce; overload; override;
+    constructor Create(AOwner: TComponent; AConnection: T1;
+      const ATableName: string); reintroduce; overload; override;
     destructor Destroy; override;
     function Get(const AFillingObjectFilter: Boolean = True): Boolean; overload;
     function Find(const ACondition: string;
@@ -1445,15 +1465,20 @@ end;
 
 constructor TdGQuery.Create(AOwner: TComponent);
 begin
+  Create(AOwner, AOwner);
+end;
+
+constructor TdGQuery.Create(AOwner, AConnection: TComponent);
+begin
   inherited Create(AOwner);
   CheckBrokerClass;
-  if (AOwner <> nil) and not AOwner.ClassType.InheritsFrom(T2) then
-    raise EdQuery.CreateFmt('Invalid owner class: "%s".',
-      [ShortString(AOwner.ClassName)]);
+  if (AConnection <> nil) and not AConnection.ClassType.InheritsFrom(T2) then
+    raise EdQuery.CreateFmt('Invalid connection class: "%s".',
+      [ShortString(AConnection.ClassName)]);
   FBroker := T1.Create;
-  if AOwner <> nil then
+  if AConnection <> nil then
   begin
-    FConnection := T2(AOwner);
+    FConnection := T2(AConnection);
     FBroker.Connection := FConnection.Broker.Connection;
   end;
 end;
@@ -2136,9 +2161,29 @@ end;
 
 constructor TdGOpf.Create(AConnection: T1; const ATableName: string);
 begin
+  // the connection stays the component owner: the OPF dies with it, the
+  // historical behavior of this constructor. The bodies are not chained
+  // through the virtual constructor: the dispatch would land in a
+  // descendant override and run TComponent.Create twice
   inherited Create(AConnection);
+  InitConnection(AConnection, ATableName);
+end;
+
+constructor TdGOpf.Create(AOwner: TComponent; AConnection: T1;
+  const ATableName: string);
+begin
+  inherited Create(AOwner);
+  InitConnection(AConnection, ATableName);
+end;
+
+procedure TdGOpf.InitConnection(AConnection: T1; const ATableName: string);
+begin
   FConnection := AConnection;
-  FQuery := T2.Create(FConnection);
+  // the query is owned by this OPF, not by the connection: the connection
+  // can then never free the query behind a still-living OPF's back (the
+  // component destruction of an owner runs LIFO, which freed the query
+  // before the OPF and left FQuery dangling in its destructor)
+  FQuery := T2.Create(Self, AConnection);
   FTable := CreateTable;
   FTable.Name := ATableName;
 end;
@@ -2587,6 +2632,13 @@ end;
 constructor TdGEntityOpf.Create(AConnection: T1; const ATableName: string);
 begin
   inherited Create(AConnection, ATableName);
+  FEntity := CreateEntity;
+end;
+
+constructor TdGEntityOpf.Create(AOwner: TComponent; AConnection: T1;
+  const ATableName: string);
+begin
+  inherited Create(AOwner, AConnection, ATableName);
   FEntity := CreateEntity;
 end;
 
