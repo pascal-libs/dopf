@@ -366,6 +366,12 @@ type
     procedure FreeEntity; virtual;
   public
     constructor Create(AOwner: TComponent); override;
+    // The owner/connection split of TdGQuery, repeated here: without it
+    // the OPF's static T2.Create(Self, AConnection) would bind to the
+    // base overload and skip this constructor - leaving the Entity of an
+    // entity-query specialization nil (the old one-argument path ran
+    // this virtual constructor)
+    constructor Create(AOwner, AConnection: TComponent); reintroduce; overload;
     destructor Destroy; override;
     procedure GetFields;
     procedure SetFields;
@@ -2118,6 +2124,12 @@ end;
 constructor TdGEntityQuery.Create(AOwner: TComponent);
 begin
   inherited Create(AOwner);
+  FEntity := CreateEntity;
+end;
+
+constructor TdGEntityQuery.Create(AOwner, AConnection: TComponent);
+begin
+  inherited Create(AOwner, AConnection);
   FEntity := CreateEntity;
 end;
 
