@@ -290,14 +290,24 @@ type
       ARequireExplicit: Boolean = False): Boolean; virtual;
     procedure CheckExplicitTransaction(const AMethod: string); virtual;
     procedure CheckReadonlyStatement(const AMethod: string); virtual;
+  private
+    // The shared body of both constructors: broker + connection wiring.
+    // A static call on purpose - no constructor chains through another
+    // constructor, so an override can never initialize twice
+    procedure InitQuery(AConnection: TComponent);
   public
     constructor Create(AOwner: TComponent); override;
     // The owner and the connection split apart: AOwner is the component
     // owner (nil included) and AConnection is the T2 the query talks to.
     // The OPF builds its internal query with itself as the owner, so the
     // query dies with the OPF - a connection destroyed before its OPFs can
-    // never free the query behind their backs
-    constructor Create(AOwner, AConnection: TComponent); reintroduce; overload;
+    // never free the query behind their backs. Virtual: a TdGQuery
+    // descendant the OPF is specialized over (T2) overrides it to add its
+    // own state, the way TdGEntityQuery does. A descendant adding
+    // constructor state mirrors it in BOTH virtual constructors - the OPF
+    // constructs its query through this one, so overriding only the
+    // one-argument form does not run for OPF queries
+    constructor Create(AOwner, AConnection: TComponent); reintroduce; virtual; overload;
     destructor Destroy; override;
     procedure GetFields(AEntity: TObject);
     procedure SetFields(AEntity: TObject);
@@ -366,12 +376,12 @@ type
     procedure FreeEntity; virtual;
   public
     constructor Create(AOwner: TComponent); override;
-    // The owner/connection split of TdGQuery, repeated here: without it
-    // the OPF's static T2.Create(Self, AConnection) would bind to the
-    // base overload and skip this constructor - leaving the Entity of an
-    // entity-query specialization nil (the old one-argument path ran
-    // this virtual constructor)
-    constructor Create(AOwner, AConnection: TComponent); reintroduce; overload;
+    // The owner/connection split of TdGQuery, mirrored here as a virtual
+    // override: the OPF's static T2.Create(Self, AConnection) dispatches
+    // to the most-derived two-argument constructor, so this override - or
+    // the descendant's own - always runs and the Entity stays initialized
+    // (the old one-argument path ran this virtual constructor)
+    constructor Create(AOwner, AConnection: TComponent); overload; override;
     destructor Destroy; override;
     procedure GetFields;
     procedure SetFields;
@@ -1471,12 +1481,18 @@ end;
 
 constructor TdGQuery.Create(AOwner: TComponent);
 begin
-  Create(AOwner, AOwner);
+  inherited Create(AOwner);
+  InitQuery(AOwner);
 end;
 
 constructor TdGQuery.Create(AOwner, AConnection: TComponent);
 begin
   inherited Create(AOwner);
+  InitQuery(AConnection);
+end;
+
+procedure TdGQuery.InitQuery(AConnection: TComponent);
+begin
   CheckBrokerClass;
   if (AConnection <> nil) and not AConnection.ClassType.InheritsFrom(T2) then
     raise EdQuery.CreateFmt('Invalid connection class: "%s".',
