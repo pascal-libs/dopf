@@ -44,3 +44,6 @@ demos/relations/relations_demo.sqlite3
 .zcode/
 AGENTS.md
 ROADMAP.md
+
+# Demo databases created by running the demos
+demos/session/session_demo.sqlite3
