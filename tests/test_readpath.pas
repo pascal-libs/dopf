@@ -594,10 +594,15 @@ begin
 end;
 
 procedure TTestReadPath.TestEmptyTableNameRaises;
+var
+  OldTable: TPersonSqlOpf.TTable;
 begin
   // a table without a name cannot produce valid SQL: the cached path must
-  // raise the same EdSqlBuilder the builder instances used to raise
+  // raise the same EdSqlBuilder the builder instances used to raise.
+  // The swapped-out table is released here, like the swap test does
+  OldTable := FSqlOpf.Table;
   FSqlOpf.Table := TPersonSqlOpf.TTable.Create;
+  OldTable.Free;
   try
     FSqlOpf.Add;
     Fail('Expected exception');
