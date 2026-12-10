@@ -61,6 +61,7 @@ type
     procedure TestSessionFreedBeforeConnection;
     procedure TestOpfFreedEarlyDropsFromCache;
     procedure TestConnectionDeathInvalidatesSession;
+    procedure TestConnectionPropertyRaisesAfterDeath;
     procedure TestTransactionCommitAndRollback;
     procedure TestRunInTransactionCommitAndRollback;
     procedure TestConnectionDestroyedBeforeStandaloneOpf;
@@ -292,6 +293,24 @@ begin
 
   FSess.Free; // must not crash with an empty cache
   FSess := nil;
+end;
+
+procedure TTestSession.TestConnectionPropertyRaisesAfterDeath;
+var
+  Raised: Boolean;
+begin
+  // the Connection property is checked like the rest of the session: a
+  // dead session must not hand out the dangling connector reference
+  FCon.Free;
+  FCon := nil;
+  Raised := False;
+  try
+    FSess.Connection.StartTransaction;
+  except
+    on E: EdOpf do
+      Raised := Pos('destroyed', E.Message) > 0;
+  end;
+  AssertTrue('Connection must raise after the connection died', Raised);
 end;
 
 procedure TTestSession.TestTransactionCommitAndRollback;

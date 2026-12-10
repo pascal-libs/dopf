@@ -74,6 +74,7 @@ type
     FClasses: TList; // the entity class of FOpfs[I], by identity
     FOpfs: TOpfs;    // the cached OPFs, owned here
     function IndexOfOpf(AClass: TClass): Integer;
+    function GetConnection: TConnection;
     // Removes the cache entry of Index and frees its OPF; the entry goes
     // out before the object dies, so the opRemove notification the dying
     // OPF sends finds an empty slot instead of a live entry to free again
@@ -102,7 +103,9 @@ type
     procedure Rollback;
     function InTransaction: Boolean;
     procedure RunInTransaction(AProc: TdTransactionProc);
-    property Connection: TConnection read FConnection;
+    // Checked: after the connection died this raises like every other
+    // call, the dangling reference never leaks out of the session
+    property Connection: TConnection read GetConnection;
   end;
 
 implementation
@@ -186,6 +189,12 @@ begin
   if not FConnectionValid then
     raise EdOpf.Create(
       'The session connection has been destroyed: the session is dead.');
+end;
+
+function TdGSession.GetConnection: TConnection;
+begin
+  RequireConnection;
+  Result := FConnection;
 end;
 
 function TdGSession.FindOpf(AClass: TClass): TComponent;
