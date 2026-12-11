@@ -297,6 +297,94 @@ Notes:
   `Search`/`List` entry points.
 - The demo in `demos/query` uses the criteria API with no SQL strings.
 
+## Sessions and ownership
+
+A `TdSQLdbSession` is the unit of work: one owner of the OPF instances a
+piece of business code needs, plus the transaction scope they run in.
+
+```pascal
+type
+  // one alias per entity class - the typed entry point of the session
+  TPersonOpf = specialize TdGSQLdbSessionOpf<TPerson>;
+
+var
+  Sess: TdSQLdbSession;
+  Opf: TPersonOpf;
+begin
+  Sess := TdSQLdbSession.Create(con);
+  try
+    Opf := TPersonOpf.Create(Sess); // cached by entity class
+    Opf.Entity.Name := 'Waldir';
+    Opf.Add;
+    Sess.Commit; // StartTransaction / Commit / Rollback / RunInTransaction
+  finally
+    Sess.Free; // frees every OPF it handed out
+  end;
+end;
+```
+
+- `TdSQLdbSession.Create(connection)` — the session is not owned by the
+  connection; free it when the unit of work ends. The connection stays
+  open for the next one.
+- The OPF comes from `TPersonOpf.Create(Sess)` and is created ownerless:
+  the session is its only owner. The table name comes from
+  `TdTableRegistry` (the class name without the leading letter when the
+  class is unregistered).
+- **One OPF per entity class per session.** A second `TPersonOpf.Create`
+  over the same session raises `EdOpf`; everything routes through the
+  cached instance (this cache is also the base for the identity map
+  planned for dOPF 4.x). Two sessions over one connection keep their own
+  OPFs.
+- The typed entry point is the specialization alias rather than a
+  `Sess.Opf<TPerson>` method: FPC 3.2.2 supports no generic methods, and
+  a class-constrained generic accessor routine cannot repeat its forward
+  declaration in the implementation. The relational flavor
+  `TdGSQLdbRelationalSessionOpf<T: TdRelationalEntity>` exists for
+  entities with relations.
+- The transaction methods (`StartTransaction`, `Commit`, `Rollback`,
+  `InTransaction`, `RunInTransaction`) delegate to the connection, so the
+  transaction model of the next section applies unchanged.
+- A connection destroyed before the session is noticed through a free
+  notification: the cached OPFs are dropped and every later session call
+  raises `EdOpf` — a dead session answers, it does not touch a dangling
+  connection.
+
+### The ownership contract
+
+Who frees what, everywhere in dOPF:
+
+- **The session owns the OPFs it handed out.** Freeing the session frees
+  them; freeing the connection first is safe (see above); freeing an OPF
+  yourself early is allowed — the cache drops it through the same
+  notification and never hands out a freed object.
+- **An OPF owns its `Entity`** (`TdGEntityOpf.Entity`): freed with the
+  OPF, replaced by whoever assigns the property.
+- **The connection owns the OPFs created the old way**
+  (`TOpf.Create(con, 'person')`): those OPFs are components of the
+  connection and die with it — do not free them afterwards. The internal
+  query of an OPF is owned by the OPF itself, so a connection destroyed
+  before its OPFs can no longer free a query behind their backs (this
+  used to be a double free when the destruction order was unlucky).
+- **An entity owns its loaded relations** (`TdRelationalEntity`): the
+  HasOne target and the HasMany/BelongsToMany lists of one entity are
+  freed with the entity, replaced when re-loaded, and freed early by
+  `UnloadRelation` — references taken before become invalid, the next
+  load queries again.
+- **`GetRelatedObjectList` returns a non-owning copy** of the entity's
+  list: free the returned list object freely, never its items — they
+  stay with the entity.
+- **A `TEntities` list owns its entities**: `Find`/`List`/`LoadWith`
+  append freshly created rows and `TFPGObjectList` frees them with the
+  list. `SafeCastList` returns a non-owning typed view — free the view,
+  not its items.
+- Do not keep references past the death of their owner: after
+  `UnloadRelation`, after freeing an entity, after freeing the session's
+  OPF. The safe pattern is to re-request (`GetRelatedObject` reloads) or
+  to free owners in the reverse order they handed things out.
+
+The demo in `demos/session` runs a scenario through a session, including
+a rolled-back unit of work, with no `Opf.Free` anywhere.
+
 ## Transactions
 
 All queries of a connector share a single transaction, and with FPC SQLdb it

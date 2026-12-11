@@ -1421,6 +1421,7 @@ begin
           Pos('LoadRelationForList', E.Message) > 0);
     end;
   finally
+    Persons.Free;
     Members.Free;
     Orders.Free;
     PersonOpf.Free;

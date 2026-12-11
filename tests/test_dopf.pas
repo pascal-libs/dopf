@@ -19,6 +19,7 @@ type
     procedure TestGQueryNilOwner;
     procedure TestGQueryOwnerConnection;
     procedure TestGQueryInvalidOwner;
+    procedure TestOpfEntityQueryKeepsEntity;
     procedure TestApplyWithoutTransactionIgnored;
     procedure TestApplyStrictWithoutTransactionRaises;
     procedure TestApplyStrictRequiresExplicitTransaction;
@@ -75,6 +76,16 @@ type
 
   TMyQueryConnection = class(specialize TdGConnection<TMyConnBroker, TdLogger>);
   TMyQuery = class(specialize TdGQuery<TMyQueryBroker, TMyQueryConnection>);
+
+  { The entity-query flavor an OPF may be built over: the regression
+    fixture for the owner/connection split keeping FEntity initialized }
+  TMyEntity = class(TObject)
+  public
+    Name: string;
+  end;
+
+  TMyEntityQuery = specialize TdGEntityQuery<TMyQueryBroker, TMyQueryConnection, TMyEntity>;
+  TMyEntityOpf = specialize TdGOpf<TMyQueryConnection, TMyEntityQuery, TMyEntity>;
 
 var
   GBrokerConnection: TObject;
@@ -237,10 +248,35 @@ begin
       Fail('Expected exception');
     except
       on E: EdQuery do
-        AssertTrue(Pos('Invalid owner class', E.Message) > 0);
+        AssertTrue(Pos('Invalid connection class', E.Message) > 0);
     end;
   finally
     O.Free;
+  end;
+end;
+
+procedure TTestDOpf.TestOpfEntityQueryKeepsEntity;
+var
+  Con: TMyQueryConnection;
+  Opf: TMyEntityOpf;
+begin
+  GBrokerConnection := nil;
+  GBrokerConnectionSet := False;
+  Con := TMyQueryConnection.Create(nil);
+  try
+    Opf := TMyEntityOpf.Create(Con, 'myentity');
+    try
+      // the OPF builds its query through the owner/connection split: the
+      // entity-query descendant must still run its constructor, keeping
+      // its Entity initialized (a static bind to the base TdGQuery
+      // overload left it nil)
+      AssertTrue('the entity-query Entity must be initialized',
+        Opf.Query.Entity <> nil);
+    finally
+      Opf.Free;
+    end;
+  finally
+    Con.Free;
   end;
 end;
 

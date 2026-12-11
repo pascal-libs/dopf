@@ -18,7 +18,8 @@ unit dsqldbbroker;
 interface
 
 uses
-  dOpf, Classes, SysUtils, SQLdb, DB;
+  dOpf, dOpfSession, dOpfRelations, dOpfTableRegistry,
+  Classes, SysUtils, SQLdb, DB;
 
 type
 
@@ -158,6 +159,48 @@ type
   { TdGSQLdbEntityOpf }
 
   generic TdGSQLdbEntityOpf<T: TObject> = class(specialize TdGEntityOpf<TdSQLdbConnector, TdSQLdbQuery, T>)
+  end;
+
+  { TdSQLdbSession - the SQLdb unit of work: one owner of the OPF
+    instances of its scope plus the transaction they run in, see
+    TdGSession in dOpfSession for the contract }
+
+  TdSQLdbSession = specialize TdGSession<TdSQLdbConnector>;
+
+  { TdGSQLdbSessionOpf - the entity OPF of a session: created from the
+    session, owned and cached by it, bound to the session's connection.
+
+    FPC 3.2.2 cannot take this class' place with a TdSession.Opf<TPerson>
+    method (generic methods are not supported) nor with a generic
+    accessor routine carrying a class constraint (such a forward cannot
+    be repeated in the implementation, the forward stays unsolved), so
+    the typed entry point is the library's usual specialization alias:
+
+      type
+        TPersonOpf = specialize TdGSQLdbSessionOpf<TPerson>;
+      ...
+        pers := TPersonOpf.Create(Sess);
+        pers.Entity.Name := 'Waldir';
+        pers.Add;
+        Sess.Commit;
+        Sess.Free; // frees the OPF
+
+    The table name comes from TdTableRegistry (the class name without
+    the leading letter when the class is unregistered). The session is
+    the only owner; the first Create of a class caches the OPF and a
+    second one for the same class raises EdOpf - one OPF per entity
+    class per session. }
+  generic TdGSQLdbSessionOpf<T: TObject> = class(specialize TdGSQLdbEntityOpf<T>)
+  public
+    constructor Create(ASession: TdSQLdbSession); reintroduce;
+  end;
+
+  { TdGSQLdbRelationalSessionOpf - the relational flavor of the session
+    OPF: the same contract over TdGRelationalEntityOpf, so LoadRelation,
+    LoadWith and friends work inside the session's unit of work }
+  generic TdGSQLdbRelationalSessionOpf<T: TdRelationalEntity> = class(specialize TdGRelationalEntityOpf<TdSQLdbConnector, TdSQLdbQuery, T>)
+  public
+    constructor Create(ASession: TdSQLdbSession); reintroduce;
   end;
 
 implementation
@@ -785,6 +828,29 @@ end;
 procedure TdSQLdbQueryBroker.GotoBookmark(ABookmark: TBookmark);
 begin
   FQuery.GotoBookmark(ABookmark);
+end;
+
+{ TdGSQLdbSessionOpf }
+
+constructor TdGSQLdbSessionOpf.Create(ASession: TdSQLdbSession);
+begin
+  // the session answers first (raises EdOpf when its connection is
+  // gone), so the constructor never builds an OPF over a dead connection
+  ASession.RequireConnection;
+  // ownerless: the session is the only owner and frees the OPF when the
+  // unit of work ends. AddOpf raises EdOpf when the class already holds
+  // one - one OPF per entity class per session
+  inherited Create(nil, ASession.Connection, TdTableRegistry.GetTableName(T));
+  ASession.AddOpf(T, Self);
+end;
+
+{ TdGSQLdbRelationalSessionOpf }
+
+constructor TdGSQLdbRelationalSessionOpf.Create(ASession: TdSQLdbSession);
+begin
+  ASession.RequireConnection;
+  inherited Create(nil, ASession.Connection, TdTableRegistry.GetTableName(T));
+  ASession.AddOpf(T, Self);
 end;
 
 initialization
