@@ -253,6 +253,9 @@ type
     property FieldDefs: TFieldDefs read GetFieldDefs;
     property DataSource: TDataSource read GetDataSource write SetDataSource;
     property Connection: TObject read GetConnection write SetConnection;
+    // deprecated since 3.3: sentinel-NULL mapping (0/''/False <-> NULL),
+    // replaced by the nullable wrappers (dNullable); kept until 4.0.
+    // The wrappers ignore this switch: they always distinguish NULL.
     property Nulls: Boolean read GetNulls write SetNulls;
     property UseUtf8: Boolean read GetUseUtf8 write SetUseUtf8;
   end;
@@ -349,6 +352,8 @@ type
     procedure AddSql(const ASql: string);
     property Connection: T2 read FConnection write FConnection;
     property Broker: T1 read FBroker write FBroker;
+    // deprecated since 3.3: sentinel-NULL mapping, replaced by the
+    // nullable wrappers (dNullable); kept until 4.0
     property Nulls: Boolean read GetNulls write SetNulls;
     property SQL: TStrings read GetSQL;
     property Fields: TFields read GetFields;
@@ -511,6 +516,8 @@ type
     property Connection: T1 read FConnection;
     property Query: T2 read FQuery;
     property Table: TTable read FTable write SetTable;
+    // deprecated since 3.3: sentinel-NULL mapping, replaced by the
+    // nullable wrappers (dNullable); kept until 4.0
     property Nulls: Boolean read GetNulls write SetNulls;
     property UseUtf8: Boolean read GetUseUtf8 write SetUseUtf8;
     property UpdateKind: TdOpfUpdateKind read FUpdateKind;
