@@ -8,7 +8,7 @@ unit dOpfRT;
 interface
 
 uses
-  dClasses, dOpf, dUtils, dsqldbbroker, dSqlBuilder, dOpfRelations, dOpfTableRegistry, dOpfSession;
+  dClasses, dOpf, dUtils, dsqldbbroker, dSqlBuilder, dOpfRelations, dOpfTableRegistry, dOpfSession, dNullable;
 
 implementation
 

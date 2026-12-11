@@ -297,6 +297,103 @@ Notes:
   `Search`/`List` entry points.
 - The demo in `demos/query` uses the criteria API with no SQL strings.
 
+## Nullable types
+
+NULL and "empty" are different things: an `Amount` column can hold `NULL`
+and it can hold `0`. The deprecated `Nulls` switch (below) guessed the
+difference by sentinel values - a property equal to 0/'' was written as
+NULL, which made storing a real 0 impossible. The nullable wrappers make
+it explicit instead:
+
+```pascal
+uses dNullable;
+
+type
+  TPerson = class(TObject)
+  private
+    FId: Int64;
+    FName: string;
+    FAmount: TdNullableInt; // the entity owns the wrapper
+    function GetAmount: TdNullableInt;
+    procedure SetAmount(AValue: TdNullableInt);
+  public
+    destructor Destroy; override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+    property Amount: TdNullableInt read GetAmount write SetAmount;
+  end;
+
+destructor TPerson.Destroy;
+begin
+  FAmount.Free; // the entity owns its wrapper
+  inherited;
+end;
+
+function TPerson.GetAmount: TdNullableInt;
+begin
+  if FAmount = nil then
+    FAmount := TdNullableInt.Create; // bare: HasValue = False, i.e. NULL
+  Result := FAmount;
+end;
+
+procedure TPerson.SetAmount(AValue: TdNullableInt);
+begin
+  if AValue = FAmount then
+    Exit; // assigning the current wrapper back must not free it
+  FAmount.Free; // the setter frees the wrapper it replaces
+  FAmount := AValue;
+end;
+```
+
+The wrappers (unit `dNullable`): `TdNullableInt` (Integer),
+`TdNullableInt64`, `TdNullableBool`, `TdNullableFloat` (Double),
+`TdNullableStr` (string), `TdNullableDate`, `TdNullableTime` and
+`TdNullableDateTime` - published specializations of
+`generic TdNullable<T>`. Assigning `Value` marks the wrapper
+(`HasValue := True`), `Clear` drops it (`HasValue := False`, the stored
+value zeroes), `TdNullable.Create(x)` builds a marked one.
+
+Mapping semantics (unit `dUtils`, every read and write path):
+
+- Writing (`Add`, `Modify`, the dataset fills): `HasValue = False` - and a
+  nil wrapper whose getter was never called - travels as **NULL**.
+  `HasValue = True` travels as the value, and a real **0 stays 0**, an
+  empty string stays an empty string: the wrappers never trip the old
+  sentinel comparisons, whatever `Nulls` says.
+- Reading (`Get`, `Find`, `List`, `LoadWith`, the batch loaders): a NULL
+  column yields `HasValue = False` (the stored `Value` zeroes, so the
+  wrapper reads back deterministic); a value yields `HasValue = True`
+  plus `Value`. This works regardless of the `Nulls` switch.
+
+Notes:
+
+- The wrapper property must be **published** to be mapped, like every
+  entity property. The wrappers also work standalone as plain nullable
+  storage, no OPF needed.
+- **The entity owns its wrappers** (see the ownership contract): the lazy
+  getter creates, the setter frees the replaced wrapper, the destructor
+  frees the current one. The mapping treats a nil wrapper as NULL - it
+  never creates, frees or replaces a wrapper.
+- The detection is `InheritsFrom(TdNullableValue)`: a custom
+  `specialize TdNullable<T>` subclass that re-publishes `Value` maps the
+  same way when its `Value` kind is one of the supported ones (Integer,
+  Int64, Boolean, Double/string and the date/time family). A wrapper
+  with an unmapped inner kind is skipped by the mapping in both
+  directions, nil wrapper or not (the declared property type decides
+  when the instance does not exist yet): writes send no value for it
+  (the column keeps its default, a fresh parameter travels as NULL) and
+  reads never touch the wrapper.
+
+### The `Nulls` switch is deprecated
+
+`Nulls := True` mapped the sentinel values 0/''/False to NULL on write
+and NULL back to those sentinels on read - so `Amount = 0` could not be
+stored. It is deprecated since dOPF 3.3, removal planned for 4.0:
+declare the nullable columns through the wrappers instead. Until 4.0 the
+switch keeps working exactly as before for the plain properties; the
+nullable wrappers ignore it entirely.
+
 ## Sessions and ownership
 
 A `TdSQLdbSession` is the unit of work: one owner of the OPF instances a
@@ -370,6 +467,10 @@ Who frees what, everywhere in dOPF:
   freed with the entity, replaced when re-loaded, and freed early by
   `UnloadRelation` — references taken before become invalid, the next
   load queries again.
+- **An entity owns its nullable wrappers** (`TdNullable*`): created by
+  the entity's lazy getter, freed and replaced by the property setter,
+  freed with the entity. The mapping treats a nil wrapper as NULL — it
+  never creates, frees or replaces a wrapper.
 - **`GetRelatedObjectList` returns a non-owning copy** of the entity's
   list: free the returned list object freely, never its items — they
   stay with the entity.
