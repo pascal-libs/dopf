@@ -66,6 +66,232 @@ procedure SetKeyPropValue(AObject: TObject; const APropName: string;
 
 implementation
 
+uses
+  dNullable;
+
+{ Nullable wrappers (dNullable): a published property whose class
+  inherits TdNullableValue carries HasValue + Value. Each mapping routine
+  routes these properties through one branch before its kind dispatch:
+  HasValue=False (or a nil wrapper) means NULL regardless of the Nulls
+  switch, and a real value never trips the sentinel comparisons (a 0
+  stays 0, an empty string stays an empty string). }
+
+function IsNullableProp(PI: PPropInfo): Boolean;
+var
+  C: TClass;
+begin
+  Result := PI^.PropType^.Kind = tkClass;
+  if Result then
+  begin
+    C := GetTypeData(PI^.PropType)^.ClassType;
+    Result := Assigned(C) and C.InheritsFrom(TdNullableValue);
+  end;
+end;
+
+procedure NullableClearWrapper(AWrapper: TObject);
+var
+  VI: PPropInfo;
+begin
+  VI := GetPropInfo(AWrapper, 'Value');
+  if Assigned(VI) then
+    case VI^.PropType^.Kind of
+      tkAString: SetStrProp(AWrapper, VI, '');
+      tkChar, tkInteger, tkBool: SetOrdProp(AWrapper, VI, 0);
+      tkInt64, tkQWord: SetInt64Prop(AWrapper, VI, 0);
+      tkFloat: SetFloatProp(AWrapper, VI, 0);
+    end;
+  SetOrdProp(AWrapper, GetPropInfo(AWrapper, 'HasValue'), 0);
+end;
+
+function GetNullableWrapper(AObject: TObject; PI: PPropInfo): TObject;
+begin
+  // the entity's wrapper getter may create the instance on first access
+  Result := GetObjectProp(AObject, PI);
+end;
+
+function GetNullableField(AObject: TObject; PI: PPropInfo; AField: TField;
+  const AUseUtf8: Boolean): Boolean;
+var
+  W: TObject;
+  VI: PPropInfo;
+  Filled: Boolean;
+begin
+  Result := IsNullableProp(PI);
+  if not Result then
+    Exit;
+  W := GetNullableWrapper(AObject, PI);
+  if not Assigned(W) then
+    Exit;
+  if AField.IsNull then
+  begin
+    NullableClearWrapper(W);
+    Exit;
+  end;
+  VI := GetPropInfo(W, 'Value');
+  if not Assigned(VI) then
+    Exit;
+  Filled := True;
+  case VI^.PropType^.Kind of
+    tkAString:
+      if AUseUtf8 then
+        SetStrProp(W, VI, UTF8Encode(AField.AsString))
+      else
+        SetStrProp(W, VI, AField.AsString);
+    tkChar: SetOrdProp(W, VI, Ord(PChar(AField.AsString)^));
+    tkInteger: SetOrdProp(W, VI, AField.AsInteger);
+    tkInt64, tkQWord: SetInt64Prop(W, VI, AField.AsLargeInt);
+    tkBool: SetOrdProp(W, VI, Ord(AField.AsBoolean));
+    tkFloat:
+      case VI^.PropType^.Name of
+        'TDate': SetFloatProp(W, VI, Trunc(AField.AsDateTime));
+        'TTime': SetFloatProp(W, VI, Frac(AField.AsDateTime));
+        'TDateTime': SetFloatProp(W, VI, AField.AsDateTime);
+      else
+        SetFloatProp(W, VI, AField.AsFloat);
+      end;
+  else
+    Filled := False;
+  end;
+  if Filled then
+    SetOrdProp(W, GetPropInfo(W, 'HasValue'), 1);
+end;
+
+function GetNullableParam(AObject: TObject; PI: PPropInfo; AParam: TParam;
+  const AUseUtf8: Boolean): Boolean;
+var
+  W: TObject;
+  VI: PPropInfo;
+  Filled: Boolean;
+begin
+  Result := IsNullableProp(PI);
+  if not Result then
+    Exit;
+  W := GetNullableWrapper(AObject, PI);
+  if not Assigned(W) then
+    Exit;
+  if AParam.IsNull then
+  begin
+    NullableClearWrapper(W);
+    Exit;
+  end;
+  VI := GetPropInfo(W, 'Value');
+  if not Assigned(VI) then
+    Exit;
+  Filled := True;
+  case VI^.PropType^.Kind of
+    tkAString:
+      if AUseUtf8 then
+        SetStrProp(W, VI, UTF8Encode(AParam.AsString))
+      else
+        SetStrProp(W, VI, AParam.AsString);
+    tkChar: SetOrdProp(W, VI, Ord(PChar(AParam.AsString)^));
+    tkInteger: SetOrdProp(W, VI, AParam.AsInteger);
+    tkInt64, tkQWord: SetInt64Prop(W, VI, AParam.AsLargeInt);
+    tkBool: SetOrdProp(W, VI, Ord(AParam.AsBoolean));
+    tkFloat:
+      case VI^.PropType^.Name of
+        'TDate': SetFloatProp(W, VI, Trunc(AParam.AsDate));
+        'TTime': SetFloatProp(W, VI, Frac(AParam.AsTime));
+        'TDateTime': SetFloatProp(W, VI, AParam.AsDateTime);
+      else
+        SetFloatProp(W, VI, AParam.AsFloat);
+      end;
+  else
+    Filled := False;
+  end;
+  if Filled then
+    SetOrdProp(W, GetPropInfo(W, 'HasValue'), 1);
+end;
+
+function SetNullableField(AObject: TObject; PI: PPropInfo; AField: TField;
+  const AUseUtf8: Boolean): Boolean;
+var
+  W: TObject;
+  VI: PPropInfo;
+begin
+  Result := IsNullableProp(PI);
+  if not Result then
+    Exit;
+  W := GetNullableWrapper(AObject, PI);
+  if (not Assigned(W)) or (GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0) then
+  begin
+    AField.Clear;
+    Exit;
+  end;
+  VI := GetPropInfo(W, 'Value');
+  if not Assigned(VI) then
+  begin
+    // a wrapper without a published Value has nothing to send
+    AField.Clear;
+    Exit;
+  end;
+  case VI^.PropType^.Kind of
+    tkAString:
+      if AUseUtf8 then
+        AField.AsString := UTF8Decode(GetStrProp(W, VI))
+      else
+        AField.AsString := GetStrProp(W, VI);
+    tkChar: AField.AsString := Char(GetOrdProp(W, VI));
+    tkInteger: AField.AsInteger := GetOrdProp(W, VI);
+    tkInt64, tkQWord: AField.AsLargeInt := GetInt64Prop(W, VI);
+    tkBool: AField.AsBoolean := GetOrdProp(W, VI) <> 0;
+    tkFloat:
+      case VI^.PropType^.Name of
+        'TDate': AField.AsDateTime := Trunc(GetFloatProp(W, VI));
+        'TTime': AField.AsDateTime := Frac(GetFloatProp(W, VI));
+        'TDateTime': AField.AsDateTime := GetFloatProp(W, VI);
+      else
+        AField.AsFloat := GetFloatProp(W, VI);
+      end;
+  else
+    AField.Clear;
+  end;
+end;
+
+function SetNullableParam(AObject: TObject; PI: PPropInfo; AParam: TParam;
+  const AUseUtf8: Boolean): Boolean;
+var
+  W: TObject;
+  VI: PPropInfo;
+begin
+  Result := IsNullableProp(PI);
+  if not Result then
+    Exit;
+  W := GetNullableWrapper(AObject, PI);
+  if (not Assigned(W)) or (GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0) then
+  begin
+    AParam.Clear;
+    Exit;
+  end;
+  VI := GetPropInfo(W, 'Value');
+  if not Assigned(VI) then
+  begin
+    // a wrapper without a published Value has nothing to send
+    AParam.Clear;
+    Exit;
+  end;
+  case VI^.PropType^.Kind of
+    tkAString:
+      if AUseUtf8 then
+        AParam.AsString := UTF8Decode(GetStrProp(W, VI))
+      else
+        AParam.AsString := GetStrProp(W, VI);
+    tkChar: AParam.AsString := Char(GetOrdProp(W, VI));
+    tkInteger: AParam.AsInteger := GetOrdProp(W, VI);
+    tkInt64, tkQWord: AParam.AsLargeInt := GetInt64Prop(W, VI);
+    tkBool: AParam.AsBoolean := GetOrdProp(W, VI) <> 0;
+    tkFloat:
+      case VI^.PropType^.Name of
+        'TDate': AParam.AsDate := Trunc(GetFloatProp(W, VI));
+        'TTime': AParam.AsTime := Frac(GetFloatProp(W, VI));
+        'TDateTime': AParam.AsDateTime := GetFloatProp(W, VI);
+      else
+        AParam.AsFloat := GetFloatProp(W, VI);
+      end;
+  else
+    AParam.Clear;
+  end;
+end;
 
 function GetKeyPropValue(AObject: TObject; const APropName: string): string;
 var
@@ -242,6 +468,8 @@ begin
       PI := AResolved[I];
       if not Assigned(PI) then
         Continue;
+      if GetNullableField(AObject, PI, F, AUseUtf8) then
+        Continue;
       case PI^.PropType^.Kind of
         tkAString:
           if AUseUtf8 then
@@ -320,6 +548,8 @@ begin
       PI := AResolved[I];
       if not Assigned(PI) then
         Continue;
+      if GetNullableField(AObject, PI, F, AUseUtf8) then
+        Continue;
       case PI^.PropType^.Kind of
         tkAString:
           if AUseUtf8 then
@@ -381,6 +611,8 @@ begin
       PI := APropList^[I];
       F := AFields.FindField(PI^.Name);
       if not Assigned(F) then
+        Continue;
+      if SetNullableField(AObject, PI, F, AUseUtf8) then
         Continue;
       case PI^.PropType^.Kind of
         tkAString:
@@ -466,6 +698,8 @@ begin
       F := AFields.FindField(PI^.Name);
       if not Assigned(F) then
         Continue;
+      if SetNullableField(AObject, PI, F, AUseUtf8) then
+        Continue;
       case PI^.PropType^.Kind of
         tkAString:
           if AUseUtf8 then
@@ -524,6 +758,8 @@ begin
       P := AParams[I];
       PI := GetPropInfo(PTypeInfo(AObject.ClassInfo), P.Name);
       if not Assigned(PI) then
+        Continue;
+      if GetNullableParam(AObject, PI, P, AUseUtf8) then
         Continue;
       case PI^.PropType^.Kind of
         tkAString:
@@ -603,6 +839,8 @@ begin
       PI := GetPropInfo(PTypeInfo(AObject.ClassInfo), P.Name);
       if not Assigned(PI) then
         Continue;
+      if GetNullableParam(AObject, PI, P, AUseUtf8) then
+        Continue;
       case PI^.PropType^.Kind of
         tkAString:
           if AUseUtf8 then
@@ -651,6 +889,8 @@ begin
       PI := APropList^[I];
       P := AParams.FindParam(PI^.Name);
       if not Assigned(P) then
+        Continue;
+      if SetNullableParam(AObject, PI, P, AUseUtf8) then
         Continue;
       case PI^.PropType^.Kind of
         tkAString:
@@ -735,6 +975,8 @@ begin
       PI := APropList^[I];
       P := AParams.FindParam(PI^.Name);
       if not Assigned(P) then
+        Continue;
+      if SetNullableParam(AObject, PI, P, AUseUtf8) then
         Continue;
       case PI^.PropType^.Kind of
         tkAString:
