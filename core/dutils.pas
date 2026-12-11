@@ -215,13 +215,18 @@ begin
   if not Result then
     Exit;
   W := GetNullableWrapper(AObject, PI);
-  if not Assigned(W) then
-    Exit;
-  VI := GetPropInfo(W, 'Value');
-  if (not Assigned(VI)) or (not NullableKindSupported(VI)) then
-    Exit; // unmapped inner kind: leave the property unmapped
-  if GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0 then
+  VI := nil;
+  if Assigned(W) then
   begin
+    VI := GetPropInfo(W, 'Value');
+    if Assigned(VI) and (not NullableKindSupported(VI)) then
+      Exit; // unmapped inner kind: leave the property unmapped
+  end;
+  if (not Assigned(W)) or (not Assigned(VI)) or
+    (GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0) then
+  begin
+    // a nil wrapper (or one without an unwrappable Value) is NULL: clear
+    // the target, so a populated row never keeps a stale value
     AField.Clear;
     Exit;
   end;
@@ -256,13 +261,18 @@ begin
   if not Result then
     Exit;
   W := GetNullableWrapper(AObject, PI);
-  if not Assigned(W) then
-    Exit;
-  VI := GetPropInfo(W, 'Value');
-  if (not Assigned(VI)) or (not NullableKindSupported(VI)) then
-    Exit; // unmapped inner kind: leave the property unmapped
-  if GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0 then
+  VI := nil;
+  if Assigned(W) then
   begin
+    VI := GetPropInfo(W, 'Value');
+    if Assigned(VI) and (not NullableKindSupported(VI)) then
+      Exit; // unmapped inner kind: leave the property unmapped
+  end;
+  if (not Assigned(W)) or (not Assigned(VI)) or
+    (GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0) then
+  begin
+    // a nil wrapper (or one without an unwrappable Value) is NULL: clear
+    // the target, so a reused parameter list never keeps a stale value
     AParam.Clear;
     Exit;
   end;
