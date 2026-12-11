@@ -1,0 +1,630 @@
+unit test_nullable;
+
+{$mode objfpc}{$H+}
+
+interface
+
+uses
+  fpcunit, testregistry, dNullable, dOpf, dSQLdbBroker, sqlite3conn,
+  sqldb, DB, Classes, SysUtils;
+
+type
+  { TNullablePerson - the nullable fixture. Each wrapper lives behind a
+    lazy getter (the entity owns it), a setter that frees the previous
+    wrapper, and a destructor that frees the current one. }
+  TNullablePerson = class(TObject)
+  private
+    FId: Int64;
+    FName: string;
+    FAmount: TdNullableInt;
+    FNote: TdNullableStr;
+    FBirthday: TdNullableDate;
+    FLoggedAt: TdNullableDateTime;
+    function GetAmount: TdNullableInt;
+    procedure SetAmount(AValue: TdNullableInt);
+    function GetNote: TdNullableStr;
+    procedure SetNote(AValue: TdNullableStr);
+    function GetBirthday: TdNullableDate;
+    procedure SetBirthday(AValue: TdNullableDate);
+    function GetLoggedAt: TdNullableDateTime;
+    procedure SetLoggedAt(AValue: TdNullableDateTime);
+  public
+    destructor Destroy; override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+    property Amount: TdNullableInt read GetAmount write SetAmount;
+    property Note: TdNullableStr read GetNote write SetNote;
+    property Birthday: TdNullableDate read GetBirthday write SetBirthday;
+    property LoggedAt: TdNullableDateTime read GetLoggedAt write SetLoggedAt;
+  end;
+
+  TNullablePersonOpf = specialize TdGSQLdbEntityOpf<TNullablePerson>;
+
+  TTestNullable = class(TTestCase)
+  private
+    FCon: TdSQLdbConnector;
+    procedure CreatePersonTable;
+    function RawAmountIsNull(AId: Int64): Boolean;
+    function RawColumnIsNull(AId: Int64; const AColumn: string): Boolean;
+  public
+    procedure SetUp; override;
+    procedure TearDown; override;
+  published
+    // wrapper semantics
+    procedure TestWrapperBareCreateHasNoValue;
+    procedure TestValueAssignmentMarksHasValue;
+    procedure TestValueConstructorMarksHasValue;
+    procedure TestClearDropsValueAndZeroes;
+    procedure TestSetterTakesOwnership;
+    // dUtils mapping, unit level
+    procedure TestSetParamsZeroStaysZero;
+    procedure TestSetParamsNoValueClearsParam;
+    procedure TestSetParamsStrAndDate;
+    procedure TestGetParamsFillsWrappers;
+    procedure TestGetParamsNullClearsWrapper;
+    procedure TestSetFieldsAndReadBack;
+    procedure TestGetFieldsFillsWrappers;
+    // end-to-end on SQLite
+    procedure TestAddZeroStoredAsZero;
+    procedure TestAddNullStoredAsNull;
+    procedure TestNullRoundtripThroughGet;
+    procedure TestModifyWritesNull;
+    procedure TestCriteriaIsNullFindsNullRow;
+    procedure TestListFillsWrappersPerRow;
+  end;
+
+implementation
+
+uses
+  dUtils, dSqlBuilder, bufdataset;
+
+{ TNullablePerson }
+
+function TNullablePerson.GetAmount: TdNullableInt;
+begin
+  if FAmount = nil then
+    FAmount := TdNullableInt.Create;
+  Result := FAmount;
+end;
+
+procedure TNullablePerson.SetAmount(AValue: TdNullableInt);
+begin
+  FAmount.Free;
+  FAmount := AValue;
+end;
+
+function TNullablePerson.GetNote: TdNullableStr;
+begin
+  if FNote = nil then
+    FNote := TdNullableStr.Create;
+  Result := FNote;
+end;
+
+procedure TNullablePerson.SetNote(AValue: TdNullableStr);
+begin
+  FNote.Free;
+  FNote := AValue;
+end;
+
+function TNullablePerson.GetBirthday: TdNullableDate;
+begin
+  if FBirthday = nil then
+    FBirthday := TdNullableDate.Create;
+  Result := FBirthday;
+end;
+
+procedure TNullablePerson.SetBirthday(AValue: TdNullableDate);
+begin
+  FBirthday.Free;
+  FBirthday := AValue;
+end;
+
+function TNullablePerson.GetLoggedAt: TdNullableDateTime;
+begin
+  if FLoggedAt = nil then
+    FLoggedAt := TdNullableDateTime.Create;
+  Result := FLoggedAt;
+end;
+
+procedure TNullablePerson.SetLoggedAt(AValue: TdNullableDateTime);
+begin
+  FLoggedAt.Free;
+  FLoggedAt := AValue;
+end;
+
+destructor TNullablePerson.Destroy;
+begin
+  FreeAndNil(FAmount);
+  FreeAndNil(FNote);
+  FreeAndNil(FBirthday);
+  FreeAndNil(FLoggedAt);
+  inherited Destroy;
+end;
+
+{ TTestNullable }
+
+procedure TTestNullable.SetUp;
+begin
+  FCon := nil;
+end;
+
+procedure TTestNullable.TearDown;
+begin
+  if FCon <> nil then
+  begin
+    FCon.Disconnect;
+    FCon.Free;
+    FCon := nil;
+  end;
+end;
+
+procedure TTestNullable.CreatePersonTable;
+var
+  Q: TdSQLdbQuery;
+begin
+  FCon := TdSQLdbConnector.Create(nil);
+  FCon.Driver := 'sqlite3';
+  FCon.Database := ':memory:';
+  FCon.Connect;
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table nullableperson (id integer primary key autoincrement, ' +
+      'name varchar(100), amount integer, note varchar(100), ' +
+      'birthday date, loggedat timestamp)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  // SQLdb auto-starts the transaction on Execute; close it so that every
+  // test starts with no active transaction.
+  if FCon.InTransaction then
+    FCon.Commit;
+end;
+
+function TTestNullable.RawAmountIsNull(AId: Int64): Boolean;
+var
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text := 'select amount from nullableperson where id = :id';
+    Q.Params.ParamByName('id').AsLargeInt := AId;
+    Q.Open;
+    Result := Q.Fields[0].IsNull;
+    Q.Close;
+  finally
+    Q.Free;
+  end;
+end;
+
+function TTestNullable.RawColumnIsNull(AId: Int64; const AColumn: string): Boolean;
+var
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    // the column name is a fixed test string, never user input
+    Q.SQL.Text := 'select ' + AColumn + ' from nullableperson where id = :id';
+    Q.Params.ParamByName('id').AsLargeInt := AId;
+    Q.Open;
+    Result := Q.Fields[0].IsNull;
+    Q.Close;
+  finally
+    Q.Free;
+  end;
+end;
+
+{ wrapper semantics }
+
+procedure TTestNullable.TestWrapperBareCreateHasNoValue;
+var
+  W: TdNullableInt;
+begin
+  W := TdNullableInt.Create;
+  try
+    AssertFalse('a bare wrapper has no value', W.HasValue);
+    AssertEquals(0, W.Value);
+  finally
+    W.Free;
+  end;
+end;
+
+procedure TTestNullable.TestValueAssignmentMarksHasValue;
+var
+  W: TdNullableInt;
+begin
+  W := TdNullableInt.Create;
+  try
+    W.Value := 42;
+    AssertTrue('assigning Value marks the wrapper', W.HasValue);
+    AssertEquals(42, W.Value);
+  finally
+    W.Free;
+  end;
+end;
+
+procedure TTestNullable.TestValueConstructorMarksHasValue;
+var
+  W: TdNullableInt;
+begin
+  W := TdNullableInt.Create(7);
+  try
+    AssertTrue(W.HasValue);
+    AssertEquals(7, W.Value);
+  finally
+    W.Free;
+  end;
+end;
+
+procedure TTestNullable.TestClearDropsValueAndZeroes;
+var
+  W: TdNullableInt;
+  S: TdNullableStr;
+  D: TdNullableDate;
+begin
+  W := TdNullableInt.Create(42);
+  try
+    W.Clear;
+    AssertFalse(W.HasValue);
+    AssertEquals('Clear zeroes the stored value', 0, W.Value);
+  finally
+    W.Free;
+  end;
+  S := TdNullableStr.Create('x');
+  try
+    S.Clear;
+    AssertFalse(S.HasValue);
+    AssertEquals('', S.Value);
+  finally
+    S.Free;
+  end;
+  D := TdNullableDate.Create(EncodeDate(2026, 1, 2));
+  try
+    D.Clear;
+    AssertFalse(D.HasValue);
+    AssertEquals(0.0, D.Value);
+  finally
+    D.Free;
+  end;
+end;
+
+procedure TTestNullable.TestSetterTakesOwnership;
+var
+  P: TNullablePerson;
+begin
+  P := TNullablePerson.Create;
+  try
+    P.Amount.Value := 1;
+    // the setter frees the previous wrapper and adopts the new one: the
+    // assignment must not leak (heaptrc run) nor lose the new value
+    P.Amount := TdNullableInt.Create(5);
+    AssertTrue(P.Amount.HasValue);
+    AssertEquals(5, P.Amount.Value);
+  finally
+    P.Free;
+  end;
+end;
+
+{ dUtils mapping, unit level }
+
+procedure TTestNullable.TestSetParamsZeroStaysZero;
+var
+  P: TNullablePerson;
+  Params: TParams;
+begin
+  // the acceptance case: Amount = 0 must travel as a real 0 even with
+  // Nulls=True - the nullable branch never applies the sentinel clearing
+  P := TNullablePerson.Create;
+  Params := TParams.Create(nil);
+  try
+    P.Amount.Value := 0;
+    Params.CreateParam(ftInteger, 'amount', ptInput);
+    dSetParams(P, Params, True, False);
+    AssertFalse('0 must not be cleared to NULL', Params.ParamByName('amount').IsNull);
+    AssertEquals(0, Params.ParamByName('amount').AsInteger);
+  finally
+    Params.Free;
+    P.Free;
+  end;
+end;
+
+procedure TTestNullable.TestSetParamsNoValueClearsParam;
+var
+  P: TNullablePerson;
+  Params: TParams;
+begin
+  P := TNullablePerson.Create;
+  Params := TParams.Create(nil);
+  try
+    Params.CreateParam(ftInteger, 'amount', ptInput);
+    // HasValue=False -> NULL, also with Nulls=False (the wrappers always
+    // express NULL explicitly)
+    dSetParams(P, Params, False, False);
+    AssertTrue(Params.ParamByName('amount').IsNull);
+  finally
+    Params.Free;
+    P.Free;
+  end;
+end;
+
+procedure TTestNullable.TestSetParamsStrAndDate;
+var
+  P: TNullablePerson;
+  Params: TParams;
+begin
+  P := TNullablePerson.Create;
+  Params := TParams.Create(nil);
+  try
+    P.Note.Value := 'hello';
+    P.Birthday.Value := EncodeDate(2026, 1, 2);
+    Params.CreateParam(ftString, 'note', ptInput);
+    Params.CreateParam(ftDate, 'birthday', ptInput);
+    dSetParams(P, Params, True, False);
+    AssertFalse(Params.ParamByName('note').IsNull);
+    AssertEquals('hello', Params.ParamByName('note').AsString);
+    AssertFalse(Params.ParamByName('birthday').IsNull);
+    AssertEquals(EncodeDate(2026, 1, 2), Params.ParamByName('birthday').AsDate);
+  finally
+    Params.Free;
+    P.Free;
+  end;
+end;
+
+procedure TTestNullable.TestGetParamsFillsWrappers;
+var
+  P: TNullablePerson;
+  Params: TParams;
+begin
+  P := TNullablePerson.Create;
+  Params := TParams.Create(nil);
+  try
+    Params.CreateParam(ftInteger, 'amount', ptInput).AsInteger := 42;
+    Params.CreateParam(ftString, 'note', ptInput).AsString := 'hello';
+    dGetParams(P, Params, True, False);
+    AssertTrue(P.Amount.HasValue);
+    AssertEquals(42, P.Amount.Value);
+    AssertTrue(P.Note.HasValue);
+    AssertEquals('hello', P.Note.Value);
+  finally
+    Params.Free;
+    P.Free;
+  end;
+end;
+
+procedure TTestNullable.TestGetParamsNullClearsWrapper;
+var
+  P: TNullablePerson;
+  Params: TParams;
+begin
+  P := TNullablePerson.Create;
+  Params := TParams.Create(nil);
+  try
+    P.Amount.Value := 1; // a stale value the NULL must drop
+    Params.CreateParam(ftInteger, 'amount', ptInput);
+    Params.ParamByName('amount').Clear;
+    dGetParams(P, Params, True, False);
+    AssertFalse('a NULL param must drop the wrapper value', P.Amount.HasValue);
+    AssertEquals('a NULL param zeroes the wrapper value', 0, P.Amount.Value);
+  finally
+    Params.Free;
+    P.Free;
+  end;
+end;
+
+procedure TTestNullable.TestSetFieldsAndReadBack;
+var
+  P: TNullablePerson;
+  DS: TBufDataset;
+begin
+  P := TNullablePerson.Create;
+  DS := TBufDataset.Create(nil);
+  try
+    DS.FieldDefs.Add('amount', ftInteger);
+    DS.FieldDefs.Add('note', ftString, 100);
+    DS.FieldDefs.Add('loggedat', ftDateTime);
+    DS.CreateDataset;
+    DS.Open;
+    DS.Append;
+    P.Amount.Value := 5;
+    P.Note.Value := 'kept';
+    P.LoggedAt.Value := EncodeDate(2026, 3, 4) + EncodeTime(10, 0, 0, 0);
+    dSetFields(P, DS.Fields, True, False);
+    DS.Post;
+    AssertFalse('5 must not be sentinel-cleared', DS.FieldByName('amount').IsNull);
+    AssertEquals(5, DS.FieldByName('amount').AsInteger);
+    AssertEquals('kept', DS.FieldByName('note').AsString);
+    AssertEquals(EncodeDate(2026, 3, 4) + EncodeTime(10, 0, 0, 0),
+      DS.FieldByName('loggedat').AsDateTime);
+  finally
+    DS.Free;
+    P.Free;
+  end;
+end;
+
+procedure TTestNullable.TestGetFieldsFillsWrappers;
+var
+  P: TNullablePerson;
+  DS: TBufDataset;
+begin
+  P := TNullablePerson.Create;
+  DS := TBufDataset.Create(nil);
+  try
+    DS.FieldDefs.Add('amount', ftInteger);
+    DS.FieldDefs.Add('note', ftString, 100);
+    DS.CreateDataset;
+    DS.Open;
+    DS.Append;
+    DS.FieldByName('amount').AsInteger := 9;
+    DS.FieldByName('note').Clear; // NULL column
+    DS.Post;
+    DS.First;
+    dGetFields(P, DS.Fields, True, False);
+    AssertTrue(P.Amount.HasValue);
+    AssertEquals(9, P.Amount.Value);
+    AssertFalse('a NULL column must drop the wrapper value', P.Note.HasValue);
+    AssertEquals('', P.Note.Value);
+  finally
+    DS.Free;
+    P.Free;
+  end;
+end;
+
+{ end-to-end on SQLite }
+
+procedure TTestNullable.TestAddZeroStoredAsZero;
+var
+  Opf: TNullablePersonOpf;
+begin
+  CreatePersonTable;
+  Opf := TNullablePersonOpf.Create(FCon, 'nullableperson');
+  try
+    Opf.Entity.Name := 'Zero';
+    Opf.Entity.Amount.Value := 0; // 0, not NULL
+    Opf.Add;
+    AssertFalse('the zero amount must be stored as 0',
+      RawAmountIsNull(Opf.Entity.Id));
+    AssertTrue(Opf.Get);
+    AssertTrue('reading 0 back keeps HasValue', Opf.Entity.Amount.HasValue);
+    AssertEquals(0, Opf.Entity.Amount.Value);
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestNullable.TestAddNullStoredAsNull;
+var
+  Opf: TNullablePersonOpf;
+begin
+  CreatePersonTable;
+  Opf := TNullablePersonOpf.Create(FCon, 'nullableperson');
+  try
+    Opf.Entity.Name := 'Null';
+    Opf.Entity.Amount.Clear;
+    Opf.Add;
+    AssertTrue('the cleared wrapper must be stored as NULL',
+      RawAmountIsNull(Opf.Entity.Id));
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestNullable.TestNullRoundtripThroughGet;
+var
+  Opf: TNullablePersonOpf;
+  Id: Int64;
+begin
+  CreatePersonTable;
+  Opf := TNullablePersonOpf.Create(FCon, 'nullableperson');
+  try
+    Opf.Entity.Name := 'Mixed';
+    Opf.Entity.Amount.Clear;          // NULL
+    Opf.Entity.Note.Value := 'note';  // real string
+    Opf.Entity.Birthday.Value := EncodeDate(1990, 12, 31);
+    Opf.Entity.LoggedAt.Clear;        // NULL
+    Opf.Add;
+    Id := Opf.Entity.Id;
+
+    AssertTrue(RawColumnIsNull(Id, 'amount'));
+    AssertTrue(RawColumnIsNull(Id, 'loggedat'));
+    AssertFalse(RawColumnIsNull(Id, 'note'));
+
+    Opf.Entity.Id := Id;
+    AssertTrue(Opf.Get);
+    AssertFalse(Opf.Entity.Amount.HasValue);
+    AssertEquals(0, Opf.Entity.Amount.Value);
+    AssertTrue(Opf.Entity.Note.HasValue);
+    AssertEquals('note', Opf.Entity.Note.Value);
+    AssertTrue(Opf.Entity.Birthday.HasValue);
+    AssertEquals(EncodeDate(1990, 12, 31), Opf.Entity.Birthday.Value);
+    AssertFalse(Opf.Entity.LoggedAt.HasValue);
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestNullable.TestModifyWritesNull;
+var
+  Opf: TNullablePersonOpf;
+  Id: Int64;
+begin
+  CreatePersonTable;
+  Opf := TNullablePersonOpf.Create(FCon, 'nullableperson');
+  try
+    Opf.Entity.Name := 'Modified';
+    Opf.Entity.Amount.Value := 10;
+    Opf.Add;
+    Id := Opf.Entity.Id;
+
+    Opf.Entity.Id := Id;
+    AssertTrue(Opf.Get);
+    Opf.Entity.Amount.Clear;
+    Opf.Modify;
+    AssertTrue('Modify must write the cleared wrapper as NULL',
+      RawAmountIsNull(Id));
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestNullable.TestCriteriaIsNullFindsNullRow;
+var
+  Opf: TNullablePersonOpf;
+  Pers: TNullablePersonOpf.TEntities;
+  Crit: TdCriteria;
+begin
+  CreatePersonTable;
+  Opf := TNullablePersonOpf.Create(FCon, 'nullableperson');
+  Pers := TNullablePersonOpf.TEntities.Create;
+  Crit := TdCriteria.Create;
+  try
+    Opf.Entity.Name := 'A';
+    Opf.Entity.Amount.Value := 0;
+    Opf.Add;
+    Opf.Entity.Name := 'B';
+    Opf.Entity.Amount.Clear;
+    Opf.Add;
+
+    Crit.IsNull('amount');
+    AssertTrue(Opf.List(Pers, Crit));
+    AssertEquals('only the NULL row matches IsNull', 1, Pers.Count);
+    AssertEquals('B', Pers[0].Name);
+  finally
+    Crit.Free;
+    Pers.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestNullable.TestListFillsWrappersPerRow;
+var
+  Opf: TNullablePersonOpf;
+  Pers: TNullablePersonOpf.TEntities;
+begin
+  CreatePersonTable;
+  Opf := TNullablePersonOpf.Create(FCon, 'nullableperson');
+  Pers := TNullablePersonOpf.TEntities.Create;
+  try
+    Opf.Entity.Name := 'One';
+    Opf.Entity.Amount.Value := 1;
+    Opf.Add;
+    Opf.Entity.Name := 'Two';
+    Opf.Entity.Amount.Clear;
+    Opf.Add;
+
+    AssertTrue(Opf.List(Pers));
+    AssertEquals(2, Pers.Count);
+    AssertTrue(Pers[0].Amount.HasValue);
+    AssertEquals(1, Pers[0].Amount.Value);
+    AssertFalse(Pers[1].Amount.HasValue);
+    AssertTrue('the rows carry their names', Pers[0].Name = 'One');
+  finally
+    Pers.Free;
+    Opf.Free;
+  end;
+end;
+
+initialization
+  RegisterTest(TTestNullable);
+end.
