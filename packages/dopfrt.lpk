@@ -22,7 +22,7 @@
     <Description Value="Object Persistence Framework"/>
     <License Value="See the file LICENSE, included in this distribution, for details about the copyright."/>
     <Version Major="3" Minor="3"/>
-    <Files Count="9">
+    <Files Count="10">
       <Item1>
         <Filename Value="..\core\dclasses.pas"/>
         <UnitName Value="dClasses"/>
@@ -59,6 +59,10 @@
         <Filename Value="..\core\dopfsession.pas"/>
         <UnitName Value="dOpfSession"/>
       </Item9>
+      <Item10>
+        <Filename Value="..\core\dnullable.pas"/>
+        <UnitName Value="dNullable"/>
+      </Item10>
     </Files>
     <CompatibilityMode Value="True"/>
     <RequiredPkgs Count="1">
