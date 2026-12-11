@@ -378,8 +378,10 @@ Notes:
   same way when its `Value` kind is one of the supported ones (Integer,
   Int64, Boolean, Double/string and the date/time family). A wrapper
   with an unmapped inner kind is skipped by the mapping in both
-  directions: writes send no value for it (the column keeps its default,
-  a fresh parameter travels as NULL) and reads never touch the wrapper.
+  directions, nil wrapper or not (the declared property type decides
+  when the instance does not exist yet): writes send no value for it
+  (the column keeps its default, a fresh parameter travels as NULL) and
+  reads never touch the wrapper.
 
 ### The `Nulls` switch is deprecated
 

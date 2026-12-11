@@ -84,10 +84,22 @@ type
     property Fruit: TNullableFruit read GetFruit write FFruit;
   end;
 
-  { TNakedBox - a nullable property without a lazy getter: the backing
-    field stays nil until the code assigns a wrapper (the write path must
-    clear the target for a nil wrapper instead of skipping it). }
-  TNakedBox = class(TObject)
+  { TNakedIntBox - a nullable property without a lazy getter: the backing
+    field stays nil until the code assigns a wrapper. TNullableInt is a
+    mapped kind, so a nil wrapper writes NULL (the write path must clear
+    the target instead of skipping it). }
+  TNakedIntBox = class(TObject)
+  private
+    FAmount: TdNullableInt;
+  public
+    destructor Destroy; override;
+  published
+    property Amount: TdNullableInt read FAmount write FAmount;
+  end;
+
+  { TNakedFruitBox - a nil wrapper of an UNMAPPED kind (tkEnumeration):
+    the write path must leave the property unmapped, nil wrapper or not. }
+  TNakedFruitBox = class(TObject)
   private
     FFruit: TNullableFruit;
   public
@@ -129,6 +141,8 @@ type
     procedure TestUnsupportedKindStaysUntouched;
     // a nil wrapper writes NULL, not "skip" (Codex finding, round 2)
     procedure TestNilWrapperWritesNull;
+    // a nil wrapper of an unmapped kind stays unmapped (round 3)
+    procedure TestNilUnmappedWrapperStaysUnmapped;
     // end-to-end on SQLite
     procedure TestAddZeroStoredAsZero;
     procedure TestAddNullStoredAsNull;
@@ -248,7 +262,13 @@ begin
   inherited Destroy;
 end;
 
-destructor TNakedBox.Destroy;
+destructor TNakedIntBox.Destroy;
+begin
+  FreeAndNil(FAmount);
+  inherited Destroy;
+end;
+
+destructor TNakedFruitBox.Destroy;
 begin
   FreeAndNil(FFruit);
   inherited Destroy;
@@ -695,33 +715,71 @@ end;
 
 procedure TTestNullable.TestNilWrapperWritesNull;
 var
-  Box: TNakedBox;
+  Box: TNakedIntBox;
   Params: TParams;
   DS: TMemDataset;
 begin
-  Box := TNakedBox.Create;
+  Box := TNakedIntBox.Create;
   Params := TParams.Create(nil);
   DS := TMemDataset.Create(nil);
   try
-    AssertNull('the naked box starts without a wrapper', Box.Fruit);
+    AssertNull('the naked box starts without a wrapper', Box.Amount);
 
     // params path: a reused parameter list must not keep a stale value
-    Params.CreateParam(ftInteger, 'fruit', ptInput).AsInteger := 7;
+    Params.CreateParam(ftInteger, 'amount', ptInput).AsInteger := 7;
     dSetParams(Box, Params, True, False);
     AssertTrue('a nil wrapper must clear the param',
-      Params.ParamByName('fruit').IsNull);
+      Params.ParamByName('amount').IsNull);
 
     // dataset path: a populated row must not keep a stale value either
-    DS.FieldDefs.Add('fruit', ftInteger);
+    DS.FieldDefs.Add('amount', ftInteger);
     DS.Open;
     DS.Append;
-    DS.FieldByName('fruit').AsInteger := 9;
+    DS.FieldByName('amount').AsInteger := 9;
     dSetFields(Box, DS.Fields, True, False);
     DS.Post;
     AssertTrue('a nil wrapper must clear the field',
-      DS.FieldByName('fruit').IsNull);
+      DS.FieldByName('amount').IsNull);
 
     // the read never creates a wrapper
+    DS.First;
+    dGetFields(Box, DS.Fields, True, False);
+    AssertNull('a read must not create the wrapper', Box.Amount);
+  finally
+    DS.Free;
+    Params.Free;
+    Box.Free;
+  end;
+end;
+
+procedure TTestNullable.TestNilUnmappedWrapperStaysUnmapped;
+var
+  Box: TNakedFruitBox;
+  Params: TParams;
+  DS: TMemDataset;
+begin
+  // the declared Fruit kind (tkEnumeration) is unmapped: the nil wrapper
+  // must behave like the assigned one - skipped, not NULL
+  Box := TNakedFruitBox.Create;
+  Params := TParams.Create(nil);
+  DS := TMemDataset.Create(nil);
+  try
+    AssertNull('the naked fruit box starts without a wrapper', Box.Fruit);
+
+    Params.CreateParam(ftString, 'fruit', ptInput).AsString := 'preset';
+    dSetParams(Box, Params, True, False);
+    AssertEquals('a nil unmapped wrapper must not clear the param',
+      'preset', Params.ParamByName('fruit').AsString);
+
+    DS.FieldDefs.Add('fruit', ftString, 50);
+    DS.Open;
+    DS.Append;
+    DS.FieldByName('fruit').AsString := 'preset2';
+    dSetFields(Box, DS.Fields, True, False);
+    DS.Post;
+    AssertEquals('a nil unmapped wrapper must not clear the field',
+      'preset2', DS.FieldByName('fruit').AsString);
+
     DS.First;
     dGetFields(Box, DS.Fields, True, False);
     AssertNull('a read must not create the wrapper', Box.Fruit);

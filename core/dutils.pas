@@ -115,6 +115,19 @@ begin
   end;
 end;
 
+function DeclaredNullableKindSupported(PI: PPropInfo): Boolean;
+var
+  C: TClass;
+  VI: PPropInfo;
+begin
+  // the wrapper instance can be nil: the declared property type still
+  // tells whether this nullable is mapped at all, so one property does
+  // not behave differently for being untouched
+  C := GetTypeData(PI^.PropType)^.ClassType;
+  VI := GetPropInfo(PTypeInfo(C.ClassInfo), 'Value');
+  Result := Assigned(VI) and NullableKindSupported(VI);
+end;
+
 function GetNullableWrapper(AObject: TObject; PI: PPropInfo): TObject;
 begin
   // the entity's wrapper getter may create the instance on first access
@@ -221,7 +234,9 @@ begin
     VI := GetPropInfo(W, 'Value');
     if Assigned(VI) and (not NullableKindSupported(VI)) then
       Exit; // unmapped inner kind: leave the property unmapped
-  end;
+  end
+  else if not DeclaredNullableKindSupported(PI) then
+    Exit; // a nil wrapper of an unmapped kind stays unmapped too
   if (not Assigned(W)) or (not Assigned(VI)) or
     (GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0) then
   begin
@@ -267,7 +282,9 @@ begin
     VI := GetPropInfo(W, 'Value');
     if Assigned(VI) and (not NullableKindSupported(VI)) then
       Exit; // unmapped inner kind: leave the property unmapped
-  end;
+  end
+  else if not DeclaredNullableKindSupported(PI) then
+    Exit; // a nil wrapper of an unmapped kind stays unmapped too
   if (not Assigned(W)) or (not Assigned(VI)) or
     (GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0) then
   begin
