@@ -376,8 +376,10 @@ Notes:
 - The detection is `InheritsFrom(TdNullableValue)`: a custom
   `specialize TdNullable<T>` subclass that re-publishes `Value` maps the
   same way when its `Value` kind is one of the supported ones (Integer,
-  Int64, Boolean, Double/string and the date/time family). Unmapped
-  inner kinds stay untouched.
+  Int64, Boolean, Double/string and the date/time family). A wrapper
+  with an unmapped inner kind is skipped by the mapping in both
+  directions: writes send no value for it (the column keeps its default,
+  a fresh parameter travels as NULL) and reads never touch the wrapper.
 
 ### The `Nulls` switch is deprecated
 

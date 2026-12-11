@@ -103,6 +103,18 @@ begin
   SetOrdProp(AWrapper, GetPropInfo(AWrapper, 'HasValue'), 0);
 end;
 
+function NullableKindSupported(VI: PPropInfo): Boolean;
+begin
+  // the kinds the published specializations produce; anything else (a
+  // custom enumeration wrapper, say) stays unmapped in both directions
+  case VI^.PropType^.Kind of
+    tkAString, tkChar, tkInteger, tkInt64, tkQWord, tkBool, tkFloat:
+      Result := True;
+  else
+    Result := False;
+  end;
+end;
+
 function GetNullableWrapper(AObject: TObject; PI: PPropInfo): TObject;
 begin
   // the entity's wrapper getter may create the instance on first access
@@ -114,7 +126,6 @@ function GetNullableField(AObject: TObject; PI: PPropInfo; AField: TField;
 var
   W: TObject;
   VI: PPropInfo;
-  Filled: Boolean;
 begin
   Result := IsNullableProp(PI);
   if not Result then
@@ -122,15 +133,14 @@ begin
   W := GetNullableWrapper(AObject, PI);
   if not Assigned(W) then
     Exit;
+  VI := GetPropInfo(W, 'Value');
+  if (not Assigned(VI)) or (not NullableKindSupported(VI)) then
+    Exit; // unmapped inner kind: leave the wrapper untouched
   if AField.IsNull then
   begin
     NullableClearWrapper(W);
     Exit;
   end;
-  VI := GetPropInfo(W, 'Value');
-  if not Assigned(VI) then
-    Exit;
-  Filled := True;
   case VI^.PropType^.Kind of
     tkAString:
       if AUseUtf8 then
@@ -149,11 +159,8 @@ begin
       else
         SetFloatProp(W, VI, AField.AsFloat);
       end;
-  else
-    Filled := False;
   end;
-  if Filled then
-    SetOrdProp(W, GetPropInfo(W, 'HasValue'), 1);
+  SetOrdProp(W, GetPropInfo(W, 'HasValue'), 1);
 end;
 
 function GetNullableParam(AObject: TObject; PI: PPropInfo; AParam: TParam;
@@ -161,7 +168,6 @@ function GetNullableParam(AObject: TObject; PI: PPropInfo; AParam: TParam;
 var
   W: TObject;
   VI: PPropInfo;
-  Filled: Boolean;
 begin
   Result := IsNullableProp(PI);
   if not Result then
@@ -169,15 +175,14 @@ begin
   W := GetNullableWrapper(AObject, PI);
   if not Assigned(W) then
     Exit;
+  VI := GetPropInfo(W, 'Value');
+  if (not Assigned(VI)) or (not NullableKindSupported(VI)) then
+    Exit; // unmapped inner kind: leave the wrapper untouched
   if AParam.IsNull then
   begin
     NullableClearWrapper(W);
     Exit;
   end;
-  VI := GetPropInfo(W, 'Value');
-  if not Assigned(VI) then
-    Exit;
-  Filled := True;
   case VI^.PropType^.Kind of
     tkAString:
       if AUseUtf8 then
@@ -196,11 +201,8 @@ begin
       else
         SetFloatProp(W, VI, AParam.AsFloat);
       end;
-  else
-    Filled := False;
   end;
-  if Filled then
-    SetOrdProp(W, GetPropInfo(W, 'HasValue'), 1);
+  SetOrdProp(W, GetPropInfo(W, 'HasValue'), 1);
 end;
 
 function SetNullableField(AObject: TObject; PI: PPropInfo; AField: TField;
@@ -213,15 +215,13 @@ begin
   if not Result then
     Exit;
   W := GetNullableWrapper(AObject, PI);
-  if (not Assigned(W)) or (GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0) then
-  begin
-    AField.Clear;
+  if not Assigned(W) then
     Exit;
-  end;
   VI := GetPropInfo(W, 'Value');
-  if not Assigned(VI) then
+  if (not Assigned(VI)) or (not NullableKindSupported(VI)) then
+    Exit; // unmapped inner kind: leave the property unmapped
+  if GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0 then
   begin
-    // a wrapper without a published Value has nothing to send
     AField.Clear;
     Exit;
   end;
@@ -243,8 +243,6 @@ begin
       else
         AField.AsFloat := GetFloatProp(W, VI);
       end;
-  else
-    AField.Clear;
   end;
 end;
 
@@ -258,15 +256,13 @@ begin
   if not Result then
     Exit;
   W := GetNullableWrapper(AObject, PI);
-  if (not Assigned(W)) or (GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0) then
-  begin
-    AParam.Clear;
+  if not Assigned(W) then
     Exit;
-  end;
   VI := GetPropInfo(W, 'Value');
-  if not Assigned(VI) then
+  if (not Assigned(VI)) or (not NullableKindSupported(VI)) then
+    Exit; // unmapped inner kind: leave the property unmapped
+  if GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0 then
   begin
-    // a wrapper without a published Value has nothing to send
     AParam.Clear;
     Exit;
   end;
@@ -288,18 +284,42 @@ begin
       else
         AParam.AsFloat := GetFloatProp(W, VI);
       end;
-  else
-    AParam.Clear;
   end;
 end;
 
 function GetKeyPropValue(AObject: TObject; const APropName: string): string;
 var
   PropInfo: PPropInfo;
+  W: TObject;
+  VI: PPropInfo;
 begin
   PropInfo := GetPropInfo(AObject, APropName);
   if PropInfo = nil then
     Exit(EmptyStr);
+
+  // a nullable wrapper key: unwrap the published Value; an unset wrapper
+  // is no key, so the relation loaders skip the owner like with an empty
+  // scalar key
+  if IsNullableProp(PropInfo) then
+  begin
+    W := GetNullableWrapper(AObject, PropInfo);
+    if not Assigned(W) then
+      Exit(EmptyStr);
+    if GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0 then
+      Exit(EmptyStr);
+    VI := GetPropInfo(W, 'Value');
+    if not Assigned(VI) then
+      Exit(EmptyStr);
+    case VI^.PropType^.Kind of
+      tkInteger, tkInt64, tkQWord:
+        Result := IntToStr(GetInt64Prop(W, VI));
+      tkString, tkLString, tkAString, tkWString, tkUString:
+        Result := GetStrProp(W, VI);
+    else
+      Result := EmptyStr;
+    end;
+    Exit;
+  end;
 
   case PropInfo^.PropType^.Kind of
     tkInteger, tkInt64, tkQWord:
@@ -318,12 +338,32 @@ procedure SetKeyPropValue(AObject: TObject; const APropName: string;
   const AValue: Int64);
 var
   PropInfo: PPropInfo;
+  W: TObject;
+  VI: PPropInfo;
 begin
   // symmetric to GetKeyPropValue: integer keys only, string/UUID keys
   // are managed by the caller
   PropInfo := GetPropInfo(AObject, APropName);
   if PropInfo = nil then
     Exit;
+
+  // a nullable wrapper key: write through the published Value property,
+  // which marks the wrapper (HasValue := True) like an assignment does
+  if IsNullableProp(PropInfo) then
+  begin
+    W := GetNullableWrapper(AObject, PropInfo);
+    if not Assigned(W) then
+      Exit;
+    VI := GetPropInfo(W, 'Value');
+    if not Assigned(VI) then
+      Exit;
+    case VI^.PropType^.Kind of
+      tkInteger, tkInt64, tkQWord:
+        SetInt64Prop(W, VI, AValue);
+    end;
+    Exit;
+  end;
+
   case PropInfo^.PropType^.Kind of
     tkInteger, tkInt64, tkQWord:
       SetInt64Prop(AObject, PropInfo, AValue);

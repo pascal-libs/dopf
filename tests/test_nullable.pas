@@ -5,8 +5,8 @@ unit test_nullable;
 interface
 
 uses
-  fpcunit, testregistry, dNullable, dOpf, dSQLdbBroker, sqlite3conn,
-  sqldb, DB, Classes, SysUtils;
+  fpcunit, testregistry, dNullable, dOpf, dOpfRelations, dSQLdbBroker,
+  sqlite3conn, sqldb, DB, Classes, SysUtils;
 
 type
   { TNullablePerson - the nullable fixture. Each wrapper lives behind a
@@ -41,10 +41,54 @@ type
 
   TNullablePersonOpf = specialize TdGSQLdbEntityOpf<TNullablePerson>;
 
+  { TNullableOrder - a relational fixture whose local key for BelongsTo is
+    a nullable wrapper: the relation must load through it (Codex finding:
+    GetKeyPropValue returned '' for tkClass keys, so LoadRelation and the
+    batch loader silently skipped the owner). }
+  TNullableOrder = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FTitle: string;
+    FPersonId: TdNullableInt;
+    function GetPersonId: TdNullableInt;
+    procedure SetPersonId(AValue: TdNullableInt);
+  public
+    destructor Destroy; override;
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Title: string read FTitle write FTitle;
+    property PersonId: TdNullableInt read GetPersonId write SetPersonId;
+  end;
+
+  TNullableOrderRelOpf = specialize TdGRelationalOpf<TdSQLdbConnector,
+    TdSQLdbQuery, TNullableOrder>;
+
+  { TNullableFruit - a custom wrapper whose inner Value kind
+    (tkEnumeration) is not mapped: the mapping must skip it in both
+    directions instead of writing NULL (Codex finding 2). }
+  TFruit = (frApple, frPear);
+
+  TNullableFruit = class(specialize TdNullable<TFruit>)
+  published
+    property Value;
+  end;
+
+  TFruitBox = class(TObject)
+  private
+    FFruit: TNullableFruit;
+    function GetFruit: TNullableFruit;
+  public
+    destructor Destroy; override;
+  published
+    property Fruit: TNullableFruit read GetFruit write FFruit;
+  end;
+
   TTestNullable = class(TTestCase)
   private
     FCon: TdSQLdbConnector;
     procedure CreatePersonTable;
+    procedure CreateOrderTable;
     function RawAmountIsNull(AId: Int64): Boolean;
     function RawColumnIsNull(AId: Int64; const AColumn: string): Boolean;
   public
@@ -65,6 +109,12 @@ type
     procedure TestGetParamsNullClearsWrapper;
     procedure TestSetFieldsAndReadBack;
     procedure TestGetFieldsFillsWrappers;
+    // key helpers through nullable wrappers (Codex finding 1)
+    procedure TestGetKeyPropValueUnwrapsWrapper;
+    procedure TestGetKeyPropValueEmptyWrapperIsEmpty;
+    procedure TestSetKeyPropValueMarksWrapper;
+    // unmapped inner kinds stay unmapped (Codex finding 2)
+    procedure TestUnsupportedKindStaysUntouched;
     // end-to-end on SQLite
     procedure TestAddZeroStoredAsZero;
     procedure TestAddNullStoredAsNull;
@@ -72,12 +122,14 @@ type
     procedure TestModifyWritesNull;
     procedure TestCriteriaIsNullFindsNullRow;
     procedure TestListFillsWrappersPerRow;
+    procedure TestBelongsToLoadsThroughNullableKey;
+    procedure TestBelongsToSkipsNullKey;
   end;
 
 implementation
 
 uses
-  dUtils, dSqlBuilder, bufdataset;
+  dUtils, dSqlBuilder, memds;
 
 { TNullablePerson }
 
@@ -142,6 +194,46 @@ begin
   inherited Destroy;
 end;
 
+{ TNullableOrder }
+
+procedure TNullableOrder.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // the local key of this BelongsTo is the nullable PersonId wrapper
+  BelongsTo('Person', TNullablePerson, 'nullableperson', 'id', 'PersonId');
+end;
+
+function TNullableOrder.GetPersonId: TdNullableInt;
+begin
+  if FPersonId = nil then
+    FPersonId := TdNullableInt.Create;
+  Result := FPersonId;
+end;
+
+procedure TNullableOrder.SetPersonId(AValue: TdNullableInt);
+begin
+  FPersonId.Free;
+  FPersonId := AValue;
+end;
+
+destructor TNullableOrder.Destroy;
+begin
+  FreeAndNil(FPersonId);
+  inherited Destroy;
+end;
+
+function TFruitBox.GetFruit: TNullableFruit;
+begin
+  if FFruit = nil then
+    FFruit := TNullableFruit.Create;
+  Result := FFruit;
+end;
+
+destructor TFruitBox.Destroy;
+begin
+  FreeAndNil(FFruit);
+  inherited Destroy;
+end;
+
 { TTestNullable }
 
 procedure TTestNullable.SetUp;
@@ -181,6 +273,21 @@ begin
   // test starts with no active transaction.
   if FCon.InTransaction then
     FCon.Commit;
+end;
+
+procedure TTestNullable.CreateOrderTable;
+var
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table nullableorder (id integer primary key autoincrement, ' +
+      'title varchar(100), personid integer)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
 end;
 
 function TTestNullable.RawAmountIsNull(AId: Int64): Boolean;
@@ -416,15 +523,14 @@ end;
 procedure TTestNullable.TestSetFieldsAndReadBack;
 var
   P: TNullablePerson;
-  DS: TBufDataset;
+  DS: TMemDataset;
 begin
   P := TNullablePerson.Create;
-  DS := TBufDataset.Create(nil);
+  DS := TMemDataset.Create(nil);
   try
     DS.FieldDefs.Add('amount', ftInteger);
     DS.FieldDefs.Add('note', ftString, 100);
     DS.FieldDefs.Add('loggedat', ftDateTime);
-    DS.CreateDataset;
     DS.Open;
     DS.Append;
     P.Amount.Value := 5;
@@ -446,14 +552,13 @@ end;
 procedure TTestNullable.TestGetFieldsFillsWrappers;
 var
   P: TNullablePerson;
-  DS: TBufDataset;
+  DS: TMemDataset;
 begin
   P := TNullablePerson.Create;
-  DS := TBufDataset.Create(nil);
+  DS := TMemDataset.Create(nil);
   try
     DS.FieldDefs.Add('amount', ftInteger);
     DS.FieldDefs.Add('note', ftString, 100);
-    DS.CreateDataset;
     DS.Open;
     DS.Append;
     DS.FieldByName('amount').AsInteger := 9;
@@ -468,6 +573,101 @@ begin
   finally
     DS.Free;
     P.Free;
+  end;
+end;
+
+{ key helpers through nullable wrappers }
+
+procedure TTestNullable.TestGetKeyPropValueUnwrapsWrapper;
+var
+  O: TNullableOrder;
+begin
+  O := TNullableOrder.Create;
+  try
+    O.PersonId.Value := 5;
+    AssertEquals('a filled wrapper key unwraps to the value', '5',
+      GetKeyPropValue(O, 'PersonId'));
+  finally
+    O.Free;
+  end;
+end;
+
+procedure TTestNullable.TestGetKeyPropValueEmptyWrapperIsEmpty;
+var
+  O: TNullableOrder;
+begin
+  O := TNullableOrder.Create;
+  try
+    AssertEquals('an unset wrapper key reads as no key', '',
+      GetKeyPropValue(O, 'PersonId'));
+    O.PersonId.Value := 1;
+    O.PersonId.Clear;
+    AssertEquals('a cleared wrapper key reads as no key', '',
+      GetKeyPropValue(O, 'PersonId'));
+  finally
+    O.Free;
+  end;
+end;
+
+procedure TTestNullable.TestSetKeyPropValueMarksWrapper;
+var
+  O: TNullableOrder;
+begin
+  O := TNullableOrder.Create;
+  try
+    SetKeyPropValue(O, 'PersonId', 42);
+    AssertTrue('the generated key marks the wrapper', O.PersonId.HasValue);
+    AssertEquals(42, O.PersonId.Value);
+  finally
+    O.Free;
+  end;
+end;
+
+{ unmapped inner kinds stay unmapped }
+
+procedure TTestNullable.TestUnsupportedKindStaysUntouched;
+var
+  Box: TFruitBox;
+  Params: TParams;
+  DS: TMemDataset;
+begin
+  Box := TFruitBox.Create;
+  Params := TParams.Create(nil);
+  DS := TMemDataset.Create(nil);
+  try
+    Box.Fruit.Value := frPear; // HasValue=True, inner kind is tkEnumeration
+
+    // write side: an unmapped wrapper must not clear the target value
+    Params.CreateParam(ftString, 'fruit', ptInput).AsString := 'preset';
+    dSetParams(Box, Params, True, False);
+    AssertEquals('the unmapped wrapper must not clear the param',
+      'preset', Params.ParamByName('fruit').AsString);
+
+    DS.FieldDefs.Add('fruit', ftString, 50);
+    DS.Open;
+    DS.Append;
+    DS.FieldByName('fruit').AsString := 'preset2';
+    dSetFields(Box, DS.Fields, True, False);
+    DS.Post;
+    AssertEquals('the unmapped wrapper must not clear the field',
+      'preset2', DS.FieldByName('fruit').AsString);
+
+    // read side: neither a value param nor a NULL param touch the wrapper
+    Box.Fruit.Clear;
+    Params.ParamByName('fruit').AsString := 'value';
+    dGetParams(Box, Params, True, False);
+    AssertFalse('a read must not mark an unmapped wrapper',
+      Box.Fruit.HasValue);
+    Box.Fruit.Value := frApple;
+    Params.ParamByName('fruit').Clear;
+    dGetParams(Box, Params, True, False);
+    AssertTrue('a NULL read must leave an unmapped wrapper alone',
+      Box.Fruit.HasValue);
+    AssertEquals(Ord(frApple), Ord(Box.Fruit.Value));
+  finally
+    DS.Free;
+    Params.Free;
+    Box.Free;
   end;
 end;
 
@@ -622,6 +822,67 @@ begin
   finally
     Pers.Free;
     Opf.Free;
+  end;
+end;
+
+{ relations through nullable keys (Codex finding 1, end-to-end) }
+
+procedure TTestNullable.TestBelongsToLoadsThroughNullableKey;
+var
+  PersonOpf: TNullablePersonOpf;
+  OrderOpf: TNullableOrderRelOpf;
+  Order: TNullableOrder;
+  PersonId: Int64;
+begin
+  CreatePersonTable;
+  CreateOrderTable;
+  PersonOpf := TNullablePersonOpf.Create(FCon, 'nullableperson');
+  try
+    PersonOpf.Entity.Name := 'Waldir';
+    PersonOpf.Add;
+    PersonId := PersonOpf.Entity.Id;
+  finally
+    PersonOpf.Free;
+  end;
+  OrderOpf := TNullableOrderRelOpf.Create(FCon, 'nullableorder');
+  Order := TNullableOrder.Create;
+  try
+    Order.Title := 'First';
+    Order.PersonId.Value := PersonId;
+    OrderOpf.Add(Order);
+    OrderOpf.LoadRelation(Order, 'Person');
+    AssertTrue('the filled nullable key must load the relation',
+      Order.IsRelationLoaded('Person'));
+    AssertTrue('the BelongsTo target is the person',
+      Order.GetRelationValue('Person') is TNullablePerson);
+    AssertEquals('Waldir',
+      TNullablePerson(Order.GetRelationValue('Person')).Name);
+  finally
+    Order.Free;
+    OrderOpf.Free;
+  end;
+end;
+
+procedure TTestNullable.TestBelongsToSkipsNullKey;
+var
+  OrderOpf: TNullableOrderRelOpf;
+  Order: TNullableOrder;
+begin
+  CreatePersonTable;
+  CreateOrderTable;
+  OrderOpf := TNullableOrderRelOpf.Create(FCon, 'nullableorder');
+  Order := TNullableOrder.Create;
+  try
+    Order.Title := 'Orphan';
+    OrderOpf.Add(Order);
+    OrderOpf.LoadRelation(Order, 'Person');
+    AssertFalse('a NULL key must not load anything',
+      Order.IsRelationLoaded('Person'));
+    AssertNull('no target is stored for a NULL key',
+      Order.GetRelationValue('Person'));
+  finally
+    Order.Free;
+    OrderOpf.Free;
   end;
 end;
 
