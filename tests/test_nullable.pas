@@ -125,6 +125,7 @@ type
     procedure TestValueConstructorMarksHasValue;
     procedure TestClearDropsValueAndZeroes;
     procedure TestSetterTakesOwnership;
+    procedure TestSetterSelfAssignmentKeepsWrapper;
     // dUtils mapping, unit level
     procedure TestSetParamsZeroStaysZero;
     procedure TestSetParamsNoValueClearsParam;
@@ -170,6 +171,8 @@ end;
 
 procedure TNullablePerson.SetAmount(AValue: TdNullableInt);
 begin
+  if AValue = FAmount then
+    Exit; // self-assignment must not free the wrapper
   FAmount.Free;
   FAmount := AValue;
 end;
@@ -183,6 +186,8 @@ end;
 
 procedure TNullablePerson.SetNote(AValue: TdNullableStr);
 begin
+  if AValue = FNote then
+    Exit;
   FNote.Free;
   FNote := AValue;
 end;
@@ -196,6 +201,8 @@ end;
 
 procedure TNullablePerson.SetBirthday(AValue: TdNullableDate);
 begin
+  if AValue = FBirthday then
+    Exit;
   FBirthday.Free;
   FBirthday := AValue;
 end;
@@ -209,6 +216,8 @@ end;
 
 procedure TNullablePerson.SetLoggedAt(AValue: TdNullableDateTime);
 begin
+  if AValue = FLoggedAt then
+    Exit;
   FLoggedAt.Free;
   FLoggedAt := AValue;
 end;
@@ -239,6 +248,8 @@ end;
 
 procedure TNullableOrder.SetPersonId(AValue: TdNullableInt);
 begin
+  if AValue = FPersonId then
+    Exit;
   FPersonId.Free;
   FPersonId := AValue;
 end;
@@ -448,6 +459,24 @@ begin
     // assignment must not leak (heaptrc run) nor lose the new value
     P.Amount := TdNullableInt.Create(5);
     AssertTrue(P.Amount.HasValue);
+    AssertEquals(5, P.Amount.Value);
+  finally
+    P.Free;
+  end;
+end;
+
+procedure TTestNullable.TestSetterSelfAssignmentKeepsWrapper;
+var
+  P: TNullablePerson;
+begin
+  P := TNullablePerson.Create;
+  try
+    P.Amount.Value := 5;
+    // assigning the current wrapper back must not free it: an aliased
+    // setter would store a dangling pointer and free it again at destroy
+    P.Amount := P.Amount;
+    AssertTrue('the wrapper survives its own reassignment',
+      P.Amount.HasValue);
     AssertEquals(5, P.Amount.Value);
   finally
     P.Free;

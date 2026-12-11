@@ -339,6 +339,8 @@ end;
 
 procedure TPerson.SetAmount(AValue: TdNullableInt);
 begin
+  if AValue = FAmount then
+    Exit; // assigning the current wrapper back must not free it
   FAmount.Free; // the setter frees the wrapper it replaces
   FAmount := AValue;
 end;
