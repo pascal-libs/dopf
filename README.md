@@ -471,9 +471,73 @@ session dies:
   are not — the entity owns them, as the contract below says.
 
 Outside a session nothing changes: every OPF over a bare connection keeps
-the immediate, owning behavior described below. The unit of work that
-builds on the map (deferred writes, dirty-check `Flush`) is planned
-next.
+the immediate, owning behavior described below.
+
+### Deferred writes: Flush and Apply
+
+A session can also hold the writes back: set `Deferred := True` and its
+OPFs queue `Add`/`Modify`/`Remove` calls instead of running SQL right
+away (the default stays immediate — nothing changes until you opt in).
+The queue lives on the session next to the identity map, and `Flush`
+replays it: the queued inserts, then the dirty-checked entities (only
+those whose values differ from the snapshot taken at registration), then
+the deletes — whatever the calls happened in. The write events
+(`OnUpdating`/`OnUpdated`) and the identity-map maintenance fire at
+Flush, when the write really happens.
+
+```pascal
+Sess := TdSQLdbSession.Create(con);
+try
+  Sess.Deferred := True; // opt-in: from here on Add/Modify/Remove queue
+  Opf := TPersonOpf.Create(Sess);
+
+  Opf.Entity.Name := 'Waldir';
+  Opf.Add; // queued, no SQL yet
+
+  Pers := TPersonOpf.TEntities.Create;
+  try
+    Opf.List(Pers);              // loads are not deferred
+    Sess.Track(Pers[0]);         // dirty-check membership: snapshot NOW
+    Pers[0].Name := 'Changed';   // the flush writes exactly this delta
+    Sess.Flush;                  // INSERT + one UPDATE
+    Sess.Commit;                 // or Sess.Apply = Flush + Commit
+  finally
+    Pers.Free; // non-owning, the session keeps the instances
+  end;
+finally
+  Sess.Free; // unflushed work dies with the session
+end;
+```
+
+The rules, in detail:
+
+- **Register first, then edit.** `Sess.Track(entity)` (and a queued
+  `Update`) snapshots the entity's published values at registration;
+  what changes after that is the dirt `Flush` writes. An unchanged
+  entity produces no UPDATE at all — the dirty check compares values,
+  so re-reading an identical row never looks like a change, and NULL
+  (the nullable wrappers) is distinct from an empty value.
+- One entry per entity: a repeated `Track` adds nothing, an explicit
+  operation replaces a pending one, `Update` of a row this session has
+  not inserted yet stays an insert, and `Delete` of a still-unwritten
+  insert drops the entry entirely. A `Delete` of a loaded row queues a
+  normal DELETE.
+- The entity's class must have a session OPF **by registration time**
+  (`Sess.Track/Insert/Update/Delete` refuse otherwise); the deferred
+  `Opf.Add` path always has one — its own.
+- `Flush` runs no transaction management of its own: the transaction
+  model applies unchanged. In the compatibility mode the writes go into
+  the implicit transaction; under `StrictTransactions` the flush is
+  refused with the usual `EdQuery` until you call `StartTransaction` —
+  the queue stays intact for the retry. A failed statement aborts the
+  flush and the queue keeps what did not run yet.
+- `Apply` is `Flush` + `Commit`; flushing nothing with no transaction
+  active is an explicit `EdOpf`, not a silent no-op.
+- `Rollback` (and the session's death) clears the queue without writing.
+- Do not free an entity that is still queued: the entries reference the
+  instances until `Flush`/`Rollback`/the end of the session.
+- `SaveWithRelations` and `DeleteWithCascade` stay immediate even in
+  deferred mode — queue the entity-level operations instead.
 
 ### The ownership contract
 
