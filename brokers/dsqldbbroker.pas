@@ -844,6 +844,9 @@ begin
   // the session's identity map tracks every row this OPF loads, adds or
   // removes - one instance per row per session
   IdentityMap := ASession.IdentityMap;
+  // the session's work queue takes the deferred Add/Modify/Remove calls
+  // while the session is in deferred mode
+  WorkQueue := ASession.WorkQueue;
   ASession.AddOpf(T, Self);
 end;
 
@@ -856,6 +859,9 @@ begin
   // the session's identity map tracks every row this OPF loads, adds or
   // removes - one instance per row per session
   IdentityMap := ASession.IdentityMap;
+  // the session's work queue takes the deferred Add/Modify/Remove calls
+  // while the session is in deferred mode
+  WorkQueue := ASession.WorkQueue;
   ASession.AddOpf(T, Self);
 end;
 

@@ -61,6 +61,68 @@ type
     function TrackedCount(AClass: TClass): Integer;
   end;
 
+  { TdWorkKind - what a queued unit of work carries: the persistent
+    dirty-check membership (wkTrack, written at Flush when the values
+    differ from the snapshot) and the one-shot operations (wkInsert /
+    wkUpdate / wkDelete, executed at Flush and then demoted - insert and
+    update into a fresh wkTrack with a new snapshot, delete into nothing). }
+  TdWorkKind = (wkTrack, wkInsert, wkUpdate, wkDelete);
+
+  { TdWorkEntry - one queued unit of work: the entity instance (not owned
+    - the identity map owns every tracked instance, entries only refer to
+    them), its class (the session resolves the executing OPF by it at
+    Flush) and the values snapshot the dirty check compares against. The
+    flags carry the Add/Modify/Remove arguments captured at enqueue time. }
+  TdWorkEntry = class
+    Kind: TdWorkKind;
+    EntityClass: TClass;
+    Entity: TObject;
+    // published values at dirty-check registration ('' until the dirty
+    // check fills it in, see Flush); a delete entry keeps none
+    Snapshot: string;
+    IgnorePK: Boolean;    // the Add/Modify AIgnorePrimaryKeys flag
+    IgnoreProps: Boolean; // the Remove AIgnoreProperties flag
+  end;
+
+  { TdUnitOfWork - the session's deferred-write queue (IdOpfWorkQueue):
+    the write half of the unit of work, living next to the identity map.
+    One entry per entity instance: an explicit operation (insert / update
+    / delete) replaces a pending one, Track only fills a gap (it must not
+    cancel a queued write), and delete of a still-unwritten insert drops
+    the entry - the row never reached the database. Flush executes the
+    queue in phases, inserts before updates before deletes, and is given
+    the OPF resolver by the session (the entries name entity classes, the
+    session owns the cached OPFs). }
+  TdUnitOfWork = class(TdComponent, IdOpfWorkQueue)
+  private
+    FEntries: specialize TFPGObjectList<TdWorkEntry>; // owns the entries
+    FDeferred: Boolean;
+    // The entry of AEntity or nil; with ACreate the (tracked, empty
+    // snapshot) entry is added when no operation is queued for it yet
+    function EntryOf(AEntity: TObject; AClass: TClass;
+      ACreate: Boolean): TdWorkEntry;
+  public
+    constructor Create(AOwner: TComponent); override;
+    destructor Destroy; override;
+    function GetDeferred: Boolean;
+    procedure SetDeferred(AValue: Boolean);
+    procedure EnqueueTrack(AEntity: TObject; AClass: TClass);
+    procedure EnqueueInsert(AEntity: TObject; AClass: TClass;
+      AIgnorePK: Boolean);
+    procedure EnqueueUpdate(AEntity: TObject; AClass: TClass;
+      AIgnorePK: Boolean);
+    procedure EnqueueDelete(AEntity: TObject; AClass: TClass;
+      AIgnoreProps: Boolean);
+    // Drops every entry (session Rollback: the database work is undone,
+    // the queue must not replay it); the entity instances stay with the
+    // identity map
+    procedure Clear;
+    // How many entities are queued (tracked memberships included - tests,
+    // diagnostics)
+    function PendingCount: Integer;
+    property Deferred: Boolean read FDeferred write FDeferred;
+  end;
+
   { TdGSession - the unit of work: one owner of the OPF instances a piece
     of business code needs, plus the transaction scope they run in.
 
@@ -124,8 +186,21 @@ type
     // them). The OPFs receive it in their constructors, see the broker's
     // session OPF classes
     FIdentityMap: TdIdentityMap;
+    // The deferred-write queue: while Deferred is on, the session OPFs
+    // enqueue their Add/Modify/Remove calls here instead of running SQL,
+    // and Flush/Apply replay the queue (in phases, dirty-checked). The
+    // OPFs receive it in their constructors next to the identity map.
+    // Unflushed work is discarded when the session dies, like the writes
+    // of an uncommitted transaction
+    FWork: TdUnitOfWork;
     function IndexOfOpf(AClass: TClass): Integer;
     function GetConnection: TConnection;
+    // FPC converts object->interface in an assignment only, not in a
+    // property read specifier, so the queue leaves through this getter
+    function GetWorkQueue: IdOpfWorkQueue;
+    function GetDeferred: Boolean;
+    procedure SetDeferred(AValue: Boolean);
+    function GetPendingCount: Integer;
     // Removes the cache entry of Index and frees its OPF; the entry goes
     // out before the object dies, so the opRemove notification the dying
     // OPF sends finds an empty slot instead of a live entry to free again
@@ -154,6 +229,16 @@ type
     procedure Rollback;
     function InTransaction: Boolean;
     procedure RunInTransaction(AProc: TdTransactionProc);
+    // The deferred writes: an entity registered here is written at Flush,
+    // not at call time. Track turns the dirty check on for it (a snapshot
+    // of its published values is taken NOW - register first, then edit);
+    // Insert/Update/Delete queue the one-shot operations (a deferred
+    // session OPF does the same on its Add/Modify/Remove calls). The
+    // entity's class must have a session OPF by Flush time
+    procedure Track(AEntity: TObject);
+    procedure Insert(AEntity: TObject);
+    procedure Update(AEntity: TObject);
+    procedure Delete(AEntity: TObject);
     // Checked: after the connection died this raises like every other
     // call, the dangling reference never leaks out of the session
     property Connection: TConnection read GetConnection;
@@ -162,6 +247,18 @@ type
     // hand it to every OPF they create; loads return tracked instances,
     // the session owns them until it dies
     property IdentityMap: TdIdentityMap read FIdentityMap;
+    // The session's work queue as the OPFs see it: the broker's session
+    // OPF constructors hand it to every OPF they create next to the
+    // identity map
+    property WorkQueue: IdOpfWorkQueue read GetWorkQueue;
+    // While True, the session OPFs defer their Add/Modify/Remove calls
+    // into the queue (Flush/Apply replay them); False keeps the vanilla
+    // immediate writes. Checked at every write call, so flipping it
+    // takes effect for every session OPF at once
+    property Deferred: Boolean read GetDeferred write SetDeferred;
+    // How many entities are queued (tracked memberships included - tests,
+    // diagnostics)
+    property PendingCount: Integer read GetPendingCount;
   end;
 
 implementation
@@ -277,6 +374,127 @@ begin
     Result := Entry.Keys.Count;
 end;
 
+{ TdUnitOfWork }
+
+constructor TdUnitOfWork.Create(AOwner: TComponent);
+begin
+  inherited Create(AOwner);
+  FEntries := specialize TFPGObjectList<TdWorkEntry>.Create(True);
+end;
+
+destructor TdUnitOfWork.Destroy;
+begin
+  FEntries.Free; // owns the entries; the entities stay with the map
+  inherited Destroy;
+end;
+
+function TdUnitOfWork.EntryOf(AEntity: TObject; AClass: TClass;
+  ACreate: Boolean): TdWorkEntry;
+var
+  I: Integer;
+begin
+  for I := 0 to FEntries.Count - 1 do
+    if FEntries[I].Entity = AEntity then
+      Exit(FEntries[I]);
+  if not ACreate then
+    Exit(nil);
+  Result := TdWorkEntry.Create;
+  Result.Kind := wkTrack;
+  Result.Entity := AEntity;
+  Result.EntityClass := AClass;
+  // the values snapshot lands here with the dirty check (Flush), a
+  // delete entry keeps none
+  Result.Snapshot := '';
+  FEntries.Add(Result);
+end;
+
+function TdUnitOfWork.GetDeferred: Boolean;
+begin
+  Result := FDeferred;
+end;
+
+procedure TdUnitOfWork.SetDeferred(AValue: Boolean);
+begin
+  FDeferred := AValue;
+end;
+
+procedure TdUnitOfWork.EnqueueTrack(AEntity: TObject; AClass: TClass);
+begin
+  if AEntity = nil then
+    raise EdOpf.Create('Track: the entity is not assigned.');
+  // tracking only fills a gap: an entry with a pending operation keeps
+  // it (a queued write must not be cancelled by a later Track)
+  EntryOf(AEntity, AClass, True);
+end;
+
+procedure TdUnitOfWork.EnqueueInsert(AEntity: TObject; AClass: TClass;
+  AIgnorePK: Boolean);
+var
+  E: TdWorkEntry;
+begin
+  if AEntity = nil then
+    raise EdOpf.Create('Insert: the entity is not assigned.');
+  E := EntryOf(AEntity, AClass, True);
+  E.Kind := wkInsert;
+  E.IgnorePK := AIgnorePK;
+  E.IgnoreProps := False;
+end;
+
+procedure TdUnitOfWork.EnqueueUpdate(AEntity: TObject; AClass: TClass;
+  AIgnorePK: Boolean);
+var
+  E: TdWorkEntry;
+begin
+  if AEntity = nil then
+    raise EdOpf.Create('Update: the entity is not assigned.');
+  E := EntryOf(AEntity, AClass, True);
+  // an update of a row this session has not inserted yet stays an
+  // insert: the flush would run the UPDATE against a missing row
+  if E.Kind <> wkInsert then
+    E.Kind := wkUpdate;
+  E.IgnorePK := AIgnorePK;
+  E.IgnoreProps := False;
+end;
+
+procedure TdUnitOfWork.EnqueueDelete(AEntity: TObject; AClass: TClass;
+  AIgnoreProps: Boolean);
+var
+  I: Integer;
+  E: TdWorkEntry;
+begin
+  if AEntity = nil then
+    raise EdOpf.Create('Delete: the entity is not assigned.');
+  E := EntryOf(AEntity, AClass, False);
+  if E = nil then
+  begin
+    // a delete of a row this session has not inserted is a no-op:
+    // nothing to queue, nothing to remember
+    Exit;
+  end;
+  if E.Kind = wkInsert then
+  begin
+    // insert-then-delete of the same new entity: the row never reached
+    // the database, the whole entry goes
+    I := FEntries.IndexOf(E);
+    FEntries.Delete(I);
+    Exit;
+  end;
+  E.Kind := wkDelete;
+  E.IgnoreProps := AIgnoreProps;
+end;
+
+procedure TdUnitOfWork.Clear;
+begin
+  // the entries are owned; the entity instances they reference stay
+  // with the identity map
+  FEntries.Clear;
+end;
+
+function TdUnitOfWork.PendingCount: Integer;
+begin
+  Result := FEntries.Count;
+end;
+
 { TdGSession }
 
 constructor TdGSession.Create(AConnection: TConnection);
@@ -291,6 +509,10 @@ begin
   // ownerless: the session is the only owner and frees it in the
   // destructor, after the OPFs whose interface references die with them
   FIdentityMap := TdIdentityMap.Create(nil);
+  // the work queue goes with the identity map: the OPFs receive both in
+  // their constructors, the session frees it last (unflushed work dies
+  // with the session, like the writes of an uncommitted transaction)
+  FWork := TdUnitOfWork.Create(nil);
 end;
 
 destructor TdGSession.Destroy;
@@ -307,6 +529,8 @@ begin
   // after the OPFs: the tracked instances outlive the OPFs by design
   // (references handed out stay valid until the session itself dies)
   FIdentityMap.Free;
+  // last: the queue only references entities the identity map owns
+  FWork.Free;
   inherited Destroy;
 end;
 
@@ -410,7 +634,54 @@ end;
 procedure TdGSession.Rollback;
 begin
   RequireConnection;
+  // the queued work must not replay after the database rolled back:
+  // the queue clears even when the rollback itself fails below
+  FWork.Clear;
   FConnection.Rollback;
+end;
+
+function TdGSession.GetWorkQueue: IdOpfWorkQueue;
+begin
+  Result := FWork;
+end;
+
+function TdGSession.GetDeferred: Boolean;
+begin
+  Result := FWork.Deferred;
+end;
+
+procedure TdGSession.SetDeferred(AValue: Boolean);
+begin
+  FWork.Deferred := AValue;
+end;
+
+function TdGSession.GetPendingCount: Integer;
+begin
+  Result := FWork.PendingCount;
+end;
+
+procedure TdGSession.Track(AEntity: TObject);
+begin
+  RequireConnection;
+  FWork.EnqueueTrack(AEntity, AEntity.ClassType);
+end;
+
+procedure TdGSession.Insert(AEntity: TObject);
+begin
+  RequireConnection;
+  FWork.EnqueueInsert(AEntity, AEntity.ClassType, True);
+end;
+
+procedure TdGSession.Update(AEntity: TObject);
+begin
+  RequireConnection;
+  FWork.EnqueueUpdate(AEntity, AEntity.ClassType, True);
+end;
+
+procedure TdGSession.Delete(AEntity: TObject);
+begin
+  RequireConnection;
+  FWork.EnqueueDelete(AEntity, AEntity.ClassType, True);
 end;
 
 function TdGSession.InTransaction: Boolean;
