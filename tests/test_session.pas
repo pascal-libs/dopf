@@ -80,6 +80,9 @@ type
     procedure TestRemoveEvictsTrackedInstance;
     procedure TestSessionListDoesNotOwnItsEntities;
     procedure TestPlainOpfStaysUntracked;
+    procedure TestRelationChildrenSurviveUnloadAsSameInstances;
+    procedure TestBatchChildrenSurviveUnloadAsSameInstances;
+    procedure TestLoadWithParentsAndChildrenSameAcrossLoads;
   end;
 
 implementation
@@ -656,6 +659,94 @@ begin
     end;
   finally
     Opf.Free;
+  end;
+end;
+
+procedure TTestSession.TestRelationChildrenSurviveUnloadAsSameInstances;
+var
+  Rel: TRelPersonSessionOpf;
+  FirstChild1, FirstChild2: TObject;
+begin
+  Rel := TRelPersonSessionOpf.Create(FSess);
+  Rel.Entity.Name := 'Waldir';
+  Rel.Add;
+  SeedOrdersFor(Rel);
+
+  Rel.LoadRelation('Orders');
+  FirstChild1 := TObjectList(Rel.GetRelatedObject('Orders'))[0];
+  FirstChild2 := TObjectList(Rel.GetRelatedObject('Orders'))[1];
+  // the map owns the children: unloading frees the list only, the
+  // children stay alive in the session
+  Rel.Entity.UnloadRelation('Orders');
+  AssertTrue('the entity dropped the unloaded list',
+    Rel.Entity.GetRelationValue('Orders') = nil);
+  Rel.LoadRelation('Orders');
+  AssertEquals(2, TObjectList(Rel.GetRelatedObject('Orders')).Count);
+  // one row = one instance: the reloaded list holds the same children
+  AssertSame('the child rows resolve to the tracked instances',
+    FirstChild1, TObjectList(Rel.GetRelatedObject('Orders'))[0]);
+  AssertSame(FirstChild2, TObjectList(Rel.GetRelatedObject('Orders'))[1]);
+end;
+
+procedure TTestSession.TestBatchChildrenSurviveUnloadAsSameInstances;
+var
+  Rel: TRelPersonSessionOpf;
+  Owners1, Owners2: TRelPersonSessionOpf.TEntities;
+  FirstChild: TObject;
+  Crit: TdCriteria;
+begin
+  Rel := TRelPersonSessionOpf.Create(FSess);
+  Rel.Entity.Name := 'Waldir';
+  Rel.Add;
+  SeedOrdersFor(Rel);
+  Owners1 := TRelPersonSessionOpf.TEntities.Create;
+  Owners2 := TRelPersonSessionOpf.TEntities.Create;
+  Crit := TdCriteria.Create;
+  try
+    Crit.Eq('name', 'Waldir');
+    AssertTrue(Rel.List(Owners1, Crit));
+    AssertTrue(Rel.List(Owners2, Crit));
+    AssertSame('owners resolve through the map too', Owners1[0], Owners2[0]);
+    Rel.LoadRelationForList(Owners1, 'Orders');
+    FirstChild := TObjectList(Rel.GetRelatedObjectForEntity(
+      Owners1[0], 'Orders'))[0];
+    // forget the owner's loaded list and batch-load it again: the child
+    // rows resolve back to the tracked instances
+    Owners1[0].UnloadRelation('Orders');
+    Rel.LoadRelationForList(Owners2, 'Orders');
+    AssertSame('batch children resolve to the tracked instances',
+      FirstChild, TObjectList(Rel.GetRelatedObjectForEntity(
+      Owners2[0], 'Orders'))[0]);
+  finally
+    Crit.Free;
+    Owners2.Free;
+    Owners1.Free;
+  end;
+end;
+
+procedure TTestSession.TestLoadWithParentsAndChildrenSameAcrossLoads;
+var
+  Rel: TRelPersonSessionOpf;
+  L1, L2: TRelPersonSessionOpf.TEntities;
+begin
+  Rel := TRelPersonSessionOpf.Create(FSess);
+  Rel.Entity.Name := 'Waldir';
+  Rel.Add;
+  SeedOrdersFor(Rel);
+  L1 := TRelPersonSessionOpf.TEntities.Create;
+  L2 := TRelPersonSessionOpf.TEntities.Create;
+  try
+    AssertTrue(Rel.LoadWith(L1, ['Orders']));
+    AssertTrue(Rel.LoadWith(L2, ['Orders']));
+    AssertEquals(1, L1.Count);
+    AssertSame('the eager parents resolve through the map', L1[0], L2[0]);
+    AssertEquals(2, TObjectList(TdRelationalEntity(L1[0]).GetRelationValue('Orders')).Count);
+    AssertSame('the eager children resolve through the map',
+      TObject(TObjectList(TdRelationalEntity(L1[0]).GetRelationValue('Orders'))[0]),
+      TObjectList(TdRelationalEntity(L2[0]).GetRelationValue('Orders'))[0]);
+  finally
+    L2.Free;
+    L1.Free;
   end;
 end;
 

@@ -17,7 +17,8 @@ unit dOpfRelations;
 interface
 
 uses
-  dClasses, dOpf, Classes, SysUtils, Contnrs, FGL, dUtils
+  // DB is public since the identity-map helpers take TFields parameters
+  dClasses, dOpf, Classes, SysUtils, DB, Contnrs, FGL, dUtils
   ;
 
 const
@@ -232,6 +233,23 @@ type
   private
     function IsRelationalEntity(AEntity: T3): Boolean;
     function GetRelationalEntity(AEntity: T3): IdRelationalEntity;
+    // Creates an instance of ATargetClass with its virtual constructor
+    // dispatched: TdRelationalEntity.Create must run (it owns the
+    // relation storage), and a plain TClass.Create static-binds
+    // TObject.Create in FPC, leaving a relational entity without it
+    function CreateTarget(ATargetClass: TClass): TObject;
+    // The framed identity key of the current row for ATargetClass by the
+    // class metadata's primary keys, '' when no identity map is set or a
+    // key column is missing from AFields or NULL (the row has no
+    // identity)
+    function RelatedRowKey(ATargetClass: TClass; AFields: TFields): string;
+    // Resolves the current row to the tracked instance of ATargetClass
+    // (refilled from the row - row wins state) or creates one and tracks
+    // it. AKey overrides the metadata key when the caller already framed
+    // one (LoadWith's child tuple). The instance is owned by the identity
+    // map when one is set, otherwise the caller keeps ownership
+    function RelatedRowInstance(ATargetClass: TClass; AFields: TFields;
+      AResolved: TdFieldProps; const AKey: string): TObject;
   public
     // Loading related data
     procedure LoadRelation(AEntity: T3; const ARelationName: string);
@@ -313,6 +331,10 @@ type
     procedure LoadRelationForEntity(AEntity: T3; const ARelationName: string);
     procedure LoadAllRelations;
     procedure LoadAllRelationsForEntity(AEntity: T3);
+    // Batch loading of a relation for a list of owner entities, see
+    // TdGRelationalOpf.LoadRelationForList
+    procedure LoadRelationForList(AEntities: TEntities;
+      const ARelationName: string);
     // Eager load of a list of entities with their HasMany/HasOne relations
     // in one query, see TdGRelationalOpf.LoadWith
     function LoadWith(AEntities: TEntities; const ARelationNames: array of string;
@@ -345,7 +367,7 @@ type
 implementation
 
 uses
-  TypInfo, Variants, dOpfTableRegistry, DB, dSqlBuilder
+  TypInfo, Variants, dOpfTableRegistry, dSqlBuilder
   ;
 
 var
@@ -754,6 +776,81 @@ begin
     raise EdOpf.CreateFmt('Entity "%s" does not support relations', [AEntity.ClassName]);
 end;
 
+function TdGRelationalOpf.CreateTarget(ATargetClass: TClass): TObject;
+begin
+  if ATargetClass.InheritsFrom(TdRelationalEntity) then
+    Result := TdRelationalEntityClass(ATargetClass).Create
+  else
+    Result := ATargetClass.Create;
+end;
+
+function TdGRelationalOpf.RelatedRowKey(ATargetClass: TClass;
+  AFields: TFields): string;
+var
+  I: Integer;
+  Field: TField;
+  Pks: TStrings;
+begin
+  Result := '';
+  if IdentityMap = nil then
+    Exit;
+  // the class metadata carries the primary keys of the target class
+  // (the 'id' default, like TdGTable)
+  Pks := TdMetadataRegistry.MetadataFor(ATargetClass).PrimaryKeys;
+  for I := 0 to Pks.Count - 1 do
+  begin
+    Field := AFields.FindField(Pks[I]);
+    // a missing or NULL key column means the row has no identity
+    if (Field = nil) or Field.IsNull then
+      Exit('');
+    Result := Result + dFrameKeyComponent(Field.AsString);
+  end;
+end;
+
+function TdGRelationalOpf.RelatedRowInstance(ATargetClass: TClass;
+  AFields: TFields; AResolved: TdFieldProps; const AKey: string): TObject;
+var
+  Key: string;
+  Tracked: TObject;
+begin
+  if AKey <> '' then
+    Key := AKey
+  else
+    Key := RelatedRowKey(ATargetClass, AFields);
+  Tracked := nil;
+  if Key <> '' then
+    Tracked := IdentityMap.FindInstance(ATargetClass, Key);
+  if Tracked <> nil then
+  begin
+    // row wins state: the tracked instance comes back and is refilled
+    // from the row, one instance per row per session
+    Result := Tracked;
+  end
+  else
+  begin
+    Result := CreateTarget(ATargetClass);
+  end;
+  try
+    if AResolved <> nil then
+      dUtils.dGetFields(Result, AFields, AResolved, FQuery.Nulls, FQuery.UseUtf8)
+    else
+      dUtils.dGetFields(Result, AFields, FQuery.Nulls, FQuery.UseUtf8);
+  except
+    if Tracked = nil then
+      Result.Free; // a hit belongs to the map, only a fresh one dies here
+    raise;
+  end;
+  if (IdentityMap <> nil) and (Tracked = nil) then
+  begin
+    if Key <> '' then
+      IdentityMap.TrackInstance(ATargetClass, Key, Result)
+    else
+      // a row without identity still needs an owner: tracked without a
+      // lookup entry, it lives in the map's storage
+      IdentityMap.TrackUnidentified(Result);
+  end;
+end;
+
 procedure TdGRelationalOpf.LoadRelation(AEntity: T3; const ARelationName: string);
 var
   RelEntity: IdRelationalEntity;
@@ -808,7 +905,10 @@ begin
 
           if not TempQuery.IsEmpty then
           begin
-            TempEntity := RelInfo.TargetClass.Create;
+            // a to-one target stays owned by the entity (SetRelationValue
+            // frees it), so it is not tracked - but its virtual constructor
+            // must run, see CreateTarget
+            TempEntity := CreateTarget(RelInfo.TargetClass);
             dUtils.dGetFields(TempEntity, TempQuery.Fields, FQuery.Nulls, FQuery.UseUtf8);
 
             RelEntity.SetRelationValue(ARelationName, TempEntity);
@@ -826,14 +926,16 @@ begin
 
           TempQuery.Open;
 
-          RelatedList := TObjectList.Create(True); // OwnsObjects = True
+          // the children are the identity map's instances when a session
+          // set the map: the list must not own them (the entity owns only
+          // the list, the map owns the instances until the session dies)
+          RelatedList := TObjectList.Create(IdentityMap = nil);
 
           TempQuery.First;
           while not TempQuery.EOF do
           begin
-            TempEntity := RelInfo.TargetClass.Create;
-
-            dUtils.dGetFields(TempEntity, TempQuery.Fields, FQuery.Nulls, FQuery.UseUtf8);
+            TempEntity := RelatedRowInstance(RelInfo.TargetClass,
+              TempQuery.Fields, nil, '');
 
             RelatedList.Add(TempEntity);
             TempQuery.Next;
@@ -855,13 +957,13 @@ begin
 
           TempQuery.Open;
 
-          RelatedList := TObjectList.Create(True);
+          RelatedList := TObjectList.Create(IdentityMap = nil);
 
           TempQuery.First;
           while not TempQuery.EOF do
           begin
-            TempEntity := RelInfo.TargetClass.Create;
-            dUtils.dGetFields(TempEntity, TempQuery.Fields, FQuery.Nulls, FQuery.UseUtf8);
+            TempEntity := RelatedRowInstance(RelInfo.TargetClass,
+              TempQuery.Fields, nil, '');
             RelatedList.Add(TempEntity);
             TempQuery.Next;
           end;
@@ -917,29 +1019,28 @@ var
 
   // Appends the current result row to the list of the owner at APos of
   // AOwners; used by the to-many distribution loops (exact and fallback).
+  // Under a session's identity map the row resolves to the tracked
+  // instance (refilled from the row), which the map owns
   procedure AddOwnerRow(AOwners: TStringList; APos: Integer);
   var
     NewEntity: TObject;
     List: TObjectList;
   begin
-    NewEntity := RelInfo.TargetClass.Create;
-    try
-      dGetFields(NewEntity, TempQuery.Fields, Resolved, FQuery.Nulls, FQuery.UseUtf8);
-    except
-      NewEntity.Free;
-      raise;
-    end;
+    NewEntity := RelatedRowInstance(RelInfo.TargetClass,
+      TempQuery.Fields, Resolved, '');
     List := TObjectList(GetRelationalEntity(T3(AOwners.Objects[APos])).GetRelationValue(ARelationName));
     List.Add(NewEntity);
   end;
 
   // Fills the relation reference of the owner at APos of AOwners with a
   // fresh instance of the current result row; used by the to-one branch.
+  // The target stays owned by the entity (SetRelationValue), so it is
+  // not tracked - but its virtual constructor must run, see CreateTarget
   procedure SetOwnerRef(AOwners: TStringList; APos: Integer);
   var
     NewEntity: TObject;
   begin
-    NewEntity := RelInfo.TargetClass.Create;
+    NewEntity := CreateTarget(RelInfo.TargetClass);
     try
       dGetFields(NewEntity, TempQuery.Fields, Resolved, FQuery.Nulls, FQuery.UseUtf8);
     except
@@ -1095,10 +1196,12 @@ begin
 
       // To-many owners get their list right away, so result rows can be
       // appended while streaming; owners without rows keep an empty list
-      // instead of nil, like LoadRelation does.
+      // instead of nil, like LoadRelation does. The list is non-owning
+      // under a session's identity map: the map owns the instances that
+      // stream into it
       case RelInfo.RelationType of
         rtOneToMany, rtManyToMany:
-          RelEntity.SetRelationValue(ARelationName, TObjectList.Create(True));
+          RelEntity.SetRelationValue(ARelationName, TObjectList.Create(IdentityMap = nil));
       end;
     end;
 
@@ -1328,6 +1431,10 @@ var
   KeyIdx: Integer;
   I, J, K, R: Integer;
   RowHasNull: Boolean;
+  Tracked: TObject;
+  ChildKey: string;
+  KeyProp: PPropInfo;
+  KeyField: TField;
 
   // Comma-separated list of AClass' published property names (the columns
   // the join leg selects and dGetFields fills), lowercased like
@@ -1471,6 +1578,10 @@ begin
   Result := FQuery.Count > 0;
   if not Result then
     Exit;
+  // a session's parents are the map's instances: the caller's list must
+  // not free them with itself, like the List path (PopulateEntities)
+  if IdentityMap <> nil then
+    AEntities.FreeObjects := False;
 
   // One RTTI mapping per result set for the parents (aliased child columns
   // resolve to nil - no parent property carries the d_<relation> prefix,
@@ -1594,12 +1705,26 @@ begin
           Parent := T3(Seen.Objects[Idx])
         else
         begin
-          Parent := T3.Create;
+          // cross-load identity: a parent the session already tracks comes
+          // back (refilled from this row below), a fresh one is created
+          // and tracked - the map owns it, AEntities does not (the list
+          // was turned non-owning for the session)
+          Parent := nil;
+          Tracked := nil;
+          if IdentityMap <> nil then
+          begin
+            Tracked := IdentityMap.FindInstance(T3, RowKey);
+            if Tracked <> nil then
+              Parent := T3(Tracked);
+          end;
+          if Parent = nil then
+            Parent := T3.Create;
           try
             // Hydrate through the virtual GetFields like List does, so an
             // OPF subclass override keeps working on eager parents; the
             // resolved mapping is published to the hook the same way
-            // PopulateEntities publishes one
+            // PopulateEntities publishes one. On a map hit this refills
+            // the tracked instance - row wins state
             SavedResolved := FResolvedFields;
             FResolvedFields := ParentResolved;
             try
@@ -1608,18 +1733,24 @@ begin
               FResolvedFields := SavedResolved;
             end;
           except
-            Parent.Free;
+            if Tracked = nil then
+              Parent.Free; // a hit belongs to the map, a fresh one dies here
             raise;
           end;
+          if (IdentityMap <> nil) and (Tracked = nil) then
+            IdentityMap.TrackInstance(T3, RowKey, Parent);
           AEntities.Add(Parent);
           Seen.AddObject(RowKey, Parent);
-          // HasMany parents own their list right away, so child rows can
+          // HasMany parents get their list right away, so child rows can
           // append while streaming and parents without rows keep an empty
-          // list instead of nil, like LoadRelation
+          // list instead of nil, like LoadRelation. Non-owning under a
+          // session's identity map (the map owns the children); on a
+          // reloaded parent SetRelationValue replaces the previous load's
+          // list - the instances themselves stay with the map
           Rel := TdRelationalEntity(Parent);
           for R := 0 to High(Rels) do
             if Rels[R].RelationType = rtOneToMany then
-              Rel.SetRelationValue(Rels[R].PropertyName, TObjectList.Create(True));
+              Rel.SetRelationValue(Rels[R].PropertyName, TObjectList.Create(IdentityMap = nil));
         end;
 
         // The children of the row: the JOIN already paired them with this
@@ -1655,27 +1786,66 @@ begin
                 Continue; // Cartesian repeat of an already attached child
               AttachedKeys.Add(AttachKey);
             end;
-            // Through the typed class reference: TClass.Create
-            // static-binds TObject.Create in FPC (TObject.Create is not
-            // virtual) and would skip a virtual constructor's
-            // initialization - the target is a relational entity, checked
-            // before the query was built
-            Child := TdRelationalEntityClass(Rels[R].TargetClass).Create;
-            try
-              dGetFields(Child, FQuery.Fields, ChildResolved[R], FQuery.Nulls, FQuery.UseUtf8);
-            except
-              Child.Free;
-              raise;
-            end;
             if Rels[R].RelationType = rtOneToMany then
-              TObjectList(Rel.GetRelationValue(Rels[R].PropertyName)).Add(Child)
-            // first matching row wins, like the single-entity LoadRelation
-            // reading one record; SetRelationValue frees the stored value,
-            // so the surplus duplicates are dropped here instead
-            else if Rel.GetRelationValue(Rels[R].PropertyName) = nil then
-              Rel.SetRelationValue(Rels[R].PropertyName, Child)
+            begin
+              // The identity key frames only the target's key columns:
+              // the attach tuple holds every projected column and would
+              // miss a row whose non-key value changed between two loads.
+              // A key column is told by its resolved property (per
+              // relation, see ChildResolved); a target that does not
+              // publish its key stays unidentified - the map then only
+              // owns the instance, without a lookup entry
+              ChildKey := '';
+              if IdentityMap <> nil then
+              begin
+                TargetKeys := TdMetadataRegistry.MetadataFor(
+                  Rels[R].TargetClass).PrimaryKeys;
+                for J := 0 to Pred(TargetKeys.Count) do
+                begin
+                  KeyProp := GetPropInfo(PTypeInfo(Rels[R].TargetClass.ClassInfo),
+                    TargetKeys[J]);
+                  if KeyProp = nil then
+                    Continue;
+                  KeyField := nil;
+                  for I := 0 to Pred(FQuery.Fields.Count) do
+                    if ChildResolved[R][I] = KeyProp then
+                    begin
+                      KeyField := FQuery.Fields[I];
+                      Break;
+                    end;
+                  if (KeyField = nil) or KeyField.IsNull then
+                  begin
+                    ChildKey := ''; // the row has no identity
+                    Break;
+                  end;
+                  ChildKey := ChildKey + dFrameKeyComponent(KeyField.AsString);
+                end;
+              end;
+              // RelatedRowInstance dispatches the virtual constructor, see
+              // CreateTarget - a plain TClass.Create would skip it
+              Child := RelatedRowInstance(Rels[R].TargetClass,
+                FQuery.Fields, ChildResolved[R], ChildKey);
+              TObjectList(Rel.GetRelationValue(Rels[R].PropertyName)).Add(Child);
+            end
             else
-              Child.Free;
+            begin
+              // a HasOne target stays owned by the entity
+              // (SetRelationValue frees it), so it is not tracked; first
+              // matching row wins, like the single-entity LoadRelation
+              // reading one record; SetRelationValue frees the stored
+              // value, so the surplus duplicates are dropped here instead
+              Child := TdRelationalEntityClass(Rels[R].TargetClass).Create;
+              try
+                dGetFields(Child, FQuery.Fields, ChildResolved[R], FQuery.Nulls, FQuery.UseUtf8);
+              except
+                Child.Free;
+                raise;
+              end;
+              if Rel.GetRelationValue(Rels[R].PropertyName) = nil then
+                Rel.SetRelationValue(Rels[R].PropertyName, Child)
+              else
+                Child.Free;
+            end;
           end;
       end;
       FQuery.Next;
@@ -1830,6 +2000,11 @@ begin
   FRelEngine.Table.PrimaryKeys.Assign(Table.PrimaryKeys);
   FRelEngine.Table.IgnoredFields.Assign(Table.IgnoredFields);
   FRelEngine.Table.WatchedFields.Assign(Table.WatchedFields);
+  // The identity map rides along like the table configuration: the
+  // session entity OPF received it in its constructor, and every loader
+  // call goes through this engine - without the hand-down the session's
+  // one-instance-per-row promise would stop at the facade
+  FRelEngine.IdentityMap := IdentityMap;
   Result := FRelEngine;
 end;
 
@@ -1862,6 +2037,12 @@ end;
 procedure TdGRelationalEntityOpf.LoadAllRelationsForEntity(AEntity: T3);
 begin
   RelEngine.LoadAllRelations(AEntity);
+end;
+
+procedure TdGRelationalEntityOpf.LoadRelationForList(AEntities: TEntities;
+  const ARelationName: string);
+begin
+  RelEngine.LoadRelationForList(AEntities, ARelationName);
 end;
 
 function TdGRelationalEntityOpf.LoadWith(AEntities: TEntities;
