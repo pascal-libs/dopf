@@ -87,6 +87,8 @@ type
     procedure TestRegisterWithoutOpfRaisesBeforeQueueing;
     procedure TestImmediateDefaultUntouched;
     procedure TestFreeingOpfDropsItsQueuedWork;
+    procedure TestTrackKeepsQueuedInsert;
+    procedure TestTrackKeepsQueuedDelete;
   end;
 
 implementation
@@ -569,6 +571,57 @@ begin
   AssertTrue('the survivor is the order INSERT',
     Pos('uoworder', FQueries[SqlIndex('INSERT')]) > 0);
   AssertPersonCount(0, 'the person row never reached the database');
+end;
+
+procedure TTestSessionUow.TestTrackKeepsQueuedInsert;
+var
+  E: TUowPerson;
+begin
+  // tracking an entity that already has a queued insert keeps the
+  // insert: the flush runs the INSERT, not the tracker's UPDATE
+  FSess.Deferred := True;
+  E := TUowPerson.Create;
+  try
+    E.Name := 'Waldir';
+    PersonOpf; // the class must have its session OPF by registration time
+    FSess.Insert(E);
+    FSess.Track(E);
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('the queued insert ran', 1, SqlCount('INSERT'));
+    AssertEquals('no UPDATE ran for the inserted entity', 0,
+      SqlCount('UPDATE'));
+    AssertTrue('the DB key landed in the queued instance', E.Id > 0);
+    AssertPersonCount(1, 'the row is in the database');
+  finally
+    // the caller's object: the map owns its stub twin, not this one
+    E.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestTrackKeepsQueuedDelete;
+var
+  L: TPersonUowOpf.TEntities;
+begin
+  // tracking an entity that already has a queued delete keeps the
+  // delete: the flush runs the DELETE, not the tracker's UPDATE
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Deferred := True;
+  L := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(L));
+    FSess.Delete(L[0]);
+    FSess.Track(L[0]);
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('the queued delete ran', 1, SqlCount('DELETE'));
+    AssertEquals('no UPDATE ran for the deleted entity', 0,
+      SqlCount('UPDATE'));
+    AssertPersonCount(0, 'the row is gone');
+  finally
+    L.Free;
+  end;
 end;
 
 initialization

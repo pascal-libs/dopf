@@ -506,18 +506,24 @@ begin
   if AEntity = nil then
     raise EdOpf.Create('Track: the entity is not assigned.');
   // tracking only fills a gap: an entry with a pending operation keeps
-  // it (a queued write must not be cancelled by a later Track); the
-  // update executor of a fresh membership is remembered here (the dirty
-  // check runs the UPDATE through it)
+  // it - and keeps its executor, owner and failure target too (the
+  // flush must run the requested statement through its own OPF, not
+  // the tracker's UPDATE, and that OPF's destructor must still find
+  // and drop the entry); only a fresh membership takes the update
+  // executor (the dirty check runs the UPDATE through it)
   E := EntryOf(AEntity, AClass, True);
-  E.Exec := AUpdateExec;
-  E.Owner := AOwner;
-  FillTarget(E, AOwner);
+  if E.Kind = wkTrack then
+  begin
+    E.Exec := AUpdateExec;
+    E.Owner := AOwner;
+    FillTarget(E, AOwner);
+  end;
   // a new membership snapshots the values NOW: what changes after this
   // call is the dirt the flush writes (register first, then edit). An
   // insert entry re-snapshots at its execution, an explicit update keeps
-  // its own baseline, so only a fresh membership takes one here
-  if E.Snapshot = '' then
+  // its own baseline, a delete carries none, so only a fresh membership
+  // takes one here
+  if (E.Kind = wkTrack) and (E.Snapshot = '') then
     E.Snapshot := dSnapshotValues(AEntity);
 end;
 
