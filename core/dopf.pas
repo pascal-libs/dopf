@@ -432,9 +432,9 @@ type
     the OPF write methods (Add/Modify/Remove) enqueue their work instead
     of executing SQL; Flush later replays the queued statements through
     the executor method pointer each entry carries (TdWorkExec below -
-    an event-style method pointer, the same construct as OnClick, so an
-    exception raised inside a deferred write unwinds through plain
-    frames). }
+    an event-style method pointer, the same construct as OnClick). A
+    failed statement is recorded by the executors, not raised out of
+    them - see IdOpfWorkTarget.TakeFailure. }
   TdWorkExec = procedure(AEntity: TObject; AFlag: Boolean) of object;
 
   IdOpfWorkQueue = interface
@@ -446,30 +446,40 @@ type
     // when its current values differ from the snapshot taken here.
     // AUpdateExec is the executor the flush will run the UPDATE through
     procedure EnqueueTrack(AEntity: TObject; AClass: TClass;
-      AUpdateExec: TdWorkExec);
+      AUpdateExec: TdWorkExec; AOwner: TObject);
     // Queues an INSERT of AEntity (executed at Flush); AIgnorePK carries
     // the Add flag (the primary key may come back from the database)
     procedure EnqueueInsert(AEntity: TObject; AClass: TClass;
-      AIgnorePK: Boolean; AExec: TdWorkExec);
+      AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject);
     // Queues an UPDATE of AEntity (executed at Flush, dirty-checked)
     procedure EnqueueUpdate(AEntity: TObject; AClass: TClass;
-      AIgnorePK: Boolean; AExec: TdWorkExec);
+      AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject);
     // Queues a DELETE of AEntity (executed at Flush, never dirty-checked)
     procedure EnqueueDelete(AEntity: TObject; AClass: TClass;
-      AIgnoreProps: Boolean; AExec: TdWorkExec);
+      AIgnoreProps: Boolean; AExec: TdWorkExec; AOwner: TObject);
+    // Drops every entry AOwner queued: a session OPF freed before Flush
+    // takes its queued work with it (the entries call AOwner's write
+    // methods and must not outlive it)
+    procedure DropEntriesOf(AOwner: TObject);
   end;
 
   { IdOpfWorkTarget - the executor factory the session reads when a unit
     of work is registered: the session OPF hands out its write executors
     (the TObject-taking Execute* methods below), which the queue entries
     store as plain method pointers and Flush calls back. Implemented by
-    TdGOpf; queried only at registration time, never while an exception
-    unwinds. }
+    TdGOpf. A failed statement is recorded by the executors, never
+    raised out of them (the FPC 3.2.2 win64 unwinding cannot carry an
+    exception across these frames upward, depending on code layout),
+    and read back through TakeFailure after the call. }
   IdOpfWorkTarget = interface
     ['{5C0A2E6A-9B4D-4E2F-8A31-D6E4F7B90C42}']
     function InsertExecutor: TdWorkExec;
     function UpdateExecutor: TdWorkExec;
     function DeleteExecutor: TdWorkExec;
+    // The failure the last executor call recorded (nil and '' when it
+    // ran clean), taking it: the class of the recorded exception and
+    // its message
+    function TakeFailure(out AMsg: string): TClass;
   end;
 
   { TdGOpf }
@@ -499,6 +509,12 @@ type
     // While the queue reports Deferred, Add/Modify/Remove enqueue instead
     // of executing; nil (or Deferred=False) means vanilla immediate writes
     FWorkQueue: IdOpfWorkQueue;
+    // The statement failure the deferred executors recorded instead of
+    // raising it (nil when clean): the queue reads it back after every
+    // executed statement (TakeFailure) and the session raises it from
+    // its own frame
+    FFailureClass: TClass;
+    FFailureMsg: string;
     // cached write statements: SQL of a stable table configuration does not
     // change between calls, so Add/Modify/Remove reuse it instead of
     // rebuilding it (and a builder instance) on every call
@@ -636,6 +652,9 @@ type
     function InsertExecutor: TdWorkExec;
     function UpdateExecutor: TdWorkExec;
     function DeleteExecutor: TdWorkExec;
+    // The IdOpfWorkTarget failure report: the statement failure the
+    // last executor call recorded, taken (nil, '' when it ran clean)
+    function TakeFailure(out AMsg: string): TClass;
     procedure Empty; virtual;
     procedure Commit; virtual;
     procedure Rollback; virtual;
@@ -2366,6 +2385,11 @@ end;
 
 destructor TdGOpf.Destroy;
 begin
+  // a session OPF freed before Flush takes its queued work with it: the
+  // entries call this OPF's own write methods and must not outlive it
+  // (the entity instances themselves stay with the session)
+  if FWorkQueue <> nil then
+    FWorkQueue.DropEntriesOf(Self);
   FQuery.Free;
   FreeTable;
   inherited Destroy;
@@ -2834,7 +2858,7 @@ begin
   if (FWorkQueue <> nil) and FWorkQueue.GetDeferred then
   begin
     FWorkQueue.EnqueueInsert(AEntity, T3, AIgnorePrimaryKeys,
-      @ExecuteInsert);
+      @ExecuteInsert, Self);
     Exit;
   end;
   WriteInsert(AEntity, AIgnorePrimaryKeys);
@@ -2847,7 +2871,7 @@ begin
   if (FWorkQueue <> nil) and FWorkQueue.GetDeferred then
   begin
     FWorkQueue.EnqueueUpdate(AEntity, T3, AIgnorePrimaryKeys,
-      @ExecuteUpdate);
+      @ExecuteUpdate, Self);
     Exit;
   end;
   WriteUpdate(AEntity, AIgnorePrimaryKeys);
@@ -2860,7 +2884,7 @@ begin
   if (FWorkQueue <> nil) and FWorkQueue.GetDeferred then
   begin
     FWorkQueue.EnqueueDelete(AEntity, T3, AIgnoreProperties,
-      @ExecuteDelete);
+      @ExecuteDelete, Self);
     Exit;
   end;
   WriteDelete(AEntity, AIgnoreProperties);
@@ -2977,24 +3001,80 @@ procedure TdGOpf.ExecuteInsert(AEntity: TObject; AIgnorePK: Boolean);
 begin
   // the unit of work's Flush: run the deferred statement through this
   // OPF. The entity was captured under this OPF's class, so the cast is
-  // safe; nil is refused like any other write
+  // safe; nil is refused like any other write. A failure is recorded,
+  // not raised: the FPC 3.2.2 win64 unwinding cannot carry an exception
+  // across these frames upward (layout-dependent dispatch failure),
+  // so the queue reports the recorded failure instead and the session
+  // raises it from its own frame
+  FFailureClass := nil;
+  FFailureMsg := '';
   if AEntity = nil then
-    raise EdOpf.Create('ExecuteInsert: entity must not be nil.');
-  WriteInsert(T3(AEntity), AIgnorePK);
+  begin
+    FFailureClass := EdOpf;
+    FFailureMsg := 'ExecuteInsert: entity must not be nil.';
+    Exit;
+  end;
+  try
+    WriteInsert(T3(AEntity), AIgnorePK);
+  except
+    on E: Exception do
+    begin
+      FFailureClass := E.ClassType;
+      FFailureMsg := E.Message;
+    end;
+  end;
 end;
 
 procedure TdGOpf.ExecuteUpdate(AEntity: TObject; AIgnorePK: Boolean);
 begin
+  // deferred: see ExecuteInsert - failures are recorded, not raised
+  FFailureClass := nil;
+  FFailureMsg := '';
   if AEntity = nil then
-    raise EdOpf.Create('ExecuteUpdate: entity must not be nil.');
-  WriteUpdate(T3(AEntity), AIgnorePK);
+  begin
+    FFailureClass := EdOpf;
+    FFailureMsg := 'ExecuteUpdate: entity must not be nil.';
+    Exit;
+  end;
+  try
+    WriteUpdate(T3(AEntity), AIgnorePK);
+  except
+    on E: Exception do
+    begin
+      FFailureClass := E.ClassType;
+      FFailureMsg := E.Message;
+    end;
+  end;
 end;
 
 procedure TdGOpf.ExecuteDelete(AEntity: TObject; AIgnoreProps: Boolean);
 begin
+  // deferred: see ExecuteInsert - failures are recorded, not raised
+  FFailureClass := nil;
+  FFailureMsg := '';
   if AEntity = nil then
-    raise EdOpf.Create('ExecuteDelete: entity must not be nil.');
-  WriteDelete(T3(AEntity), AIgnoreProps);
+  begin
+    FFailureClass := EdOpf;
+    FFailureMsg := 'ExecuteDelete: entity must not be nil.';
+    Exit;
+  end;
+  try
+    WriteDelete(T3(AEntity), AIgnoreProps);
+  except
+    on E: Exception do
+    begin
+      FFailureClass := E.ClassType;
+      FFailureMsg := E.Message;
+    end;
+  end;
+end;
+
+function TdGOpf.TakeFailure(out AMsg: string): TClass;
+begin
+  Result := FFailureClass;
+  AMsg := FFailureMsg;
+  FFailureClass := nil;
+  FFailureMsg := '';
 end;
 
 function TdGOpf.InsertExecutor: TdWorkExec;

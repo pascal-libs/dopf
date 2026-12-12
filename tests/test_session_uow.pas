@@ -27,6 +27,23 @@ type
   // a standalone (session-less) person OPF for the assertions
   TPlainUowPersonOpf = specialize TdGSQLdbEntityOpf<TUowPerson>;
 
+  { TUowOrder - a second fixture entity, so the freeing test can queue
+    work through two session OPFs of different classes }
+  TUowOrder = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FPersonId: Int64;
+    FAmount: Double;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property PersonId: Int64 read FPersonId write FPersonId;
+    property Amount: Double read FAmount write FAmount;
+  end;
+
+  TOrderUowOpf = specialize TdGSQLdbSessionOpf<TUowOrder>;
+
   { TTestSessionUow - the deferred writes: the session work queue,
     Flush/Apply/Rollback and the value-based dirty check }
   TTestSessionUow = class(TTestCase)
@@ -69,11 +86,17 @@ type
     procedure TestStrictFlushRequiresExplicitTransaction;
     procedure TestRegisterWithoutOpfRaisesBeforeQueueing;
     procedure TestImmediateDefaultUntouched;
+    procedure TestFreeingOpfDropsItsQueuedWork;
   end;
 
 implementation
 
 procedure TUowPerson.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // no relations of its own
+end;
+
+procedure TUowOrder.ConfigureRelations(ARelations: TdRelationList);
 begin
   // no relations of its own
 end;
@@ -507,6 +530,45 @@ begin
     SqlCount('INSERT'));
   AssertEquals('the immediate Add queues nothing', 0, FSess.PendingCount);
   AssertPersonCount(1);
+end;
+
+procedure TTestSessionUow.TestFreeingOpfDropsItsQueuedWork;
+var
+  Q: TdSQLdbQuery;
+  OrderOpf: TOrderUowOpf;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  // queue one write through the person OPF and one through the order OPF
+  PersonOpf.Entity.Name := 'Doomed';
+  PersonOpf.Add;
+  OrderOpf := TOrderUowOpf.Create(FSess);
+  OrderOpf.Entity.PersonId := 1;
+  OrderOpf.Entity.Amount := 10;
+  OrderOpf.Add;
+  AssertEquals('both writes are queued', 2, FSess.PendingCount);
+  // a session OPF freed early takes its queued work with it: the entries
+  // call the OPF's own write methods and must not outlive it
+  FPersonOpf.Free;
+  FPersonOpf := nil;
+  AssertEquals('the dying OPF dropped its queued entry', 1,
+    FSess.PendingCount);
+  StartCounting;
+  FSess.Flush;
+  AssertEquals('the surviving OPF wrote once', 1, SqlCount('INSERT'));
+  AssertTrue('the survivor is the order INSERT',
+    Pos('uoworder', FQueries[SqlIndex('INSERT')]) > 0);
+  AssertPersonCount(0, 'the person row never reached the database');
 end;
 
 initialization

@@ -536,6 +536,10 @@ The rules, in detail:
 - `Rollback` (and the session's death) clears the queue without writing.
 - Do not free an entity that is still queued: the entries reference the
   instances until `Flush`/`Rollback`/the end of the session.
+- Freeing a session OPF early drops its queued work with it — the queued
+  entries call the OPF's own write methods and must not outlive it (the
+  entity instances themselves stay with the session). Work queued through
+  other session OPFs survives.
 - `SaveWithRelations` and `DeleteWithCascade` stay immediate even in
   deferred mode — queue the entity-level operations instead.
 
