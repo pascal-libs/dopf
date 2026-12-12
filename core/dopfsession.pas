@@ -18,6 +18,49 @@ uses
   Classes, SysUtils, FGL, dClasses, dOpf;
 
 type
+  { TdIdentityMap - the identity map of a session (IdOpfIdentityMap): one
+    live instance per database row per session, keyed by entity class plus
+    the framed primary-key tuple of the row (dFrameKeyComponent). Two
+    structures carry the contract:
+
+    - the lookup: per entity class a sorted, case-sensitive key list whose
+      Objects are the instances - Find is a binary search and a second
+      Track of one key is caught as the invariant break it is;
+    - the storage: an owning list of every tracked instance, freed when
+      the session dies. Eviction removes a lookup entry only - the
+      instance stays in the storage, so references handed out before keep
+      pointing at a live object.
+
+    The map is a component on purpose: TComponent's interface refcounting
+    is disabled, so the OPFs can hold it as an IdOpfIdentityMap reference
+    while the session alone owns its lifetime. }
+  TdIdentityMap = class(TdComponent, IdOpfIdentityMap)
+  private type
+    // The lookup of one entity class. Fields only - the constructor and
+    // the key list setup live in TdIdentityMap.EntryOf
+    TClassEntry = class
+      EntityClass: TClass;
+      Keys: TStringList; // sorted + exact; Objects[I] = tracked instance
+    end;
+    TClassEntries = specialize TFPGObjectList<TClassEntry>;
+    TInstances = specialize TFPGObjectList<TObject>;
+  private
+    FEntries: TClassEntries;  // one lookup per entity class, owns the lists
+    FStorage: TInstances;     // owns every tracked instance until session end
+    // The lookup of AClass or nil; with ACreate it is created on first
+    // use (sorted, case-sensitive, duplicates refused at the list level)
+    function EntryOf(AClass: TClass; ACreate: Boolean): TClassEntry;
+  public
+    constructor Create(AOwner: TComponent); override;
+    destructor Destroy; override;
+    function FindInstance(AClass: TClass; const AKey: string): TObject;
+    procedure TrackInstance(AClass: TClass; const AKey: string;
+      AInstance: TObject);
+    procedure TrackUnidentified(AInstance: TObject);
+    procedure EvictInstance(AClass: TClass; const AKey: string);
+    function TrackedCount(AClass: TClass): Integer;
+  end;
+
   { TdGSession - the unit of work: one owner of the OPF instances a piece
     of business code needs, plus the transaction scope they run in.
 
@@ -73,6 +116,12 @@ type
     FConnectionValid: Boolean;
     FClasses: TList; // the entity class of FOpfs[I], by identity
     FOpfs: TOpfs;    // the cached OPFs, owned here
+    // The identity map: every row loaded or added through this session's
+    // OPFs resolves to one tracked instance, owned here until the session
+    // dies (freed after the OPFs, whose interface references die with
+    // them). The OPFs receive it in their constructors, see the broker's
+    // session OPF classes
+    FIdentityMap: TdIdentityMap;
     function IndexOfOpf(AClass: TClass): Integer;
     function GetConnection: TConnection;
     // Removes the cache entry of Index and frees its OPF; the entry goes
@@ -106,9 +155,125 @@ type
     // Checked: after the connection died this raises like every other
     // call, the dangling reference never leaks out of the session
     property Connection: TConnection read GetConnection;
+    // The session's identity map: one live instance per database row per
+    // session (see TdIdentityMap). The broker's session OPF constructors
+    // hand it to every OPF they create; loads return tracked instances,
+    // the session owns them until it dies
+    property IdentityMap: TdIdentityMap read FIdentityMap;
   end;
 
 implementation
+
+{ TdIdentityMap }
+
+constructor TdIdentityMap.Create(AOwner: TComponent);
+begin
+  inherited Create(AOwner);
+  FEntries := TClassEntries.Create(True);
+  FStorage := TInstances.Create(True);
+end;
+
+destructor TdIdentityMap.Destroy;
+var
+  I: Integer;
+begin
+  // the entries own their key lists but have no destructor of their own
+  // (fields only), so the lists go here; the entries themselves and the
+  // tracked instances are freed by the two owning lists
+  for I := 0 to FEntries.Count - 1 do
+    FEntries[I].Keys.Free;
+  FEntries.Free;
+  FStorage.Free;
+  inherited Destroy;
+end;
+
+function TdIdentityMap.EntryOf(AClass: TClass; ACreate: Boolean): TClassEntry;
+var
+  I: Integer;
+  Entry: TClassEntry;
+begin
+  for I := 0 to FEntries.Count - 1 do
+    if FEntries[I].EntityClass = AClass then
+      Exit(FEntries[I]);
+  if not ACreate then
+    Exit(nil);
+  // a first track of the class builds its lookup: sorted and exact
+  // (keys compare case-sensitively, like SQLite TEXT / PostgreSQL),
+  // dupError at the list level backs the one-instance-per-row invariant
+  Entry := TClassEntry.Create;
+  Entry.EntityClass := AClass;
+  Entry.Keys := TStringList.Create;
+  Entry.Keys.CaseSensitive := True;
+  Entry.Keys.Sorted := True;
+  Entry.Keys.Duplicates := dupError;
+  FEntries.Add(Entry);
+  Result := Entry;
+end;
+
+function TdIdentityMap.FindInstance(AClass: TClass;
+  const AKey: string): TObject;
+var
+  Entry: TClassEntry;
+  Idx: Integer;
+begin
+  Result := nil;
+  Entry := EntryOf(AClass, False);
+  if (Entry <> nil) and Entry.Keys.Find(AKey, Idx) then
+    Result := Entry.Keys.Objects[Idx];
+end;
+
+procedure TdIdentityMap.TrackInstance(AClass: TClass; const AKey: string;
+  AInstance: TObject);
+var
+  Entry: TClassEntry;
+begin
+  if AInstance = nil then
+    raise EdOpf.Create('Identity map must not track nil.');
+  if AKey = '' then
+  begin
+    // defensive: callers resolve the key before tracking - an empty one
+    // means the row had no identity
+    TrackUnidentified(AInstance);
+    Exit;
+  end;
+  if FindInstance(AClass, AKey) <> nil then
+    raise EdOpf.CreateFmt(
+      'Identity map already tracks %s key "%s": one instance per row.',
+      [AClass.ClassName, AKey]);
+  Entry := EntryOf(AClass, True);
+  Entry.Keys.AddObject(AKey, AInstance);
+  FStorage.Add(AInstance);
+end;
+
+procedure TdIdentityMap.TrackUnidentified(AInstance: TObject);
+begin
+  if AInstance = nil then
+    raise EdOpf.Create('Identity map must not track nil.');
+  FStorage.Add(AInstance);
+end;
+
+procedure TdIdentityMap.EvictInstance(AClass: TClass; const AKey: string);
+var
+  Entry: TClassEntry;
+  Idx: Integer;
+begin
+  Entry := EntryOf(AClass, False);
+  if (Entry <> nil) and Entry.Keys.Find(AKey, Idx) then
+    // only the lookup entry goes: the instance stays in the storage
+    // until the session dies, references handed out keep pointing at it
+    Entry.Keys.Delete(Idx);
+end;
+
+function TdIdentityMap.TrackedCount(AClass: TClass): Integer;
+var
+  Entry: TClassEntry;
+begin
+  Entry := EntryOf(AClass, False);
+  if Entry = nil then
+    Result := 0
+  else
+    Result := Entry.Keys.Count;
+end;
 
 { TdGSession }
 
@@ -121,6 +286,9 @@ begin
     TComponent(FConnection).FreeNotification(Self);
   FClasses := TList.Create;
   FOpfs := TOpfs.Create(False); // frees are managed by hand, see DropOpf
+  // ownerless: the session is the only owner and frees it in the
+  // destructor, after the OPFs whose interface references die with them
+  FIdentityMap := TdIdentityMap.Create(nil);
 end;
 
 destructor TdGSession.Destroy;
@@ -134,6 +302,9 @@ begin
     DropOpf(I);
   FOpfs.Free;
   FClasses.Free;
+  // after the OPFs: the tracked instances outlive the OPFs by design
+  // (references handed out stay valid until the session itself dies)
+  FIdentityMap.Free;
   inherited Destroy;
 end;
 

@@ -395,6 +395,35 @@ type
     property Entity: T3 read FEntity write FEntity;
   end;
 
+  { IdOpfIdentityMap - the identity map contract behind the session's
+    instance cache (TdIdentityMap in dOpfSession): one live instance per
+    database row per session. The OPFs see it through this interface and
+    through primitive types only, so the base OPF code carries no
+    dependency on the session unit (nor the session on the OPF internals -
+    no unit cycle). A key is the framed primary-key tuple of one row
+    (dFrameKeyComponent); an empty key means the row has no identity
+    (a NULL or missing key column) and can only be tracked without a
+    lookup entry. }
+  IdOpfIdentityMap = interface
+    // The tracked instance of the row, or nil when the row is untracked
+    function FindInstance(AClass: TClass; const AKey: string): TObject;
+    // Tracks AInstance under AClass+AKey; the map owns the instance from
+    // here on, until the session it belongs to dies. Raises EdOpf when
+    // the key is already tracked - one instance per row is the invariant
+    procedure TrackInstance(AClass: TClass; const AKey: string;
+      AInstance: TObject);
+    // Tracks AInstance without a lookup entry (a row without identity).
+    // The map still owns the instance, so the non-owning lists a session
+    // OPF fills cannot leak it
+    procedure TrackUnidentified(AInstance: TObject);
+    // Drops the lookup entry; the instance itself stays alive in the
+    // map's storage until the session dies, so references handed out
+    // before keep pointing at a live object
+    procedure EvictInstance(AClass: TClass; const AKey: string);
+    // How many rows of AClass are currently tracked (tests, diagnostics)
+    function TrackedCount(AClass: TClass): Integer;
+  end;
+
   { TdGOpf }
 
   generic TdGOpf<T1, T2; T3: TObject> = class(TdComponent)
@@ -413,6 +442,10 @@ type
     FQuery: T2;
     FTable: TTable;
     FUpdateKind: TdOpfUpdateKind;
+    // The identity map of the session this OPF belongs to, nil outside a
+    // session (the broker's session OPF constructors assign it). nil means
+    // vanilla behavior: every load creates fresh instances
+    FIdentityMap: IdOpfIdentityMap;
     // cached write statements: SQL of a stable table configuration does not
     // change between calls, so Add/Modify/Remove reuse it instead of
     // rebuilding it (and a builder instance) on every call
@@ -435,6 +468,15 @@ type
     procedure SetTable(AValue: TTable);
     procedure InvalidateSqlCache;
     procedure CheckBuilderTableName;
+    // The identity-map maintenance of the single-entity and write paths,
+    // no-ops while FIdentityMap is nil: after a single-entity fill the
+    // tracked instance of the row is kept in sync (refilled from the same
+    // row) or a twin filled from it is tracked - the passed entity stays
+    // the caller's; after Add the inserted row is tracked as a stub twin
+    // (the first load refills it); after Remove the lookup entry goes
+    procedure IdentitySyncFilled(AEntity: T3);
+    procedure IdentityTrackAdded(AEntity: T3);
+    procedure IdentityEvictRemoved(AEntity: T3);
     // Builds FConnection/FQuery/FTable for both constructors: the query is
     // owned by this OPF (T2.Create(Self, AConnection)), so the whole
     // statement machinery dies with the OPF no matter who owns the OPF
@@ -447,6 +489,16 @@ type
     // per row. nil outside row loops. Protected so relation loaders in
     // dOpfRelations can publish their own mappings to the same hook.
     FResolvedFields: TdFieldProps;
+    // The framed identity key of AEntity by the table's primary keys
+    // (GetKeyPropValue per component, dFrameKeyComponent framing), ''
+    // while no map is set or when a key component is empty (the entity
+    // has no identity). Protected so the relation loaders share it for
+    // their owner entities
+    function EntityKeyOf(AEntity: T3): string;
+    // The framed identity key of the current result-set row by the
+    // table's primary keys, '' while no map is set or when a key column
+    // is missing from the result set or NULL (the row has no identity)
+    function CurrentRowKey: string;
     function CreateTable: TTable; virtual;
     procedure FreeTable; virtual;
     procedure CheckEntity(AEntity: T3); virtual;
@@ -515,6 +567,13 @@ type
     procedure Discard; virtual;
     property Connection: T1 read FConnection;
     property Query: T2 read FQuery;
+    // The identity map of the session this OPF belongs to (nil for OPFs
+    // outside a session): when set, loads resolve rows to the tracked
+    // instances (one instance per row per session), Add registers the
+    // inserted row and Remove evicts it. The lists the OPF fills stop
+    // owning their items - the session owns every tracked instance until
+    // it dies. Written only by the session OPF constructors
+    property IdentityMap: IdOpfIdentityMap read FIdentityMap write FIdentityMap;
     property Table: TTable read FTable write SetTable;
     // deprecated since 3.3: sentinel-NULL mapping, replaced by the
     // nullable wrappers (dNullable); kept until 4.0
@@ -2302,6 +2361,105 @@ begin
   GetConditions(Result, AIgnoreProperties);
 end;
 
+function TdGOpf.EntityKeyOf(AEntity: T3): string;
+var
+  I: Integer;
+  Part: string;
+begin
+  Result := '';
+  if FIdentityMap = nil then
+    Exit;
+  for I := 0 to FTable.PrimaryKeys.Count - 1 do
+  begin
+    Part := GetKeyPropValue(AEntity, FTable.PrimaryKeys[I]);
+    // an empty component (a missing or unset key property) means the
+    // entity has no identity
+    if Part = '' then
+      Exit('');
+    Result := Result + dFrameKeyComponent(Part);
+  end;
+end;
+
+function TdGOpf.CurrentRowKey: string;
+var
+  I: Integer;
+  Field: TField;
+begin
+  Result := '';
+  if FIdentityMap = nil then
+    Exit;
+  for I := 0 to FTable.PrimaryKeys.Count - 1 do
+  begin
+    Field := FQuery.Fields.FindField(FTable.PrimaryKeys[I]);
+    // a missing or NULL key column means the row has no identity (a raw
+    // SQL Search may not even project the primary keys)
+    if (Field = nil) or Field.IsNull then
+      Exit('');
+    Result := Result + dFrameKeyComponent(Field.AsString);
+  end;
+end;
+
+procedure TdGOpf.IdentitySyncFilled(AEntity: T3);
+var
+  Key: string;
+  Tracked: TObject;
+begin
+  Key := EntityKeyOf(AEntity);
+  if Key = '' then
+    Exit;
+  Tracked := FIdentityMap.FindInstance(T3, Key);
+  if Tracked <> nil then
+    // row wins state: the tracked instance is refilled from the same row
+    // the caller's object was just filled from
+    GetFields(Tracked)
+  else
+  begin
+    // first sight of the row: track a twin filled from it (the cursor is
+    // still on the row), the passed entity stays the caller's own object
+    Tracked := T3.Create;
+    try
+      GetFields(Tracked);
+    except
+      Tracked.Free;
+      raise;
+    end;
+    FIdentityMap.TrackInstance(T3, Key, Tracked);
+  end;
+end;
+
+procedure TdGOpf.IdentityTrackAdded(AEntity: T3);
+var
+  Key: string;
+  Twin: T3;
+begin
+  Key := EntityKeyOf(AEntity);
+  if Key = '' then
+    Exit;
+  if FIdentityMap.FindInstance(T3, Key) <> nil then
+    Exit; // the row is already tracked (SaveWithRelations can re-add)
+  // a stub is enough: the session owns it and the first load refills it
+  // from its row (row wins state)
+  Twin := T3.Create;
+  try
+    FIdentityMap.TrackInstance(T3, Key, Twin);
+  except
+    Twin.Free;
+    raise;
+  end;
+end;
+
+procedure TdGOpf.IdentityEvictRemoved(AEntity: T3);
+var
+  Key: string;
+begin
+  Key := EntityKeyOf(AEntity);
+  if Key <> '' then
+    // only the lookup entry goes; the instance itself stays in the map's
+    // storage until the session dies, so references taken before keep
+    // pointing at a live object
+    FIdentityMap.EvictInstance(T3, Key);
+end;
+
 procedure TdGOpf.CheckEntity(AEntity: T3);
 begin
   if not Assigned(AEntity) then
@@ -2346,7 +2504,10 @@ begin
   FQuery.Open;
   Result := FQuery.Count > 0;
   if Result and AFillingObjectFilter then
+  begin
     GetFields(AEntity);
+    IdentitySyncFilled(AEntity);
+  end;
 end;
 
 function TdGOpf.InternalCriteriaFind(AEntity: T3; AEntities: TEntities;
@@ -2382,7 +2543,10 @@ begin
   if Result then
   begin
     if Assigned(AEntity) and AFillingObjectFilter then
+    begin
       GetFields(AEntity);
+      IdentitySyncFilled(AEntity);
+    end;
     if Assigned(AEntities) then
       PopulateEntities(AEntities);
   end;
@@ -2391,7 +2555,9 @@ end;
 procedure TdGOpf.PopulateEntities(AEntities: TEntities);
 var
   E: T3;
+  Key: string;
   RP, Saved: TdFieldProps;
+  Tracked: TObject;
 begin
   // the field list is stable for the whole result set: resolve it against
   // the entity class once, then let the virtual GetFields fill every row
@@ -2400,12 +2566,41 @@ begin
   RP := dUtils.dResolveFields(T3, FQuery.Fields);
   Saved := FResolvedFields;
   FResolvedFields := RP;
+  // a session OPF hands out instances the session owns: the list must not
+  // free them with itself, the identity map's storage does
+  if FIdentityMap <> nil then
+    AEntities.FreeObjects := False;
   try
     FQuery.First;
     while not FQuery.EOF do
     begin
-      E := T3.Create;
-      GetFields(E);
+      Key := CurrentRowKey;
+      Tracked := nil;
+      if Key <> '' then
+        Tracked := FIdentityMap.FindInstance(T3, Key);
+      if Tracked <> nil then
+      begin
+        // row wins state: the tracked instance comes back and is refilled
+        // from the row - one instance per row is the identity map's
+        // promise, the state stays as fresh as the last query brought it
+        E := T3(Tracked);
+        GetFields(E);
+      end
+      else
+      begin
+        E := T3.Create;
+        GetFields(E);
+        if FIdentityMap <> nil then
+        begin
+          if Key <> '' then
+            FIdentityMap.TrackInstance(T3, Key, E)
+          else
+            // a row without identity (a NULL or missing key column) still
+            // needs an owner: tracked without a lookup entry, it lives in
+            // the map's storage like it would have lived in an owning list
+            FIdentityMap.TrackUnidentified(E);
+        end;
+      end;
       AEntities.Add(E);
       FQuery.Next;
     end;
@@ -2518,7 +2713,10 @@ begin
   if Result then
   begin
     if AFillingObjectFilter then
+    begin
       GetFields(AEntity);
+      IdentitySyncFilled(AEntity);
+    end;
     PopulateEntities(AEntities);
   end;
 end;
@@ -2583,6 +2781,9 @@ begin
       SetKeyPropValue(AEntity, FTable.PrimaryKeys[0], NewId);
   end;
   DoUpdated(AEntity);
+  // the row is in and its key is known: track it (as a stub twin - the
+  // first load refills it), so the session keeps one instance per row
+  IdentityTrackAdded(AEntity);
 end;
 
 procedure TdGOpf.Modify(AEntity: T3; const AIgnorePrimaryKeys: Boolean);
@@ -2640,6 +2841,10 @@ begin
   SetParams(AEntity);
   FQuery.Execute;
   DoUpdated(AEntity);
+  // the row is gone: drop its lookup entry, so a later load creates a
+  // fresh instance instead of returning the deleted row's stale one (the
+  // instance itself stays in the session's storage until the session dies)
+  IdentityEvictRemoved(AEntity);
 end;
 
 procedure TdGOpf.Commit;

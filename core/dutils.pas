@@ -63,6 +63,10 @@ procedure dSetParams(AObject: TObject; AParams: TParams;
 function GetKeyPropValue(AObject: TObject; const APropName: string): string;
 procedure SetKeyPropValue(AObject: TObject; const APropName: string;
   const AValue: Int64);
+// Frames one identity-map key component: length-prefixed, so a composite
+// key ('a', 'b') stays distinct from the single key 'a:b' that contains
+// the delimiter (the encoding LoadWith has always used for its row keys)
+function dFrameKeyComponent(const AValue: string): string;
 
 implementation
 
@@ -395,6 +399,11 @@ begin
     tkInteger, tkInt64, tkQWord:
       SetInt64Prop(AObject, PropInfo, AValue);
   end;
+end;
+
+function dFrameKeyComponent(const AValue: string): string;
+begin
+  Result := IntToStr(Length(AValue)) + ':' + AValue;
 end;
 
 procedure dParameterizeSQL(var ASql: string; AParams: TParams;

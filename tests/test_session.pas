@@ -50,6 +50,8 @@ type
     procedure AddPersonAndRaiseProc;
     procedure AssertPersonCount(AExpected: Integer);
     procedure SeedOrdersFor(ARel: TRelPersonSessionOpf);
+    // How many person rows the session's identity map tracks
+    function TrackedPersons: Integer;
   public
     procedure SetUp; override;
     procedure TearDown; override;
@@ -70,6 +72,14 @@ type
     procedure TestRelationalSessionOpfLoadsRelation;
     procedure TestGetRelatedObjectListIsCopyView;
     procedure TestUnloadRelationFreesCachedValue;
+    // the identity map (stage 13)
+    procedure TestListReturnsSameInstance;
+    procedure TestFindListOverloadReturnsSameInstance;
+    procedure TestSingleEntityFindKeepsOneTrackedInstance;
+    procedure TestAddRegistersTrackedInstance;
+    procedure TestRemoveEvictsTrackedInstance;
+    procedure TestSessionListDoesNotOwnItsEntities;
+    procedure TestPlainOpfStaysUntracked;
   end;
 
 implementation
@@ -466,6 +476,187 @@ begin
     Rel.Entity.GetRelationValue('Orders'));
   Rel.LoadRelation('Orders');
   AssertEquals(2, TObjectList(Rel.GetRelatedObject('Orders')).Count);
+end;
+
+function TTestSession.TrackedPersons: Integer;
+var
+  Map: IdOpfIdentityMap;
+begin
+  Map := FSess.IdentityMap;
+  Result := Map.TrackedCount(TSessionPerson);
+end;
+
+procedure TTestSession.TestListReturnsSameInstance;
+var
+  Opf: TPersonSessionOpf;
+  L1, L2: TPersonSessionOpf.TEntities;
+begin
+  Opf := TPersonSessionOpf.Create(FSess);
+  Opf.Entity.Name := 'Waldir';
+  Opf.Add;
+  L1 := TPersonSessionOpf.TEntities.Create;
+  L2 := TPersonSessionOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.List(L1));
+    AssertTrue(Opf.List(L2));
+    // one row = one instance per session, whichever load resolved it
+    AssertSame('two loads of one row hand out one instance', L1[0], L2[0]);
+    AssertEquals(1, TrackedPersons);
+  finally
+    L2.Free;
+    L1.Free;
+  end;
+end;
+
+procedure TTestSession.TestFindListOverloadReturnsSameInstance;
+var
+  Opf: TPersonSessionOpf;
+  L1, L2: TPersonSessionOpf.TEntities;
+  Crit: TdCriteria;
+begin
+  Opf := TPersonSessionOpf.Create(FSess);
+  Opf.Entity.Name := 'Waldir';
+  Opf.Add;
+  Crit := TdCriteria.Create;
+  L1 := TPersonSessionOpf.TEntities.Create;
+  L2 := TPersonSessionOpf.TEntities.Create;
+  try
+    Crit.Eq('name', 'Waldir');
+    AssertTrue(Opf.Find(L1, Crit));
+    AssertTrue(Opf.Find(L2, Crit));
+    AssertSame('the list-filling Find goes through the map too',
+      L1[0], L2[0]);
+    AssertEquals(1, TrackedPersons);
+  finally
+    L2.Free;
+    L1.Free;
+    Crit.Free;
+  end;
+end;
+
+procedure TTestSession.TestSingleEntityFindKeepsOneTrackedInstance;
+var
+  Opf: TPersonSessionOpf;
+  L: TPersonSessionOpf.TEntities;
+  Crit: TdCriteria;
+begin
+  Opf := TPersonSessionOpf.Create(FSess);
+  Opf.Entity.Name := 'Waldir';
+  Opf.Add;
+  AssertEquals('Add tracks the inserted row', 1, TrackedPersons);
+  Crit := TdCriteria.Create;
+  try
+    Crit.Eq('name', 'Waldir');
+    L := TPersonSessionOpf.TEntities.Create;
+    try
+      AssertTrue(Opf.List(L));
+      AssertEquals('the List re-resolves the tracked row', 1, TrackedPersons);
+      // the single-entity Find fills the OPF's Entity (its contract
+      // stays) and keeps the tracked instance - no twin appears
+      AssertTrue(Opf.Find(Crit));
+      AssertEquals('Waldir', Opf.Entity.Name);
+      AssertEquals('the single-entity Find adds no second instance',
+        1, TrackedPersons);
+    finally
+      L.Free;
+    end;
+  finally
+    Crit.Free;
+  end;
+end;
+
+procedure TTestSession.TestAddRegistersTrackedInstance;
+var
+  Opf: TPersonSessionOpf;
+  L: TPersonSessionOpf.TEntities;
+begin
+  Opf := TPersonSessionOpf.Create(FSess);
+  Opf.Entity.Name := 'Waldir';
+  Opf.Add;
+  AssertEquals('the inserted row is tracked right after Add', 1, TrackedPersons);
+  // loads after the Add resolve to the stub the Add tracked and refill it
+  L := TPersonSessionOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.List(L));
+    AssertEquals('the loaded row is the tracked stub, refilled', 1, TrackedPersons);
+    AssertEquals('Waldir', L[0].Name);
+  finally
+    L.Free;
+  end;
+end;
+
+procedure TTestSession.TestRemoveEvictsTrackedInstance;
+var
+  Opf: TPersonSessionOpf;
+  L: TPersonSessionOpf.TEntities;
+  FirstInstance: TSessionPerson;
+begin
+  Opf := TPersonSessionOpf.Create(FSess);
+  Opf.Entity.Name := 'Waldir';
+  Opf.Add;
+  L := TPersonSessionOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.List(L));
+    FirstInstance := L[0];
+    AssertEquals(1, TrackedPersons);
+    Opf.Remove(FirstInstance);
+    AssertEquals('Remove evicts the lookup entry', 0, TrackedPersons);
+    // the instance itself survives - the session owns it until the
+    // session dies, so references taken before stay live
+    AssertEquals('Waldir', FirstInstance.Name);
+  finally
+    L.Free;
+  end;
+end;
+
+procedure TTestSession.TestSessionListDoesNotOwnItsEntities;
+var
+  Opf: TPersonSessionOpf;
+  L: TPersonSessionOpf.TEntities;
+begin
+  Opf := TPersonSessionOpf.Create(FSess);
+  Opf.Entity.Name := 'Waldir';
+  Opf.Add;
+  L := TPersonSessionOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.List(L));
+    // the session owns every instance it handed out: the list must not
+    // free them with itself (it came in owning, the List turned it off)
+    AssertFalse('a session List fills a non-owning list', L.FreeObjects);
+  finally
+    L.Free; // the instance survives; the session frees it at TearDown
+  end;
+end;
+
+procedure TTestSession.TestPlainOpfStaysUntracked;
+var
+  Opf: TPlainPersonOpf;
+  SessOpf: TPersonSessionOpf;
+  L1, L2: TPlainPersonOpf.TEntities;
+begin
+  // a session OPF puts one row in, the plain OPF over the connection
+  // stays in the immediate world: fresh instances per load, owning lists
+  SessOpf := TPersonSessionOpf.Create(FSess);
+  SessOpf.Entity.Name := 'Waldir';
+  SessOpf.Add;
+  Opf := TPlainPersonOpf.Create(FCon, 'sessionperson');
+  try
+    L1 := TPlainPersonOpf.TEntities.Create;
+    L2 := TPlainPersonOpf.TEntities.Create;
+    try
+      AssertTrue(Opf.List(L1));
+      AssertTrue(Opf.List(L2));
+      AssertTrue('a plain OPF fills owning lists', L1.FreeObjects);
+      AssertNotSame('a plain OPF creates fresh instances per load',
+        L1[0], L2[0]);
+      AssertEquals('only the session OPF tracks', 1, TrackedPersons);
+    finally
+      L2.Free;
+      L1.Free;
+    end;
+  finally
+    Opf.Free;
+  end;
 end;
 
 initialization
