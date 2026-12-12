@@ -1,0 +1,514 @@
+unit test_session_uow;
+
+{$mode objfpc}{$H+}
+
+interface
+
+uses
+  fpcunit, testregistry, dOpf, dSQLdbBroker, dOpfSession, dOpfRelations,
+  dSqlBuilder, sqlite3conn, sqldb, Classes, SysUtils, Contnrs;
+
+type
+  { TUowPerson - the unit-of-work fixture person }
+  TUowPerson = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+    FAmount: Double;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+    property Amount: Double read FAmount write FAmount;
+  end;
+
+  TPersonUowOpf = specialize TdGSQLdbSessionOpf<TUowPerson>;
+  // a standalone (session-less) person OPF for the assertions
+  TPlainUowPersonOpf = specialize TdGSQLdbEntityOpf<TUowPerson>;
+
+  { TTestSessionUow - the deferred writes: the session work queue,
+    Flush/Apply/Rollback and the value-based dirty check }
+  TTestSessionUow = class(TTestCase)
+  private
+    FCon: TdSQLdbConnector;
+    FSess: TdSQLdbSession;
+    FPersonOpf: TPersonUowOpf;
+    FQueries: TStringList; // every logged statement, in order
+    FQueryCount: Integer;
+    function PersonOpf: TPersonUowOpf;
+    procedure CountQuery(const AType: TdLogType; const AMsg: string);
+    // Counts every statement from here on and keeps its text (FQueries)
+    // for the order assertions
+    procedure StartCounting;
+    procedure StopCounting;
+    function ExecutedCount: Integer;
+    function SqlCount(const AVerb: string): Integer;
+    // Index of the first statement containing AVerb (-1 without)
+    function SqlIndex(const AVerb: string): Integer;
+    procedure AssertPersonCount(AExpected: Integer;
+      const AMsg: string = '');
+    // How many person rows the session's identity map tracks
+    function TrackedPersons: Integer;
+  public
+    procedure SetUp; override;
+    procedure TearDown; override;
+  published
+    procedure TestDeferredAddWritesNothingUntilFlush;
+    procedure TestFlushInsertWritesRowAndSetsPk;
+    procedure TestTrackedUnchangedNoUpdate;
+    procedure TestTrackedDirtyExactlyOneUpdate;
+    procedure TestSessionUpdateOneShot;
+    procedure TestUpdateAfterInsertStaysInsert;
+    procedure TestDeleteFromQueue;
+    procedure TestInsertBeforeDeleteOrder;
+    procedure TestApplyFlushesAndCommits;
+    procedure TestRollbackClearsQueueWithoutWriting;
+    procedure TestRepeatedTrackNoDuplicate;
+    procedure TestCompatFlushKeepsImplicitTransaction;
+    procedure TestStrictFlushRequiresExplicitTransaction;
+    procedure TestRegisterWithoutOpfRaisesBeforeQueueing;
+    procedure TestImmediateDefaultUntouched;
+  end;
+
+implementation
+
+procedure TUowPerson.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // no relations of its own
+end;
+
+procedure TTestSessionUow.SetUp;
+var
+  Q: TdSQLdbQuery;
+begin
+  FCon := TdSQLdbConnector.Create(nil);
+  FCon.Driver := 'sqlite3';
+  FCon.Database := ':memory:';
+  FCon.Connect;
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uowperson (id integer primary key autoincrement, ' +
+      'name varchar(100), amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  // SQLdb auto-starts the transaction on Execute; close it so that every
+  // test starts with no active transaction.
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess := TdSQLdbSession.Create(FCon);
+  FPersonOpf := nil;
+  FQueries := TStringList.Create;
+  FQueryCount := 0;
+end;
+
+procedure TTestSessionUow.TearDown;
+begin
+  StopCounting;
+  FQueries.Free;
+  FPersonOpf := nil; // owned by the session, freed with it
+  FreeAndNil(FSess);
+  if FCon <> nil then
+  begin
+    FCon.Disconnect;
+    FCon.Free;
+    FCon := nil;
+  end;
+end;
+
+function TTestSessionUow.PersonOpf: TPersonUowOpf;
+begin
+  // one OPF per entity class per session, created lazily
+  if FPersonOpf = nil then
+    FPersonOpf := TPersonUowOpf.Create(FSess);
+  Result := FPersonOpf;
+end;
+
+procedure TTestSessionUow.CountQuery(const AType: TdLogType;
+  const AMsg: string);
+begin
+  // TdGQuery.Open/Execute log every statement through the connection
+  // logger right before it runs, so counting ltSQL records counts
+  // queries without touching production code
+  if AType = ltSQL then
+    if (Pos('Trying Query.Open:', AMsg) > 0) or
+      (Pos('Trying Query.Execute:', AMsg) > 0) then
+    begin
+      Inc(FQueryCount);
+      FQueries.Add(AMsg);
+    end;
+end;
+
+procedure TTestSessionUow.StartCounting;
+begin
+  FQueries.Clear;
+  FQueryCount := 0;
+  FCon.Logger.OnLogging := @CountQuery;
+  FCon.Logger.Active := True;
+end;
+
+procedure TTestSessionUow.StopCounting;
+begin
+  if FCon <> nil then
+  begin
+    FCon.Logger.Active := False;
+    FCon.Logger.OnLogging := nil;
+  end;
+end;
+
+function TTestSessionUow.ExecutedCount: Integer;
+begin
+  Result := FQueryCount;
+end;
+
+function TTestSessionUow.SqlCount(const AVerb: string): Integer;
+var
+  I: Integer;
+begin
+  Result := 0;
+  for I := 0 to FQueries.Count - 1 do
+    if Pos(AVerb, FQueries[I]) > 0 then
+      Inc(Result);
+end;
+
+function TTestSessionUow.SqlIndex(const AVerb: string): Integer;
+var
+  I: Integer;
+begin
+  Result := -1;
+  for I := 0 to FQueries.Count - 1 do
+    if Pos(AVerb, FQueries[I]) > 0 then
+      Exit(I);
+end;
+
+procedure TTestSessionUow.AssertPersonCount(AExpected: Integer;
+  const AMsg: string);
+var
+  Opf: TPlainUowPersonOpf;
+  Pers: TPlainUowPersonOpf.TEntities;
+begin
+  Opf := TPlainUowPersonOpf.Create(FCon, 'uowperson');
+  try
+    Pers := TPlainUowPersonOpf.TEntities.Create;
+    try
+      Opf.List(Pers);
+      if AMsg <> '' then
+        AssertEquals(AMsg, AExpected, Pers.Count)
+      else
+        AssertEquals(AExpected, Pers.Count);
+    finally
+      Pers.Free;
+    end;
+  finally
+    Opf.Free;
+  end;
+end;
+
+function TTestSessionUow.TrackedPersons: Integer;
+var
+  Map: IdOpfIdentityMap;
+begin
+  Map := FSess.IdentityMap;
+  Result := Map.TrackedCount(TUowPerson);
+end;
+
+procedure TTestSessionUow.TestDeferredAddWritesNothingUntilFlush;
+begin
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  AssertEquals('the work is queued', 1, FSess.PendingCount);
+  AssertEquals('no SQL ran yet', 0, ExecutedCount);
+  AssertPersonCount(0, 'the row is not in the database');
+end;
+
+procedure TTestSessionUow.TestFlushInsertWritesRowAndSetsPk;
+begin
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  StartCounting;
+  FSess.Flush;
+  AssertEquals('one INSERT executed', 1, SqlCount('INSERT'));
+  // the generated key lands in the queued instance
+  AssertTrue('the DB key lands in the queued entity', PersonOpf.Entity.Id > 0);
+  AssertEquals('the inserted row is tracked in the identity map', 1,
+    TrackedPersons);
+  AssertPersonCount(1, 'the row is in the database');
+end;
+
+procedure TTestSessionUow.TestTrackedUnchangedNoUpdate;
+var
+  L: TPersonUowOpf.TEntities;
+begin
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Deferred := True;
+  L := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(L));
+    FSess.Track(L[0]);
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('an unchanged tracked entity writes nothing', 0,
+      SqlCount('UPDATE'));
+    AssertEquals('no statement at all', 0, ExecutedCount);
+  finally
+    L.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestTrackedDirtyExactlyOneUpdate;
+var
+  L, R: TPersonUowOpf.TEntities;
+  Opf: TPlainUowPersonOpf;
+begin
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Deferred := True;
+  L := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(L));
+    // register first, then edit: the registration takes the snapshot
+    FSess.Track(L[0]);
+    L[0].Name := 'Changed';
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('the dirty entity is one UPDATE', 1, SqlCount('UPDATE'));
+    StopCounting;
+    AssertPersonCount(1, 'the change reached the database');
+    Opf := TPlainUowPersonOpf.Create(FCon, 'uowperson');
+    R := TPlainUowPersonOpf.TEntities.Create;
+    try
+      AssertTrue(Opf.List(R));
+      AssertEquals('a plain reload sees the new name', 'Changed',
+        R[0].Name);
+    finally
+      R.Free;
+      Opf.Free;
+    end;
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('the second flush writes nothing more', 0,
+      SqlCount('UPDATE'));
+  finally
+    L.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestSessionUpdateOneShot;
+var
+  L: TPersonUowOpf.TEntities;
+begin
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Deferred := True;
+  L := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(L));
+    FSess.Update(L[0]);
+    L[0].Name := 'ViaUpdate';
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('the registered update is one UPDATE', 1,
+      SqlCount('UPDATE'));
+  finally
+    L.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestUpdateAfterInsertStaysInsert;
+begin
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  // an update of a row this session has not inserted yet stays an
+  // insert: the flush would run the UPDATE against a missing row
+  FSess.Update(PersonOpf.Entity);
+  PersonOpf.Entity.Amount := 42;
+  StartCounting;
+  FSess.Flush;
+  AssertEquals('the insert stays the only write', 1, SqlCount('INSERT'));
+  AssertEquals('no UPDATE against the missing row', 0, SqlCount('UPDATE'));
+  AssertEquals('one entry per entity', 1, FSess.PendingCount);
+  AssertPersonCount(1, 'the row is in the database with its values');
+end;
+
+procedure TTestSessionUow.TestDeleteFromQueue;
+var
+  L: TPersonUowOpf.TEntities;
+begin
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Deferred := True;
+  L := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(L));
+    FSess.Delete(L[0]);
+    AssertEquals('the delete is queued', 1, FSess.PendingCount);
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('one DELETE executed', 1, SqlCount('DELETE'));
+    AssertPersonCount(0, 'the row is gone');
+    AssertEquals('the executed entry left the queue', 0, FSess.PendingCount);
+  finally
+    L.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestInsertBeforeDeleteOrder;
+var
+  L: TPersonUowOpf.TEntities;
+begin
+  PersonOpf.Entity.Name := 'Old';
+  PersonOpf.Add;
+  FSess.Deferred := True;
+  L := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(L));
+    FSess.Delete(L[0]);
+    PersonOpf.Entity.Name := 'New';
+    PersonOpf.Add;
+    StartCounting;
+    FSess.Flush;
+    // the phases run inserts before deletes, whatever the queue order
+    AssertTrue('the insert ran', SqlIndex('INSERT') >= 0);
+    AssertTrue('the delete ran', SqlIndex('DELETE') >= 0);
+    AssertTrue('the INSERT ran before the DELETE',
+      SqlIndex('INSERT') < SqlIndex('DELETE'));
+  finally
+    L.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestApplyFlushesAndCommits;
+begin
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  StartCounting;
+  FSess.Apply;
+  AssertEquals('Apply flushed the queue', 1, SqlCount('INSERT'));
+  AssertFalse('Apply committed', FSess.InTransaction);
+  AssertPersonCount(1, 'the committed row is in the database');
+end;
+
+procedure TTestSessionUow.TestRollbackClearsQueueWithoutWriting;
+begin
+  FSess.StartTransaction;
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  AssertEquals('the work is queued', 1, FSess.PendingCount);
+  StartCounting;
+  FSess.Rollback;
+  AssertEquals('the rollback cleared the queue', 0, FSess.PendingCount);
+  AssertEquals('nothing was written', 0, ExecutedCount);
+  AssertPersonCount(0, 'nothing reached the database');
+end;
+
+procedure TTestSessionUow.TestRepeatedTrackNoDuplicate;
+var
+  L: TPersonUowOpf.TEntities;
+begin
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Deferred := True;
+  L := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(L));
+    FSess.Track(L[0]);
+    FSess.Track(L[0]);
+    AssertEquals('one entry per entity', 1, FSess.PendingCount);
+    L[0].Name := 'Twice';
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('one UPDATE despite the repeated track', 1,
+      SqlCount('UPDATE'));
+  finally
+    L.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestCompatFlushKeepsImplicitTransaction;
+begin
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  AssertFalse(FSess.InTransaction);
+  FSess.Flush;
+  AssertTrue('the implicit transaction carries the flush',
+    FSess.InTransaction);
+end;
+
+procedure TTestSessionUow.TestStrictFlushRequiresExplicitTransaction;
+begin
+  FCon.StrictTransactions := True;
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  try
+    FSess.Flush;
+    Fail('strict mode must refuse the flush without a transaction');
+  except
+    on E: EdQuery do
+      AssertTrue(Pos('explicit transaction', E.Message) > 0);
+  end;
+  AssertEquals('the queue survives the refused flush', 1,
+    FSess.PendingCount);
+  FSess.StartTransaction;
+  StartCounting;
+  FSess.Flush;
+  AssertEquals('the flush succeeds inside the transaction', 1,
+    SqlCount('INSERT'));
+  FSess.Commit;
+  AssertPersonCount(1, 'the committed row is in the database');
+end;
+
+procedure TTestSessionUow.TestRegisterWithoutOpfRaisesBeforeQueueing;
+var
+  E: TUowPerson;
+begin
+  // an entity of a class with no cached session OPF has no write
+  // executor: the registration refuses before anything is queued
+  E := TUowPerson.Create;
+  try
+    try
+      FSess.Insert(E);
+      Fail('the registration must refuse a class without a session OPF');
+    except
+      on EdOpf do
+        AssertTrue('nothing was queued', FSess.PendingCount = 0);
+    end;
+    // after the OPF exists the same registration goes through
+    PersonOpf;
+    FSess.Insert(E);
+    AssertEquals('the work is queued', 1, FSess.PendingCount);
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('the flush inserted the entity', 1, SqlCount('INSERT'));
+    AssertTrue('the DB key landed in the queued instance', E.Id > 0);
+  finally
+    // the caller's object: the map owns its stub twin, not this one
+    E.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestImmediateDefaultUntouched;
+begin
+  // without Deferred the session OPF writes right away, as before
+  PersonOpf.Entity.Name := 'Waldir';
+  StartCounting;
+  PersonOpf.Add;
+  AssertEquals('the immediate Add wrote the row at once', 1,
+    SqlCount('INSERT'));
+  AssertEquals('the immediate Add queues nothing', 0, FSess.PendingCount);
+  AssertPersonCount(1);
+end;
+
+initialization
+  RegisterTest(TTestSessionUow);
+end.
