@@ -99,9 +99,11 @@ type
     - An OPF freed early by the caller is dropped from the cache through
       the same notification; the cache never holds a freed object.
 
-    This cache is also the base for the identity map (roadmap stage 13):
-    one OPF per entity class per session is the single place a session
-    can route "the entity of key K" through. }
+    The session also carries the identity map (TdIdentityMap below): one
+    OPF per entity class per session is the single place a session can
+    route "the entity of key K" through, and the OPFs receive the map in
+    their constructors (see the broker's session OPF classes), so every
+    load of one row resolves to one instance until the session dies. }
   generic TdGSession<TConnection> = class(TdComponent)
   private type
     // Non-owning on purpose: every cached OPF notifies the session of its

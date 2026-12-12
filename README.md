@@ -429,8 +429,7 @@ end;
   class is unregistered).
 - **One OPF per entity class per session.** A second `TPersonOpf.Create`
   over the same session raises `EdOpf`; everything routes through the
-  cached instance (this cache is also the base for the identity map
-  planned for dOPF 4.x). Two sessions over one connection keep their own
+  cached instance. Two sessions over one connection keep their own
   OPFs.
 - The typed entry point is the specialization alias rather than a
   `Sess.Opf<TPerson>` method: FPC 3.2.2 supports no generic methods, and
@@ -445,6 +444,36 @@ end;
   notification: the cached OPFs are dropped and every later session call
   raises `EdOpf` — a dead session answers, it does not touch a dangling
   connection.
+
+### The identity map
+
+A session OPF keeps an identity map (`TdIdentityMap`): one live instance
+per database row per session. Whatever loads a row — `List`, `Find`, the
+relation loaders, `LoadWith` — hands out the same instance and refreshes
+its state from the fresh query result: the row wins the state, the map
+wins the identity. The map owns every instance it tracks, until the
+session dies:
+
+- the lists a session OPF fills are turned non-owning — freeing them never
+  frees the instances, the session does. Never free a session-tracked
+  instance yourself, and do not keep references past the session;
+- `Add` tracks the inserted row right away (as a stub instance the first
+  load refills), so subsequent loads resolve to one instance;
+- `Remove` evicts the row's lookup entry — a later load creates a fresh
+  instance, while the removed one stays alive until the session ends
+  (references handed out before remain valid);
+- the single-entity `Find`/`Get` fill the passed object as everywhere
+  else and keep the tracked instance in sync from the same row — the
+  passed object remains yours;
+- rows without a key (a NULL key column, raw SQL that does not project
+  the primary keys) load as fresh instances each time;
+- to-many children and loaded rows are tracked; HasOne/BelongsTo targets
+  are not — the entity owns them, as the contract below says.
+
+Outside a session nothing changes: every OPF over a bare connection keeps
+the immediate, owning behavior described below. The unit of work that
+builds on the map (deferred writes, dirty-check `Flush`) is planned
+next.
 
 ### The ownership contract
 
@@ -465,8 +494,10 @@ Who frees what, everywhere in dOPF:
 - **An entity owns its loaded relations** (`TdRelationalEntity`): the
   HasOne target and the HasMany/BelongsToMany lists of one entity are
   freed with the entity, replaced when re-loaded, and freed early by
-  `UnloadRelation` — references taken before become invalid, the next
-  load queries again.
+  `UnloadRelation` — references to the list taken before become invalid,
+  the next load queries again. Under a session the lists hold no ownership
+  of their items: the identity map owns the children, so unloading frees
+  the list while the children stay alive (tracked) in the session.
 - **An entity owns its nullable wrappers** (`TdNullable*`): created by
   the entity's lazy getter, freed and replaced by the property setter,
   freed with the entity. The mapping treats a nil wrapper as NULL — it
@@ -474,10 +505,12 @@ Who frees what, everywhere in dOPF:
 - **`GetRelatedObjectList` returns a non-owning copy** of the entity's
   list: free the returned list object freely, never its items — they
   stay with the entity.
-- **A `TEntities` list owns its entities**: `Find`/`List`/`LoadWith`
-  append freshly created rows and `TFPGObjectList` frees them with the
-  list. `SafeCastList` returns a non-owning typed view — free the view,
-  not its items.
+- **A `TEntities` list owns its entities** outside a session:
+  `Find`/`List`/`LoadWith` append freshly created rows and
+  `TFPGObjectList` frees them with the list. The lists a session OPF
+  fills are the exception — they come back non-owning, the identity map
+  owns the instances (see above). `SafeCastList` returns a non-owning
+  typed view — free the view, not its items.
 - Do not keep references past the death of their owner: after
   `UnloadRelation`, after freeing an entity, after freeing the session's
   OPF. The safe pattern is to re-request (`GetRelatedObject` reloads) or
