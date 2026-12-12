@@ -67,6 +67,14 @@ procedure SetKeyPropValue(AObject: TObject; const APropName: string;
 // key ('a', 'b') stays distinct from the single key 'a:b' that contains
 // the delimiter (the encoding LoadWith has always used for its row keys)
 function dFrameKeyComponent(const AValue: string): string;
+// Serializes the published property values of AObject into one comparable
+// string: a framed (dFrameKeyComponent) name+value component per value
+// property, nullable wrappers as their HasValue/Value state (a nil
+// wrapper or HasValue=False serializes as no value). Non-value kinds
+// (plain class references, methods) are skipped. The unit of work's
+// dirty check compares two snapshots of one entity - values only, so a
+// refill from an identical row never looks like a change
+function dSnapshotValues(AObject: TObject): string;
 
 implementation
 
@@ -404,6 +412,89 @@ end;
 function dFrameKeyComponent(const AValue: string): string;
 begin
   Result := IntToStr(Length(AValue)) + ':' + AValue;
+end;
+
+function dSnapshotValues(AObject: TObject): string;
+var
+  C, I: Integer;
+  PL: PPropList = nil;
+  PI: PPropInfo;
+  W: TObject;
+  VI: PPropInfo;
+
+  // one framed name+value component; FloatToStr is locale-dependent but
+  // both snapshots of one comparison serialize in the same process with
+  // the same settings, so the strings compare deterministically
+  procedure AddComponent(const AName, AValue: string);
+  begin
+    Result := Result + dFrameKeyComponent(AName) +
+      dFrameKeyComponent(AValue);
+  end;
+
+begin
+  if not Assigned(AObject) then
+    raise EdException.Create('AObject must not be nil.');
+  Result := '';
+  C := GetPropList(PTypeInfo(AObject.ClassInfo), PL);
+  if not Assigned(PL) then
+    Exit;
+  try
+    for I := 0 to Pred(C) do
+    begin
+      PI := PL^[I];
+      case PI^.PropType^.Kind of
+        tkAString:
+          AddComponent(PI^.Name, GetStrProp(AObject, PI));
+        tkChar:
+          AddComponent(PI^.Name, IntToStr(GetOrdProp(AObject, PI)));
+        tkInteger, tkInt64, tkQWord:
+          AddComponent(PI^.Name, IntToStr(GetInt64Prop(AObject, PI)));
+        tkBool:
+          AddComponent(PI^.Name,
+            IntToStr(Ord(GetOrdProp(AObject, PI) <> 0)));
+        tkFloat:
+          AddComponent(PI^.Name, FloatToStr(GetFloatProp(AObject, PI)));
+        tkEnumeration:
+          AddComponent(PI^.Name, GetEnumProp(AObject, PI));
+        tkSet:
+          AddComponent(PI^.Name, GetSetProp(AObject, PI, False));
+        tkClass:
+          // a nullable wrapper serializes as its HasValue/Value state,
+          // every other class property carries no comparable value
+          if IsNullableProp(PI) then
+          begin
+            // the getter may create the wrapper, like the mapping does
+            W := GetObjectProp(AObject, PI);
+            if W = nil then
+              AddComponent(PI^.Name, 'nil')
+            else if GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0 then
+              AddComponent(PI^.Name, 'null')
+            else
+            begin
+              VI := GetPropInfo(W, 'Value');
+              if not NullableKindSupported(VI) then
+                AddComponent(PI^.Name, 'unsupported')
+              else
+                case VI^.PropType^.Kind of
+                  tkAString:
+                    AddComponent(PI^.Name, GetStrProp(W, VI));
+                  tkChar:
+                    AddComponent(PI^.Name, IntToStr(GetOrdProp(W, VI)));
+                  tkInteger, tkInt64, tkQWord:
+                    AddComponent(PI^.Name, IntToStr(GetInt64Prop(W, VI)));
+                  tkBool:
+                    AddComponent(PI^.Name,
+                      IntToStr(Ord(GetOrdProp(W, VI) <> 0)));
+                  tkFloat:
+                    AddComponent(PI^.Name, FloatToStr(GetFloatProp(W, VI)));
+                end;
+            end;
+          end;
+      end;
+    end;
+  finally
+    FreeMem(PL);
+  end;
 end;
 
 procedure dParameterizeSQL(var ASql: string; AParams: TParams;

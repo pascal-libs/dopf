@@ -84,6 +84,10 @@ type
     IgnoreProps: Boolean; // the Remove AIgnoreProperties flag
   end;
 
+  { TdWorkTargetFunc - the executor lookup Flush is given: the session
+    resolves an entity class to the cached session OPF's IdOpfWorkTarget. }
+  TdWorkTargetFunc = function(AClass: TClass): IdOpfWorkTarget of object;
+
   { TdUnitOfWork - the session's deferred-write queue (IdOpfWorkQueue):
     the write half of the unit of work, living next to the identity map.
     One entry per entity instance: an explicit operation (insert / update
@@ -117,6 +121,13 @@ type
     // the queue must not replay it); the entity instances stay with the
     // identity map
     procedure Clear;
+    // Executes the queue in phases: the queued inserts, then the
+    // dirty-checked entities (only those whose current values differ
+    // from their registration snapshot), then the deletes. A phase sees
+    // the entries queued before it started - work enqueued by the events
+    // of a flushed write waits for the next Flush. A failed statement
+    // aborts the Flush; the queue keeps what did not run yet
+    procedure Flush(AResolve: TdWorkTargetFunc);
     // How many entities are queued (tracked memberships included - tests,
     // diagnostics)
     function PendingCount: Integer;
@@ -201,6 +212,9 @@ type
     function GetDeferred: Boolean;
     procedure SetDeferred(AValue: Boolean);
     function GetPendingCount: Integer;
+    // The TdUnitOfWork.Flush resolver: the cached session OPF of AClass
+    // as the write executor, or an EdOpf error naming the class
+    function FindWorkTarget(AClass: TClass): IdOpfWorkTarget;
     // Removes the cache entry of Index and frees its OPF; the entry goes
     // out before the object dies, so the opRemove notification the dying
     // OPF sends finds an empty slot instead of a live entry to free again
@@ -239,6 +253,17 @@ type
     procedure Insert(AEntity: TObject);
     procedure Update(AEntity: TObject);
     procedure Delete(AEntity: TObject);
+    // Executes the queue: inserts, then the dirty-checked entities (only
+    // those whose values differ from their registration snapshot), then
+    // the deletes. Flush runs no transaction management of its own - the
+    // transaction model of the connection applies unchanged (an implicit
+    // transaction carries the writes, StrictTransactions still requires
+    // the explicit one)
+    procedure Flush;
+    // Flush + Commit: replays the queue and commits the transaction.
+    // Nothing flushed and no transaction active is an EdOpf error, not a
+    // silent no-op
+    procedure Apply;
     // Checked: after the connection died this raises like every other
     // call, the dangling reference never leaks out of the session
     property Connection: TConnection read GetConnection;
@@ -262,6 +287,9 @@ type
   end;
 
 implementation
+
+uses
+  dUtils; // the values snapshots of the dirty check
 
 { TdIdentityMap }
 
@@ -419,12 +447,20 @@ begin
 end;
 
 procedure TdUnitOfWork.EnqueueTrack(AEntity: TObject; AClass: TClass);
+var
+  E: TdWorkEntry;
 begin
   if AEntity = nil then
     raise EdOpf.Create('Track: the entity is not assigned.');
   // tracking only fills a gap: an entry with a pending operation keeps
   // it (a queued write must not be cancelled by a later Track)
-  EntryOf(AEntity, AClass, True);
+  E := EntryOf(AEntity, AClass, True);
+  // a new membership snapshots the values NOW: what changes after this
+  // call is the dirt the flush writes (register first, then edit). An
+  // insert entry re-snapshots at its execution, an explicit update keeps
+  // its own baseline, so only a fresh membership takes one here
+  if E.Snapshot = '' then
+    E.Snapshot := dSnapshotValues(AEntity);
 end;
 
 procedure TdUnitOfWork.EnqueueInsert(AEntity: TObject; AClass: TClass;
@@ -438,6 +474,8 @@ begin
   E.Kind := wkInsert;
   E.IgnorePK := AIgnorePK;
   E.IgnoreProps := False;
+  // no snapshot at enqueue time: the flush re-snapshots after the row
+  // is in (the generated primary key included)
 end;
 
 procedure TdUnitOfWork.EnqueueUpdate(AEntity: TObject; AClass: TClass;
@@ -449,11 +487,18 @@ begin
     raise EdOpf.Create('Update: the entity is not assigned.');
   E := EntryOf(AEntity, AClass, True);
   // an update of a row this session has not inserted yet stays an
-  // insert: the flush would run the UPDATE against a missing row
-  if E.Kind <> wkInsert then
-    E.Kind := wkUpdate;
+  // insert: the flush would run the UPDATE against a missing row, while
+  // the insert already carries the current values
+  if E.Kind = wkInsert then
+    Exit;
+  E.Kind := wkUpdate;
   E.IgnorePK := AIgnorePK;
   E.IgnoreProps := False;
+  // a fresh registration snapshots the values now (register first, then
+  // edit); an existing membership keeps its baseline snapshot, so the
+  // dirt measured at the flush is the dirt since it was first registered
+  if E.Snapshot = '' then
+    E.Snapshot := dSnapshotValues(AEntity);
 end;
 
 procedure TdUnitOfWork.EnqueueDelete(AEntity: TObject; AClass: TClass;
@@ -481,6 +526,8 @@ begin
   end;
   E.Kind := wkDelete;
   E.IgnoreProps := AIgnoreProps;
+  // a delete carries no values baseline
+  E.Snapshot := '';
 end;
 
 procedure TdUnitOfWork.Clear;
@@ -488,6 +535,91 @@ begin
   // the entries are owned; the entity instances they reference stay
   // with the identity map
   FEntries.Clear;
+end;
+
+procedure TdUnitOfWork.Flush(AResolve: TdWorkTargetFunc);
+var
+  E: TdWorkEntry;
+  I, N: Integer;
+  Phase: array of TdWorkEntry;
+  Target: IdOpfWorkTarget;
+begin
+  if not Assigned(AResolve) then
+    raise EdOpf.Create('Flush: the OPF resolver is not assigned.');
+
+  // every phase executes the entries queued before it started (captured
+  // into Phase first): work enqueued by the events of a flushed write
+  // belongs to the next Flush
+
+  // inserts first: the later phases see their rows, and each inserted
+  // entity joins the dirty-check set with its values as they are now
+  // (the generated primary key included)
+  N := 0;
+  SetLength(Phase, FEntries.Count);
+  for I := 0 to FEntries.Count - 1 do
+    if FEntries[I].Kind = wkInsert then
+    begin
+      Phase[N] := FEntries[I];
+      Inc(N);
+    end;
+  SetLength(Phase, N);
+  for I := 0 to N - 1 do
+  begin
+    E := Phase[I];
+    Target := AResolve(E.EntityClass);
+    Target.ExecuteInsert(E.Entity, E.IgnorePK);
+    E.Kind := wkTrack;
+    E.Snapshot := dSnapshotValues(E.Entity);
+  end;
+
+  // the dirty-check phase: tracked memberships and explicit updates
+  // write only when the values differ from the registration snapshot -
+  // an unchanged entity produces no UPDATE, a refill from an identical
+  // row never looks like a change
+  N := 0;
+  SetLength(Phase, FEntries.Count);
+  for I := 0 to FEntries.Count - 1 do
+    if FEntries[I].Kind in [wkTrack, wkUpdate] then
+    begin
+      Phase[N] := FEntries[I];
+      Inc(N);
+    end;
+  SetLength(Phase, N);
+  for I := 0 to N - 1 do
+  begin
+    E := Phase[I];
+    if dSnapshotValues(E.Entity) <> E.Snapshot then
+    begin
+      Target := AResolve(E.EntityClass);
+      Target.ExecuteUpdate(E.Entity, E.IgnorePK);
+      // clean again: the row now matches what the entity carries
+      E.Snapshot := dSnapshotValues(E.Entity);
+    end;
+    // a one-shot update demotes to the persistent membership, which
+    // keeps watching for later changes
+    E.Kind := wkTrack;
+  end;
+
+  // deletes last: a queued insert that was deleted above already left
+  // the queue, so every entry here names a row that exists (or existed)
+  N := 0;
+  SetLength(Phase, FEntries.Count);
+  for I := 0 to FEntries.Count - 1 do
+    if FEntries[I].Kind = wkDelete then
+    begin
+      Phase[N] := FEntries[I];
+      Inc(N);
+    end;
+  SetLength(Phase, N);
+  for I := 0 to N - 1 do
+  begin
+    E := Phase[I];
+    Target := AResolve(E.EntityClass);
+    Target.ExecuteDelete(E.Entity, E.IgnoreProps);
+    // executed: the entry leaves the queue (the instance stays with the
+    // identity map until the session dies)
+    FEntries.Delete(FEntries.IndexOf(E));
+  end;
 end;
 
 function TdUnitOfWork.PendingCount: Integer;
@@ -658,6 +790,43 @@ end;
 function TdGSession.GetPendingCount: Integer;
 begin
   Result := FWork.PendingCount;
+end;
+
+function TdGSession.FindWorkTarget(AClass: TClass): IdOpfWorkTarget;
+var
+  Opf: TComponent;
+begin
+  RequireConnection;
+  Opf := FindOpf(AClass);
+  // a class without a cached session OPF has no executor: say so before
+  // the first statement runs instead of failing half-way through
+  if (Opf = nil) or not Supports(Opf, IdOpfWorkTarget, Result) then
+    raise EdOpf.CreateFmt(
+      'The session has no OPF for class "%s" - create the class''s ' +
+      'session OPF before flushing its entities.', [AClass.ClassName]);
+end;
+
+procedure TdGSession.Flush;
+begin
+  RequireConnection;
+  // the cast is not cosmetic: FPC 3.2.2 refuses @FindWorkTarget plain -
+  // a method pointer whose result is an interface builds an anonymous
+  // procedural type it then calls incompatible with the named one
+  FWork.Flush(TdWorkTargetFunc(@FindWorkTarget));
+end;
+
+procedure TdGSession.Apply;
+begin
+  RequireConnection;
+  Flush;
+  // the flush wrote inside the connection's transaction; with nothing
+  // flushed and none active there is nothing to commit - an explicit
+  // error, not a silent no-op (the transaction contract of stage 2)
+  if not InTransaction then
+    raise EdOpf.Create(
+      'Apply: nothing to commit - the flush wrote nothing and no ' +
+      'transaction is active.');
+  Commit;
 end;
 
 procedure TdGSession.Track(AEntity: TObject);
