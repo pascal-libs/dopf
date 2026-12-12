@@ -430,39 +430,46 @@ type
     primitive types only, so the base OPF code carries no dependency on
     the session unit (no unit cycle). While the queue reports Deferred,
     the OPF write methods (Add/Modify/Remove) enqueue their work instead
-    of executing SQL; Flush later executes it through the OPF that owns
-    the table (IdOpfWorkTarget below). }
+    of executing SQL; Flush later replays the queued statements through
+    the executor method pointer each entry carries (TdWorkExec below -
+    an event-style method pointer, the same construct as OnClick, so an
+    exception raised inside a deferred write unwinds through plain
+    frames). }
+  TdWorkExec = procedure(AEntity: TObject; AFlag: Boolean) of object;
+
   IdOpfWorkQueue = interface
     // True while write calls must defer into the queue; checked at every
     // write call, so flipping the session's Deferred switch takes effect
     // for every session OPF at once
     function GetDeferred: Boolean;
     // Registers AEntity for the dirty check: Flush writes the entity
-    // when its current values differ from the snapshot taken here
-    procedure EnqueueTrack(AEntity: TObject; AClass: TClass);
+    // when its current values differ from the snapshot taken here.
+    // AUpdateExec is the executor the flush will run the UPDATE through
+    procedure EnqueueTrack(AEntity: TObject; AClass: TClass;
+      AUpdateExec: TdWorkExec);
     // Queues an INSERT of AEntity (executed at Flush); AIgnorePK carries
     // the Add flag (the primary key may come back from the database)
     procedure EnqueueInsert(AEntity: TObject; AClass: TClass;
-      AIgnorePK: Boolean);
+      AIgnorePK: Boolean; AExec: TdWorkExec);
     // Queues an UPDATE of AEntity (executed at Flush, dirty-checked)
     procedure EnqueueUpdate(AEntity: TObject; AClass: TClass;
-      AIgnorePK: Boolean);
+      AIgnorePK: Boolean; AExec: TdWorkExec);
     // Queues a DELETE of AEntity (executed at Flush, never dirty-checked)
     procedure EnqueueDelete(AEntity: TObject; AClass: TClass;
-      AIgnoreProps: Boolean);
+      AIgnoreProps: Boolean; AExec: TdWorkExec);
   end;
 
-  { IdOpfWorkTarget - the write executor the unit of work calls back at
-    Flush: one queued entry names its entity class, the session resolves
-    the class to this interface on the cached session OPF, and the OPF
-    runs the statement with its own SQL cache, events and identity-map
-    maintenance. Implemented by TdGOpf; the TObject parameters are the
-    entities the queue captured (cast back internally). }
+  { IdOpfWorkTarget - the executor factory the session reads when a unit
+    of work is registered: the session OPF hands out its write executors
+    (the TObject-taking Execute* methods below), which the queue entries
+    store as plain method pointers and Flush calls back. Implemented by
+    TdGOpf; queried only at registration time, never while an exception
+    unwinds. }
   IdOpfWorkTarget = interface
     ['{5C0A2E6A-9B4D-4E2F-8A31-D6E4F7B90C42}']
-    procedure ExecuteInsert(AEntity: TObject; AIgnorePK: Boolean);
-    procedure ExecuteUpdate(AEntity: TObject; AIgnorePK: Boolean);
-    procedure ExecuteDelete(AEntity: TObject; AIgnoreProps: Boolean);
+    function InsertExecutor: TdWorkExec;
+    function UpdateExecutor: TdWorkExec;
+    function DeleteExecutor: TdWorkExec;
   end;
 
   { TdGOpf }
@@ -509,7 +516,8 @@ type
     FDeleteVersion: Integer;
     // The immediate write bodies (extracted from Add/Modify/Remove so the
     // deferred diversion keeps the public methods thin): the deferred
-    // Flush reaches them through IdOpfWorkTarget.Execute*
+    // Flush reaches them through the Execute* methods the queue entries
+    // store as method pointers
     procedure WriteInsert(AEntity: T3;
       const AIgnorePrimaryKeys: Boolean);
     procedure WriteUpdate(AEntity: T3;
@@ -615,13 +623,19 @@ type
       const AIgnorePrimaryKeys: Boolean = True); virtual;
     procedure Remove(AEntity: T3;
       const AIgnoreProperties: Boolean = True); virtual;
-    // The IdOpfWorkTarget executor: the unit of work's Flush calls these
-    // to run the deferred statements through this OPF (the flags carry
-    // the Add/Modify/Remove arguments captured at enqueue time). They
-    // bypass the deferred diversion (they ARE the deferred execution)
+    // The IdOpfWorkTarget executor bodies: the unit of work's queued
+    // entries call these through their TdWorkExec method pointers to run
+    // the deferred statements through this OPF (the flag carries the
+    // Add/Modify/Remove argument captured at enqueue time). They bypass
+    // the deferred diversion (they ARE the deferred execution)
     procedure ExecuteInsert(AEntity: TObject; AIgnorePK: Boolean);
     procedure ExecuteUpdate(AEntity: TObject; AIgnorePK: Boolean);
     procedure ExecuteDelete(AEntity: TObject; AIgnoreProps: Boolean);
+    // The IdOpfWorkTarget factory: this OPF's write executors as the
+    // method pointers a queued entry stores
+    function InsertExecutor: TdWorkExec;
+    function UpdateExecutor: TdWorkExec;
+    function DeleteExecutor: TdWorkExec;
     procedure Empty; virtual;
     procedure Commit; virtual;
     procedure Rollback; virtual;
@@ -2819,7 +2833,8 @@ begin
   // the identity-map maintenance fire then, when the write really happens)
   if (FWorkQueue <> nil) and FWorkQueue.GetDeferred then
   begin
-    FWorkQueue.EnqueueInsert(AEntity, T3, AIgnorePrimaryKeys);
+    FWorkQueue.EnqueueInsert(AEntity, T3, AIgnorePrimaryKeys,
+      @ExecuteInsert);
     Exit;
   end;
   WriteInsert(AEntity, AIgnorePrimaryKeys);
@@ -2831,7 +2846,8 @@ begin
   // deferred: see Add - the UPDATE runs at Flush, dirty-checked there
   if (FWorkQueue <> nil) and FWorkQueue.GetDeferred then
   begin
-    FWorkQueue.EnqueueUpdate(AEntity, T3, AIgnorePrimaryKeys);
+    FWorkQueue.EnqueueUpdate(AEntity, T3, AIgnorePrimaryKeys,
+      @ExecuteUpdate);
     Exit;
   end;
   WriteUpdate(AEntity, AIgnorePrimaryKeys);
@@ -2843,7 +2859,8 @@ begin
   // deferred: see Add - the DELETE runs at Flush, never dirty-checked
   if (FWorkQueue <> nil) and FWorkQueue.GetDeferred then
   begin
-    FWorkQueue.EnqueueDelete(AEntity, T3, AIgnoreProperties);
+    FWorkQueue.EnqueueDelete(AEntity, T3, AIgnoreProperties,
+      @ExecuteDelete);
     Exit;
   end;
   WriteDelete(AEntity, AIgnoreProperties);
@@ -2978,6 +2995,21 @@ begin
   if AEntity = nil then
     raise EdOpf.Create('ExecuteDelete: entity must not be nil.');
   WriteDelete(T3(AEntity), AIgnoreProps);
+end;
+
+function TdGOpf.InsertExecutor: TdWorkExec;
+begin
+  Result := @ExecuteInsert;
+end;
+
+function TdGOpf.UpdateExecutor: TdWorkExec;
+begin
+  Result := @ExecuteUpdate;
+end;
+
+function TdGOpf.DeleteExecutor: TdWorkExec;
+begin
+  Result := @ExecuteDelete;
 end;
 
 procedure TdGOpf.Commit;
