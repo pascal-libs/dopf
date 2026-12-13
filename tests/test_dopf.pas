@@ -298,6 +298,7 @@ begin
   GBrokerConnectionSet := False;
   C := TMyQueryConnection.Create(nil);
   try
+    C.StrictTransactions := False; // the compatibility mode under test
     Q := TMyQuery.Create(C);
     try
       AssertFalse(C.InTransaction);
@@ -467,6 +468,7 @@ begin
   GBrokerConnectionSet := False;
   C := TMyQueryConnection.Create(nil);
   try
+    C.StrictTransactions := False; // Apply commits the implicit transaction
     C.Broker.InTx := True;
     Q := TMyQuery.Create(C);
     try

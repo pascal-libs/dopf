@@ -37,6 +37,7 @@ var
 begin
   Q := TdSQLdbQuery.Create(con);
   try
+    con.StartTransaction; // strict default: the DDL runs in an explicit one
     Q.SQL.Text :=
       'CREATE TABLE IF NOT EXISTS person (' +
       '  id INTEGER PRIMARY KEY AUTOINCREMENT,' +
@@ -46,7 +47,7 @@ begin
     Q.Free;
   end;
   if con.InTransaction then
-    con.Commit; // SQLdb auto-started the transaction on Execute
+    con.Commit;
 end;
 
 procedure ShowList(pers: TPersonOpf.TEntities);

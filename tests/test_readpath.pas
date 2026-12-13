@@ -201,6 +201,9 @@ begin
   FCon := TdSQLdbConnector.Create(nil);
   FCon.Driver := 'sqlite3';
   FCon.Database := ':memory:';
+  // opt out of the strict transaction default: these tests cover the
+  // read paths, not transactions
+  FCon.StrictTransactions := False;
   FCon.Connect;
   Q := TdSQLdbQuery.Create(FCon);
   try
@@ -220,6 +223,7 @@ begin
   FOpf := TPersonOpf.Create(FCon, 'person');
   FExtOpf := TPersonExtOpf.Create(FCon, 'contact');
   FSqlCon := TMockConnection.Create(nil);
+  FSqlCon.StrictTransactions := False; // see FCon above
   FSqlOpf := TPersonSqlOpf.Create(FSqlCon, 'person');
   FSqlExtOpf := TPersonExtSqlOpf.Create(FSqlCon, 'contact');
 end;

@@ -186,7 +186,7 @@ type
     property Logger: T2 read FLogger write FLogger;
     property Connected: Boolean read GetConnected write SetConnected;
     property StrictTransactions: Boolean read FStrictTransactions
-      write FStrictTransactions default False;
+      write FStrictTransactions default True;
     // True from StartTransaction/RunInTransaction until the transaction ends.
     property ExplicitTransaction: Boolean read GetExplicitTransaction;
   published
@@ -1106,6 +1106,7 @@ begin
   CheckLoggerClass;
   FBroker := T1.Create;
   FLogger := T2.Create('');
+  FStrictTransactions := True;
   FTransactionStateKnown := True;
 end;
 
