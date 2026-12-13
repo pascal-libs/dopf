@@ -1751,11 +1751,19 @@ begin
           // list instead of nil, like LoadRelation. Non-owning under a
           // session's identity map (the map owns the children); on a
           // reloaded parent SetRelationValue replaces the previous load's
-          // list - the instances themselves stay with the map
+          // list - the instances themselves stay with the map. A HasOne
+          // value is dropped as well: the rows of this load refill it the
+          // way they fill a fresh parent, so a reloaded parent does not
+          // keep the previous load's child. The child is entity-owned, so
+          // it dies here; the parent is marked loaded below either way, and
+          // no lazy load would repair a stale value - a target that is
+          // gone leaves the relation empty
           Rel := TdRelationalEntity(Parent);
           for R := 0 to High(Rels) do
             if Rels[R].RelationType = rtOneToMany then
-              Rel.SetRelationValue(Rels[R].PropertyName, TObjectList.Create(IdentityMap = nil));
+              Rel.SetRelationValue(Rels[R].PropertyName, TObjectList.Create(IdentityMap = nil))
+            else
+              Rel.SetRelationValue(Rels[R].PropertyName, nil);
         end;
 
         // The children of the row: the JOIN already paired them with this
@@ -1844,10 +1852,13 @@ begin
             else
             begin
               // a HasOne target stays owned by the entity
-              // (SetRelationValue frees it), so it is not tracked; first
-              // matching row wins, like the single-entity LoadRelation
-              // reading one record; SetRelationValue frees the stored
-              // value, so the surplus duplicates are dropped here instead
+              // (SetRelationValue frees it), so it is not tracked; the
+              // first matching row wins, like the single-entity LoadRelation
+              // reading one record. The relation was emptied when the
+              // parent was first met, so on a reloaded parent this is the
+              // child replacing the previous load's one; SetRelationValue
+              // frees the stored value, so the surplus duplicates (the
+              // Cartesian repeats) are dropped here instead
               Child := TdRelationalEntityClass(Rels[R].TargetClass).Create;
               try
                 dGetFields(Child, FQuery.Fields, ChildResolved[R], FQuery.Nulls, FQuery.UseUtf8);
