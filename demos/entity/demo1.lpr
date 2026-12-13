@@ -43,6 +43,7 @@ begin
     qry.Apply;
 
     qry.SQL.Text := 'select id, name from person';
+    con.StartTransaction; // strict default: the closing Apply commits the read
     qry.Open;
     qry.First;
     while not qry.EOF do
