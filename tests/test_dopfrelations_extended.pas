@@ -373,6 +373,9 @@ begin
   FConnection := TdSQLdbConnector.Create(nil);
   FConnection.Driver := 'sqlite3';
   FConnection.Database := ':memory:';
+  // opt out of the strict transaction default: these tests cover the
+  // relations, not transactions
+  FConnection.StrictTransactions := False;
 
   // Connecting to the database
   FConnection.Connect;
@@ -886,6 +889,9 @@ begin
   FConnection := TdSQLdbConnector.Create(nil);
   FConnection.Driver := 'sqlite3';
   FConnection.Database := ':memory:';
+  // opt out of the strict transaction default: these tests cover the
+  // relations, not transactions
+  FConnection.StrictTransactions := False;
 
   // Connecting to the database
   FConnection.Connect;

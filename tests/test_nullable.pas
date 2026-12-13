@@ -309,6 +309,9 @@ begin
   FCon := TdSQLdbConnector.Create(nil);
   FCon.Driver := 'sqlite3';
   FCon.Database := ':memory:';
+  // opt out of the strict transaction default: these tests cover the
+  // nullable wrappers, not transactions
+  FCon.StrictTransactions := False;
   FCon.Connect;
   Q := TdSQLdbQuery.Create(FCon);
   try
@@ -490,14 +493,14 @@ var
   P: TNullablePerson;
   Params: TParams;
 begin
-  // the acceptance case: Amount = 0 must travel as a real 0 even with
-  // Nulls=True - the nullable branch never applies the sentinel clearing
+  // the acceptance case: Amount = 0 must travel as a real 0 - the
+  // mapping never applies a sentinel clearing
   P := TNullablePerson.Create;
   Params := TParams.Create(nil);
   try
     P.Amount.Value := 0;
     Params.CreateParam(ftInteger, 'amount', ptInput);
-    dSetParams(P, Params, True, False);
+    dSetParams(P, Params, False);
     AssertFalse('0 must not be cleared to NULL', Params.ParamByName('amount').IsNull);
     AssertEquals(0, Params.ParamByName('amount').AsInteger);
   finally
@@ -515,9 +518,9 @@ begin
   Params := TParams.Create(nil);
   try
     Params.CreateParam(ftInteger, 'amount', ptInput);
-    // HasValue=False -> NULL, also with Nulls=False (the wrappers always
-    // express NULL explicitly)
-    dSetParams(P, Params, False, False);
+    // HasValue=False -> NULL (the wrappers always express NULL
+    // explicitly)
+    dSetParams(P, Params, False);
     AssertTrue(Params.ParamByName('amount').IsNull);
   finally
     Params.Free;
@@ -537,7 +540,7 @@ begin
     P.Birthday.Value := EncodeDate(2026, 1, 2);
     Params.CreateParam(ftString, 'note', ptInput);
     Params.CreateParam(ftDate, 'birthday', ptInput);
-    dSetParams(P, Params, True, False);
+    dSetParams(P, Params, False);
     AssertFalse(Params.ParamByName('note').IsNull);
     AssertEquals('hello', Params.ParamByName('note').AsString);
     AssertFalse(Params.ParamByName('birthday').IsNull);
@@ -558,7 +561,7 @@ begin
   try
     Params.CreateParam(ftInteger, 'amount', ptInput).AsInteger := 42;
     Params.CreateParam(ftString, 'note', ptInput).AsString := 'hello';
-    dGetParams(P, Params, True, False);
+    dGetParams(P, Params, False);
     AssertTrue(P.Amount.HasValue);
     AssertEquals(42, P.Amount.Value);
     AssertTrue(P.Note.HasValue);
@@ -580,7 +583,7 @@ begin
     P.Amount.Value := 1; // a stale value the NULL must drop
     Params.CreateParam(ftInteger, 'amount', ptInput);
     Params.ParamByName('amount').Clear;
-    dGetParams(P, Params, True, False);
+    dGetParams(P, Params, False);
     AssertFalse('a NULL param must drop the wrapper value', P.Amount.HasValue);
     AssertEquals('a NULL param zeroes the wrapper value', 0, P.Amount.Value);
   finally
@@ -605,7 +608,7 @@ begin
     P.Amount.Value := 5;
     P.Note.Value := 'kept';
     P.LoggedAt.Value := EncodeDate(2026, 3, 4) + EncodeTime(10, 0, 0, 0);
-    dSetFields(P, DS.Fields, True, False);
+    dSetFields(P, DS.Fields, False);
     DS.Post;
     AssertFalse('5 must not be sentinel-cleared', DS.FieldByName('amount').IsNull);
     AssertEquals(5, DS.FieldByName('amount').AsInteger);
@@ -634,7 +637,7 @@ begin
     DS.FieldByName('note').Clear; // NULL column
     DS.Post;
     DS.First;
-    dGetFields(P, DS.Fields, True, False);
+    dGetFields(P, DS.Fields, False);
     AssertTrue(P.Amount.HasValue);
     AssertEquals(9, P.Amount.Value);
     AssertFalse('a NULL column must drop the wrapper value', P.Note.HasValue);
@@ -708,7 +711,7 @@ begin
 
     // write side: an unmapped wrapper must not clear the target value
     Params.CreateParam(ftString, 'fruit', ptInput).AsString := 'preset';
-    dSetParams(Box, Params, True, False);
+    dSetParams(Box, Params, False);
     AssertEquals('the unmapped wrapper must not clear the param',
       'preset', Params.ParamByName('fruit').AsString);
 
@@ -716,7 +719,7 @@ begin
     DS.Open;
     DS.Append;
     DS.FieldByName('fruit').AsString := 'preset2';
-    dSetFields(Box, DS.Fields, True, False);
+    dSetFields(Box, DS.Fields, False);
     DS.Post;
     AssertEquals('the unmapped wrapper must not clear the field',
       'preset2', DS.FieldByName('fruit').AsString);
@@ -724,12 +727,12 @@ begin
     // read side: neither a value param nor a NULL param touch the wrapper
     Box.Fruit.Clear;
     Params.ParamByName('fruit').AsString := 'value';
-    dGetParams(Box, Params, True, False);
+    dGetParams(Box, Params, False);
     AssertFalse('a read must not mark an unmapped wrapper',
       Box.Fruit.HasValue);
     Box.Fruit.Value := frApple;
     Params.ParamByName('fruit').Clear;
-    dGetParams(Box, Params, True, False);
+    dGetParams(Box, Params, False);
     AssertTrue('a NULL read must leave an unmapped wrapper alone',
       Box.Fruit.HasValue);
     AssertEquals(Ord(frApple), Ord(Box.Fruit.Value));
@@ -756,7 +759,7 @@ begin
 
     // params path: a reused parameter list must not keep a stale value
     Params.CreateParam(ftInteger, 'amount', ptInput).AsInteger := 7;
-    dSetParams(Box, Params, True, False);
+    dSetParams(Box, Params, False);
     AssertTrue('a nil wrapper must clear the param',
       Params.ParamByName('amount').IsNull);
 
@@ -765,14 +768,14 @@ begin
     DS.Open;
     DS.Append;
     DS.FieldByName('amount').AsInteger := 9;
-    dSetFields(Box, DS.Fields, True, False);
+    dSetFields(Box, DS.Fields, False);
     DS.Post;
     AssertTrue('a nil wrapper must clear the field',
       DS.FieldByName('amount').IsNull);
 
     // the read never creates a wrapper
     DS.First;
-    dGetFields(Box, DS.Fields, True, False);
+    dGetFields(Box, DS.Fields, False);
     AssertNull('a read must not create the wrapper', Box.Amount);
   finally
     DS.Free;
@@ -796,7 +799,7 @@ begin
     AssertNull('the naked fruit box starts without a wrapper', Box.Fruit);
 
     Params.CreateParam(ftString, 'fruit', ptInput).AsString := 'preset';
-    dSetParams(Box, Params, True, False);
+    dSetParams(Box, Params, False);
     AssertEquals('a nil unmapped wrapper must not clear the param',
       'preset', Params.ParamByName('fruit').AsString);
 
@@ -804,13 +807,13 @@ begin
     DS.Open;
     DS.Append;
     DS.FieldByName('fruit').AsString := 'preset2';
-    dSetFields(Box, DS.Fields, True, False);
+    dSetFields(Box, DS.Fields, False);
     DS.Post;
     AssertEquals('a nil unmapped wrapper must not clear the field',
       'preset2', DS.FieldByName('fruit').AsString);
 
     DS.First;
-    dGetFields(Box, DS.Fields, True, False);
+    dGetFields(Box, DS.Fields, False);
     AssertNull('a read must not create the wrapper', Box.Fruit);
   finally
     DS.Free;

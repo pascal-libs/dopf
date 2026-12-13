@@ -30,6 +30,7 @@ type
     procedure SetUp; override;
     procedure TearDown; override;
   published
+    procedure TestStrictTransactionsIsTheDefault;
     procedure TestApplyAfterAddCommitsAutoStartedTransaction;
     procedure TestApplyWithoutTransactionIgnored;
     procedure TestApplyStrictWithoutTransactionRaises;
@@ -64,14 +65,14 @@ begin
   FCon.Connect;
   Q := TdSQLdbQuery.Create(FCon);
   try
+    FCon.StartTransaction; // strict default: the DDL runs in an explicit one
     Q.SQL.Text :=
       'create table person (id integer primary key autoincrement, name varchar(100))';
     Q.Execute;
   finally
     Q.Free;
   end;
-  // SQLdb auto-starts the transaction on Execute; close it so that every
-  // test starts with no active transaction.
+  // close it so that every test starts with no active transaction.
   if FCon.InTransaction then
     FCon.Commit;
   FOpf := TPersonOpf.Create(FCon, 'person');
@@ -110,9 +111,25 @@ begin
   end;
 end;
 
+procedure TTestTransactions.TestStrictTransactionsIsTheDefault;
+var
+  C: TdSQLdbConnector;
+begin
+  // dOPF 4.0: a fresh connection starts strict; the compatibility mode
+  // needs the explicit StrictTransactions := False (the SetUp of this
+  // suite's tests and the DDL above work with the strict default too)
+  C := TdSQLdbConnector.Create(nil);
+  try
+    AssertTrue(C.StrictTransactions);
+  finally
+    C.Free;
+  end;
+end;
+
 procedure TTestTransactions.TestApplyAfterAddCommitsAutoStartedTransaction;
 begin
   // SQLdb starts the shared transaction implicitly on the first statement.
+  FCon.StrictTransactions := False; // the compatibility mode under test
   FOpf.Entity.Name := 'AutoCommit';
   FOpf.Add;
   AssertTrue(FCon.InTransaction);
@@ -123,6 +140,7 @@ end;
 
 procedure TTestTransactions.TestApplyWithoutTransactionIgnored;
 begin
+  FCon.StrictTransactions := False; // the compatibility mode under test
   FOpf.Entity.Name := 'AutoCommit';
   FOpf.Add;
   FCon.Commit; // leave no active transaction
@@ -314,6 +332,7 @@ procedure TTestTransactions.TestStrictRefreshWithPendingEditRequiresExplicit;
 var
   Qy: TdSQLdbQuery;
 begin
+  FCon.StrictTransactions := False; // the seed write runs in compatibility mode
   FOpf.Entity.Name := 'seed';
   FOpf.Add;
   FCon.Commit; // leave no transaction
@@ -408,6 +427,7 @@ end;
 
 procedure TTestTransactions.TestRunInTransactionJoinsAmbientTransaction;
 begin
+  FCon.StrictTransactions := False; // the ambient write must auto-start one
   FOpf.Entity.Name := 'ambient';
   FOpf.Add; // auto-starts the shared transaction
   FCon.RunInTransaction(@AddPersonProc); // joins it
@@ -418,6 +438,7 @@ end;
 
 procedure TTestTransactions.TestRunInTransactionJoinRollsBackAmbient;
 begin
+  FCon.StrictTransactions := False; // the ambient write must auto-start one
   FOpf.Entity.Name := 'ambient';
   FOpf.Add; // auto-starts the shared transaction
   try

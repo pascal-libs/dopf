@@ -24,12 +24,14 @@ begin
     con.Driver := 'sqlite3';
     con.Database := '../data.sqlite3';
     con.Connect;
+    con.StartTransaction; // strict default: the writes need one
 
     qry.SQL.Text := 'delete from person';
     qry.Execute;
-    qry.Apply;
+    qry.Apply; // commits
 
     qry.SQL.Text := 'insert into person (id, name) values (:id, :name)';
+    con.StartTransaction; // strict default: the writes need one
     qry.Entity.Id := 1;
     qry.Entity.Name := 'Silvio';
     qry.SetParams;
@@ -41,6 +43,7 @@ begin
     qry.Apply;
 
     qry.SQL.Text := 'select id, name from person';
+    con.StartTransaction; // strict default: the closing Apply commits the read
     qry.Open;
     qry.First;
     while not qry.EOF do

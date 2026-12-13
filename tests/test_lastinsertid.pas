@@ -52,6 +52,9 @@ begin
   FCon := TdSQLdbConnector.Create(nil);
   FCon.Driver := 'sqlite3';
   FCon.Database := ':memory:';
+  // opt out of the strict transaction default: these tests cover the
+  // generated-key read-back, not transactions
+  FCon.StrictTransactions := False;
   FCon.Connect;
   Q := TdSQLdbQuery.Create(FCon);
   try

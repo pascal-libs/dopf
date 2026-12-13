@@ -3,7 +3,7 @@ program demo1;
 {$mode objfpc}{$H+}
 
 uses
-  personobjs;
+  dbutils, personobjs;
 
 var
   person: TPerson;
@@ -14,8 +14,14 @@ begin
   try
 //    person.Name := 'Albert Einstein';
     WriteLn('Trying to insert a record without validating it ...');
-    opf.Add(person);
-    opf.Commit;
+    dbutils.con.StartTransaction; // strict default: the write needs one
+    try
+      opf.Add(person);
+      opf.Commit;
+    except
+      dbutils.con.Rollback;
+      raise;
+    end;
     WriteLn('Done.');
   finally
     person.Free;

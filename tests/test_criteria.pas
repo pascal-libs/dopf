@@ -59,8 +59,6 @@ type
     procedure TestInBatch;
     procedure TestIsNull;
     procedure TestFindListFillsEntityAndList;
-    procedure TestStringFindStillWorks;
-    procedure TestFullSelectConditionRefused;
     procedure TestSqliteLimitClause;
     procedure TestLimitClauseClassification;
   end;
@@ -115,6 +113,9 @@ begin
   FConnection := TdSQLdbConnector.Create(nil);
   FConnection.Driver := 'sqlite3';
   FConnection.Database := ':memory:';
+  // opt out of the strict transaction default: these tests cover the
+  // ORM, not transactions
+  FConnection.StrictTransactions := False;
   FConnection.Connect;
 
   Exec('create table persons (id integer primary key, name varchar(100), age integer)');
@@ -646,45 +647,6 @@ begin
   finally
     Crit.Free;
     Persons.Free;
-    E.Free;
-    Opf.Free;
-  end;
-end;
-
-procedure TTestCriteria.TestStringFindStillWorks;
-var
-  Opf: TCrPersonOpf;
-begin
-  SeedPersons;
-  Opf := TCrPersonOpf.Create(FConnection, 'persons');
-  try
-    // the deprecated string condition keeps working until dOPF 4.0
-    Opf.Entity.Name := 'person_2';
-    AssertTrue('found', Opf.Find('name = :name'));
-    AssertEquals('id', 2, Opf.Entity.Id);
-  finally
-    Opf.Free;
-  end;
-end;
-
-procedure TTestCriteria.TestFullSelectConditionRefused;
-var
-  Opf: TCrPersonOpf;
-  E: TCrPerson;
-begin
-  SeedPersons;
-  Opf := TCrPersonOpf.Create(FConnection, 'persons');
-  E := TCrPerson.Create;
-  try
-    // a full statement is not a WHERE fragment: the select-detection
-    // heuristic is gone, raw SQL keeps its explicit Search entry point
-    try
-      Opf.Find(E, 'select * from persons');
-      Fail('Expected the statement to be rejected by the server');
-    except
-      on E: EDatabaseError do ;
-    end;
-  finally
     E.Free;
     Opf.Free;
   end;

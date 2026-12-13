@@ -67,7 +67,6 @@ type
   protected
     function GetSQL: TStrings; override;
     function GetParams: TParams; override;
-    function GetNulls: Boolean; override;
     function GetUseUtf8: Boolean; override;
     function GetConnection: TObject; override;
     procedure SetConnection(AValue: TObject); override;
@@ -161,11 +160,6 @@ begin
   Result := FParams;
 end;
 
-function TSqlMockQueryBroker.GetNulls: Boolean;
-begin
-  Result := False;
-end;
-
 function TSqlMockQueryBroker.GetUseUtf8: Boolean;
 begin
   Result := False;
@@ -201,6 +195,9 @@ begin
   FCon := TdSQLdbConnector.Create(nil);
   FCon.Driver := 'sqlite3';
   FCon.Database := ':memory:';
+  // opt out of the strict transaction default: these tests cover the
+  // read paths, not transactions
+  FCon.StrictTransactions := False;
   FCon.Connect;
   Q := TdSQLdbQuery.Create(FCon);
   try
@@ -220,6 +217,7 @@ begin
   FOpf := TPersonOpf.Create(FCon, 'person');
   FExtOpf := TPersonExtOpf.Create(FCon, 'contact');
   FSqlCon := TMockConnection.Create(nil);
+  FSqlCon.StrictTransactions := False; // see FCon above
   FSqlOpf := TPersonSqlOpf.Create(FSqlCon, 'person');
   FSqlExtOpf := TPersonExtSqlOpf.Create(FSqlCon, 'contact');
 end;
@@ -409,7 +407,7 @@ begin
       RP := dUtils.dResolveFields(TPerson, Q.Fields);
       SetLength(RP, Length(RP) + 1);
       try
-        dUtils.dGetFields(E, Q.Fields, RP, False, False);
+        dUtils.dGetFields(E, Q.Fields, RP, False);
         Fail('Expected exception');
       except
         on Ex: EdException do

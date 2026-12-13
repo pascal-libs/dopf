@@ -259,6 +259,7 @@ begin
   qry := TdSQLdbQuery.Create(con);
   try
     con.Connect;
+    con.StartTransaction; // strict default: the DDL runs in an explicit one
 
     // Create tables
     WriteLn('Creating tables...');
@@ -327,6 +328,7 @@ begin
   // Create person
   personOpf := TPersonOpf.Create(GetConnection, 'person');
   try
+    GetConnection.StartTransaction; // strict default: the writes need one
     personOpf.Entity.Id := 0;
     personOpf.Entity.Name := 'John Doe';
     personOpf.Entity.Email := 'john.doe@example.com';
@@ -338,6 +340,7 @@ begin
     // Create profile
     profileOpf := TProfileOpf.Create(GetConnection, 'profiles');
     try
+      GetConnection.StartTransaction; // strict default: the writes need one
       profileOpf.Entity.Person_Id := personId;
       profileOpf.Entity.Bio := 'Software developer and Pascal enthusiast';
       profileOpf.Entity.Avatar := 'avatar1.jpg';
@@ -350,6 +353,7 @@ begin
     // Create orders
     orderOpf := TOrderOpf.Create(GetConnection, 'orders');
     try
+      GetConnection.StartTransaction; // strict default: the writes need one
       // First order
       orderOpf.Entity.Person_Id := personId;
       orderOpf.Entity.Amount := 99.99;

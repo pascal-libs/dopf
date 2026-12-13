@@ -852,9 +852,9 @@ begin
   end;
   try
     if AResolved <> nil then
-      dUtils.dGetFields(Result, AFields, AResolved, FQuery.Nulls, FQuery.UseUtf8)
+      dUtils.dGetFields(Result, AFields, AResolved, FQuery.UseUtf8)
     else
-      dUtils.dGetFields(Result, AFields, FQuery.Nulls, FQuery.UseUtf8);
+      dUtils.dGetFields(Result, AFields, FQuery.UseUtf8);
   except
     if Tracked = nil then
       Result.Free; // a hit belongs to the map, only a fresh one dies here
@@ -929,7 +929,7 @@ begin
             // frees it), so it is not tracked - but its virtual constructor
             // must run, see CreateTarget
             TempEntity := CreateTarget(RelInfo.TargetClass);
-            dUtils.dGetFields(TempEntity, TempQuery.Fields, FQuery.Nulls, FQuery.UseUtf8);
+            dUtils.dGetFields(TempEntity, TempQuery.Fields, FQuery.UseUtf8);
 
             RelEntity.SetRelationValue(ARelationName, TempEntity);
           end;
@@ -1062,7 +1062,7 @@ var
   begin
     NewEntity := CreateTarget(RelInfo.TargetClass);
     try
-      dGetFields(NewEntity, TempQuery.Fields, Resolved, FQuery.Nulls, FQuery.UseUtf8);
+      dGetFields(NewEntity, TempQuery.Fields, Resolved, FQuery.UseUtf8);
     except
       NewEntity.Free;
       raise;
@@ -1593,7 +1593,7 @@ begin
     FQuery.SQL.Add('where ' + ACondition);
   FQuery.SQL.Add('order by ' + OrderColumns);
   if Assigned(AParams) then
-    dSetParams(AParams, FQuery.Params, FQuery.Nulls, FQuery.UseUtf8);
+    dSetParams(AParams, FQuery.Params, FQuery.UseUtf8);
   FQuery.Open;
   Result := FQuery.Count > 0;
   if not Result then
@@ -1880,7 +1880,7 @@ begin
               // Cartesian repeats) are dropped here instead
               Child := TdRelationalEntityClass(Rels[R].TargetClass).Create;
               try
-                dGetFields(Child, FQuery.Fields, ChildResolved[R], FQuery.Nulls, FQuery.UseUtf8);
+                dGetFields(Child, FQuery.Fields, ChildResolved[R], FQuery.UseUtf8);
               except
                 Child.Free;
                 raise;

@@ -188,6 +188,9 @@ begin
   FCon := TdSQLdbConnector.Create(nil);
   FCon.Driver := 'sqlite3';
   FCon.Database := ':memory:';
+  // opt out of the strict transaction default: these tests cover the
+  // session, not transactions
+  FCon.StrictTransactions := False;
   FCon.Connect;
   Q := TdSQLdbQuery.Create(FCon);
   try

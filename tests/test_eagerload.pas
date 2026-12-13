@@ -549,6 +549,9 @@ begin
   FConnection := TdSQLdbConnector.Create(nil);
   FConnection.Driver := 'sqlite3';
   FConnection.Database := ':memory:';
+  // opt out of the strict transaction default: these tests cover the
+  // ORM, not transactions
+  FConnection.StrictTransactions := False;
   FConnection.Connect;
 
   Exec('create table epersons (id integer primary key, name varchar(100), parentid integer)');
