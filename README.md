@@ -533,8 +533,15 @@ The rules, in detail:
   model applies unchanged. In the compatibility mode the writes go into
   the implicit transaction; under `StrictTransactions` the flush is
   refused with the usual `EdQuery` until you call `StartTransaction` —
-  the queue stays intact for the retry. A failed statement aborts the
-  flush and the queue keeps what did not run yet.
+  the queue stays intact for the retry.
+- A failure aborts the flush, and what did not run yet stays queued.
+  What happens to the failing entry depends on whether its statement
+  ran: a statement that did not run (the database refused it,
+  `OnUpdating` raised) leaves the entry queued — a retry runs it. A
+  failure *after* the statement ran (`OnUpdated` raised, the key
+  read-back failed) counts the write as done: the error still surfaces
+  from `Flush`, the entry closes as executed and the identity map is
+  already up to date, and the next `Flush` never repeats that statement.
 - `Apply` is `Flush` + `Commit`; flushing nothing with no transaction
   active is an explicit `EdOpf`, not a silent no-op.
 - `Rollback` (and the session's death) clears the queue without writing.

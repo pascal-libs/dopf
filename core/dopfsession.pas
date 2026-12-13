@@ -115,10 +115,12 @@ type
     // pass after the walk (deleting inside the ascending walk would
     // shift the indexes above the walk bound)
     Done: Boolean;
-    // Reads the executor's recorded statement failure, if any, taking
-    // it; False when the entry has no reporting target or the last
-    // statement ran clean
-    function TakeFailure(out AClass: TClass; out AMsg: string): Boolean;
+    // Reads the executor's recorded failure, if any, taking it; False
+    // when the entry has no reporting target or the last statement ran
+    // clean. AApplied tells whether the statement had already run when
+    // the failure happened (the row is written: the operation is done)
+    function TakeFailure(out AClass: TClass; out AMsg: string;
+      out AApplied: Boolean): Boolean;
   end;
 
   { TdUnitOfWork - the session's deferred-write queue (IdOpfWorkQueue):
@@ -134,11 +136,10 @@ type
   private
     FEntries: specialize TFPGObjectList<TdWorkEntry>; // owns the entries
     FDeferred: Boolean;
-    // The statement failure of the last Flush: the executors record a
-    // failed statement instead of raising it (an FPC 3.2.2 win64 bug
-    // breaks the unwinding of exceptions that cross their frames),
-    // Flush stores what they report and the session raises it from its
-    // own frame
+    // The failure of the last Flush: the executors record a failed
+    // write instead of raising it (an FPC 3.2.2 win64 bug breaks the
+    // unwinding of exceptions that cross their frames), Flush stores
+    // what they report and the session raises it from its own frame
     FFailureClass: TClass;
     FFailureMsg: string;
     // The entry of AEntity or nil; with ACreate the (tracked, empty
@@ -148,6 +149,16 @@ type
     // Resolves AOwner to the failure-report interface of the entry
     // (nil when the owner does not implement it)
     procedure FillTarget(AEntry: TdWorkEntry; AOwner: TObject);
+    // Closes AEntry whose statement ran: an insert or update becomes a
+    // membership with a fresh snapshot, a delete leaves the queue.
+    // Called from the aborted flush only (CaptureFailure), which exits
+    // right after - a delete removed here must not shift a walk
+    procedure SettleApplied(AEntry: TdWorkEntry);
+    // Reads the failure AEntry's executor recorded, if any, and stores
+    // it for the session to raise. A failure after the statement ran
+    // closes the entry first: the row is written, a retry must not
+    // write it again. True when a failure was reported (Flush stops)
+    function CaptureFailure(AEntry: TdWorkEntry): Boolean;
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -174,10 +185,14 @@ type
     // runs the entries queued before it started in ENQUEUE order, so
     // foreign-key dependencies between queued writes hold (a parent
     // queued before its child inserts first); entries enqueued by the
-    // events of a flushed write go to the next Flush. A failed
-    // statement aborts the Flush; the queue keeps what did not run yet
+    // events of a flushed write go to the next Flush. A failure aborts
+    // the Flush: what did not run yet stays queued, and so does the
+    // entry whose statement did not run (nothing was written - the
+    // retry runs it). A failure AFTER a statement ran (the OnUpdated
+    // event, the key read-back) closes that entry first: the row is
+    // written and must not be written again
     procedure Flush;
-    // The statement failure of the last Flush (nil when it ran clean)
+    // The failure of the last Flush (nil when it ran clean)
     property FailureClass: TClass read FFailureClass;
     property FailureMsg: string read FFailureMsg;
     // How many entities are queued (tracked memberships included - tests,
@@ -541,13 +556,14 @@ begin
   FDeferred := AValue;
 end;
 
-function TdWorkEntry.TakeFailure(out AClass: TClass;
-  out AMsg: string): Boolean;
+function TdWorkEntry.TakeFailure(out AClass: TClass; out AMsg: string;
+  out AApplied: Boolean): Boolean;
 begin
   AClass := nil;
   AMsg := '';
+  AApplied := False;
   if Target <> nil then
-    AClass := Target.TakeFailure(AMsg);
+    AClass := Target.TakeFailure(AMsg, AApplied);
   Result := AClass <> nil;
 end;
 
@@ -556,6 +572,39 @@ begin
   AEntry.Target := nil;
   if AOwner <> nil then
     Supports(AOwner, IdOpfWorkTarget, AEntry.Target);
+end;
+
+procedure TdUnitOfWork.SettleApplied(AEntry: TdWorkEntry);
+begin
+  if AEntry.Kind = wkDelete then
+    // the instance stays with the identity map until the session dies
+    FEntries.Delete(FEntries.IndexOf(AEntry))
+  else
+  begin
+    // the row now matches what the entity carries (an insert carries
+    // its generated primary key): a membership that keeps watching
+    AEntry.Kind := wkTrack;
+    AEntry.Snapshot := dSnapshotValues(AEntry.Entity);
+  end;
+end;
+
+function TdUnitOfWork.CaptureFailure(AEntry: TdWorkEntry): Boolean;
+var
+  Cls: TClass;
+  Msg: string;
+  Applied: Boolean;
+begin
+  Result := AEntry.TakeFailure(Cls, Msg, Applied);
+  if not Result then
+    Exit;
+  // the statement ran and something after it failed (the OnUpdated
+  // event, the key read-back, the identity maintenance): the row is
+  // written, so the operation is done - keeping it queued would run
+  // the statement again on the next Flush (a second row for an insert)
+  if Applied then
+    SettleApplied(AEntry);
+  FFailureClass := Cls;
+  FFailureMsg := Msg;
 end;
 
 procedure TdUnitOfWork.EnqueueTrack(AEntity: TObject; AClass: TClass;
@@ -687,8 +736,6 @@ end;
 procedure TdUnitOfWork.Flush;
 var
   I, Limit: Integer;
-  FCls: TClass;
-  FMsg: string;
 begin
   FFailureClass := nil;
   FFailureMsg := '';
@@ -709,17 +756,12 @@ begin
     if FEntries[I].Kind = wkInsert then
     begin
       FEntries[I].Exec(FEntries[I].Entity, FEntries[I].IgnorePK);
-      // the executor recorded a failed statement instead of raising it
-      // (an FPC 3.2.2 win64 bug breaks the unwinding of exceptions that
-      // cross its frames upward): store the report and stop - the
-      // failed entry stays queued and the session raises it from its
-      // own frame
-      if FEntries[I].TakeFailure(FCls, FMsg) then
-      begin
-        FFailureClass := FCls;
-        FFailureMsg := FMsg;
+      // the executor records a failure instead of raising it (an FPC
+      // 3.2.2 win64 bug breaks the unwinding of exceptions that cross
+      // its frames upward): a recorded one is stored for the session
+      // to raise and stops the flush here
+      if CaptureFailure(FEntries[I]) then
         Exit;
-      end;
       FEntries[I].Kind := wkTrack;
       FEntries[I].Snapshot := dSnapshotValues(FEntries[I].Entity);
     end;
@@ -735,14 +777,10 @@ begin
       if dSnapshotValues(FEntries[I].Entity) <> FEntries[I].Snapshot then
       begin
         FEntries[I].Exec(FEntries[I].Entity, FEntries[I].IgnorePK);
-        // deferred: see the insert phase - the failure is reported,
-        // not raised
-        if FEntries[I].TakeFailure(FCls, FMsg) then
-        begin
-          FFailureClass := FCls;
-          FFailureMsg := FMsg;
+        // deferred: see the insert phase - a recorded failure stops
+        // the flush here
+        if CaptureFailure(FEntries[I]) then
           Exit;
-        end;
         // clean again: the row now matches what the entity carries
         FEntries[I].Snapshot := dSnapshotValues(FEntries[I].Entity);
       end;
@@ -758,14 +796,11 @@ begin
     if FEntries[I].Kind = wkDelete then
     begin
       FEntries[I].Exec(FEntries[I].Entity, FEntries[I].IgnoreProps);
-      // deferred: see the insert phase - the failure is reported,
-      // not raised
-      if FEntries[I].TakeFailure(FCls, FMsg) then
-      begin
-        FFailureClass := FCls;
-        FFailureMsg := FMsg;
+      // deferred: see the insert phase - a recorded failure stops
+      // the flush here (one after the statement ran takes the entry
+      // out of the queue on its way)
+      if CaptureFailure(FEntries[I]) then
         Exit;
-      end;
       // executed: marked for the removal pass below - deleting inside
       // the ascending walk would shift the indexes above the bound
       FEntries[I].Done := True;

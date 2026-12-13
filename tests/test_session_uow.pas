@@ -59,6 +59,11 @@ type
   // the relational session OPF: the lazy relation loader for the person
   TUowPersonRelOpf = specialize TdGSQLdbRelationalSessionOpf<TUowPerson>;
 
+  { EUowCallback - raised by the write-event handlers of the tests, a
+    class of their own so the tests can tell the callback error from
+    any other one }
+  EUowCallback = class(Exception);
+
   { TTestSessionUow - the deferred writes: the session work queue,
     Flush/Apply/Rollback and the value-based dirty check }
   TTestSessionUow = class(TTestCase)
@@ -68,6 +73,7 @@ type
     FPersonOpf: TPersonUowOpf;
     FQueries: TStringList; // every logged statement, in order
     FQueryCount: Integer;
+    FCallbackCalls: Integer; // calls of RaiseOnce so far
     function PersonOpf: TPersonUowOpf;
     procedure CountQuery(const AType: TdLogType; const AMsg: string);
     // Counts every statement from here on and keeps its text (FQueries)
@@ -82,6 +88,9 @@ type
       const AMsg: string = '');
     // How many person rows the session's identity map tracks
     function TrackedPersons: Integer;
+    // The OnUpdating/OnUpdated handler of the callback tests: raises
+    // EUowCallback on its first call only, so a retry gets through
+    procedure RaiseOnce(Sender: TObject);
   public
     procedure SetUp; override;
     procedure TearDown; override;
@@ -110,6 +119,10 @@ type
     procedure TestDirtyUpdateExcludesPrimaryKeys;
     procedure TestPlainRelationTargetLoadsLazily;
     procedure TestNilEntityRegistrationRaisesEdOpf;
+    procedure TestCallbackErrorAfterInsertDoesNotReplay;
+    procedure TestCallbackErrorAfterUpdateDoesNotReplay;
+    procedure TestCallbackErrorAfterDeleteDoesNotReplay;
+    procedure TestCallbackErrorBeforeInsertKeepsItQueued;
   end;
 
 implementation
@@ -261,6 +274,13 @@ var
 begin
   Map := FSess.IdentityMap;
   Result := Map.TrackedCount(TUowPerson);
+end;
+
+procedure TTestSessionUow.RaiseOnce(Sender: TObject);
+begin
+  Inc(FCallbackCalls);
+  if FCallbackCalls = 1 then
+    raise EUowCallback.Create('the write event handler refuses');
 end;
 
 procedure TTestSessionUow.TestDeferredAddWritesNothingUntilFlush;
@@ -877,6 +897,136 @@ begin
   ExpectEdOpf('Insert');
   ExpectEdOpf('Update');
   ExpectEdOpf('Delete');
+end;
+
+procedure TTestSessionUow.TestCallbackErrorAfterInsertDoesNotReplay;
+var
+  Raised: Boolean;
+begin
+  // codex review round 6: OnUpdated raises on the first insert, AFTER
+  // its statement ran. The error surfaces from Flush, but the queued
+  // insert counts as done - a retry must not insert the row a second
+  // time (with a generated key that would be a second row)
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.OnUpdated := @RaiseOnce;
+  FCallbackCalls := 0;
+  PersonOpf.Add;
+  StartCounting;
+  Raised := False;
+  try
+    FSess.Flush;
+  except
+    on E: EUowCallback do
+      Raised := True;
+  end;
+  AssertTrue('the callback error surfaced from Flush', Raised);
+  AssertEquals('one INSERT ran', 1, SqlCount('INSERT'));
+  AssertTrue('the DB key landed in the entity', PersonOpf.Entity.Id > 0);
+  AssertEquals('the insert became a membership', 1, FSess.PendingCount);
+  AssertEquals('the inserted row is tracked', 1, TrackedPersons);
+  // the retry: nothing is left to write
+  FSess.Flush;
+  AssertEquals('the retry ran no second INSERT', 1, SqlCount('INSERT'));
+  AssertPersonCount(1, 'exactly one row is in the database');
+end;
+
+procedure TTestSessionUow.TestCallbackErrorAfterUpdateDoesNotReplay;
+var
+  L: TPersonUowOpf.TEntities;
+  Raised: Boolean;
+begin
+  // deferred: the same rule for the dirty update - OnUpdated raising
+  // after the UPDATE leaves nothing to write for the retry
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Deferred := True;
+  L := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(L));
+    FSess.Track(L[0]);
+    L[0].Name := 'Changed';
+    PersonOpf.OnUpdated := @RaiseOnce;
+    FCallbackCalls := 0;
+    StartCounting;
+    Raised := False;
+    try
+      FSess.Flush;
+    except
+      on E: EUowCallback do
+        Raised := True;
+    end;
+    AssertTrue('the callback error surfaced from Flush', Raised);
+    AssertEquals('one UPDATE ran', 1, SqlCount('UPDATE'));
+    AssertEquals('the update became a membership', 1, FSess.PendingCount);
+    FSess.Flush;
+    AssertEquals('the retry ran no second UPDATE', 1, SqlCount('UPDATE'));
+  finally
+    L.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestCallbackErrorAfterDeleteDoesNotReplay;
+var
+  L: TPersonUowOpf.TEntities;
+  Raised: Boolean;
+begin
+  // deferred: and for the delete - the row is gone when OnUpdated
+  // raises, the entry leaves the queue and the map entry goes
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Deferred := True;
+  L := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(L));
+    FSess.Delete(L[0]);
+    PersonOpf.OnUpdated := @RaiseOnce;
+    FCallbackCalls := 0;
+    StartCounting;
+    Raised := False;
+    try
+      FSess.Flush;
+    except
+      on E: EUowCallback do
+        Raised := True;
+    end;
+    AssertTrue('the callback error surfaced from Flush', Raised);
+    AssertEquals('one DELETE ran', 1, SqlCount('DELETE'));
+    AssertEquals('the delete left the queue', 0, FSess.PendingCount);
+    AssertEquals('the deleted row is evicted', 0, TrackedPersons);
+    FSess.Flush;
+    AssertEquals('the retry ran no second DELETE', 1, SqlCount('DELETE'));
+    AssertPersonCount(0, 'the row is gone');
+  finally
+    L.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestCallbackErrorBeforeInsertKeepsItQueued;
+var
+  Raised: Boolean;
+begin
+  // OnUpdating raises BEFORE the statement: nothing was written, so the
+  // insert stays queued and the retry runs it
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.OnUpdating := @RaiseOnce;
+  FCallbackCalls := 0;
+  PersonOpf.Add;
+  StartCounting;
+  Raised := False;
+  try
+    FSess.Flush;
+  except
+    on E: EUowCallback do
+      Raised := True;
+  end;
+  AssertTrue('the callback error surfaced from Flush', Raised);
+  AssertEquals('nothing was written', 0, ExecutedCount);
+  AssertEquals('the insert stays queued', 1, FSess.PendingCount);
+  FSess.Flush;
+  AssertEquals('the retry ran the insert', 1, SqlCount('INSERT'));
+  AssertPersonCount(1, 'the row is in the database');
 end;
 
 initialization

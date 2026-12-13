@@ -477,9 +477,12 @@ type
     function UpdateExecutor: TdWorkExec;
     function DeleteExecutor: TdWorkExec;
     // The failure the last executor call recorded (nil and '' when it
-    // ran clean), taking it: the class of the recorded exception and
-    // its message
-    function TakeFailure(out AMsg: string): TClass;
+    // ran clean), taking it: the class of the recorded exception, its
+    // message, and whether the statement itself had already run when
+    // the failure happened (True: the row is written - a callback or
+    // the maintenance after the statement failed - and the operation
+    // must not run again; False: nothing was written)
+    function TakeFailure(out AMsg: string; out AApplied: Boolean): TClass;
   end;
 
   { TdGOpf }
@@ -515,6 +518,13 @@ type
     // its own frame
     FFailureClass: TClass;
     FFailureMsg: string;
+    // True once the statement of the running Write* call executed. The
+    // write events raise too (OnUpdating before the statement,
+    // OnUpdated after it): a failure before the statement leaves
+    // nothing written and the operation can run again, a failure after
+    // it means the row is in (or gone) and the operation is done - the
+    // queue decides by this flag
+    FWriteApplied: Boolean;
     // cached write statements: SQL of a stable table configuration does not
     // change between calls, so Add/Modify/Remove reuse it instead of
     // rebuilding it (and a builder instance) on every call
@@ -654,9 +664,10 @@ type
     function InsertExecutor: TdWorkExec;
     function UpdateExecutor: TdWorkExec;
     function DeleteExecutor: TdWorkExec;
-    // The IdOpfWorkTarget failure report: the statement failure the
-    // last executor call recorded, taken (nil, '' when it ran clean)
-    function TakeFailure(out AMsg: string): TClass;
+    // The IdOpfWorkTarget failure report: the failure the last executor
+    // call recorded, taken (nil, '' when it ran clean), with AApplied
+    // telling whether its statement had already run (see the interface)
+    function TakeFailure(out AMsg: string; out AApplied: Boolean): TClass;
     procedure Empty; virtual;
     procedure Commit; virtual;
     procedure Rollback; virtual;
@@ -2926,6 +2937,9 @@ begin
   SetSql(FInsertSql);
   SetParams(AEntity);
   FQuery.Execute;
+  // the statement ran: whatever fails below (the key read-back, the
+  // OnUpdated event, the identity maintenance) leaves the row written
+  FWriteApplied := True;
   // The row is in: when the insert omitted the primary key, read the
   // DB-generated key back into the entity. 0 means the broker cannot
   // report it (unsupported driver or custom broker) - value untouched.
@@ -2935,10 +2949,12 @@ begin
     if NewId <> 0 then
       SetKeyPropValue(AEntity, FTable.PrimaryKeys[0], NewId);
   end;
-  DoUpdated(AEntity);
   // the row is in and its key is known: track it (as a stub twin - the
-  // first load refills it), so the session keeps one instance per row
+  // first load refills it), so the session keeps one instance per row.
+  // Before the event, not after it: a raising OnUpdated handler must
+  // not leave the session's bookkeeping half done
   IdentityTrackAdded(AEntity);
+  DoUpdated(AEntity);
 end;
 
 procedure TdGOpf.WriteUpdate(AEntity: T3;
@@ -2968,6 +2984,7 @@ begin
   SetSql(FUpdateSql);
   SetParams(AEntity);
   FQuery.Execute;
+  FWriteApplied := True; // the statement ran, see WriteInsert
   DoUpdated(AEntity);
 end;
 
@@ -2997,11 +3014,13 @@ begin
   SetSql(FDeleteSql);
   SetParams(AEntity);
   FQuery.Execute;
-  DoUpdated(AEntity);
+  FWriteApplied := True; // the statement ran, see WriteInsert
   // the row is gone: drop its lookup entry, so a later load creates a
   // fresh instance instead of returning the deleted row's stale one (the
-  // instance itself stays in the session's storage until the session dies)
+  // instance itself stays in the session's storage until the session
+  // dies). Before the event, like the insert's bookkeeping
   IdentityEvictRemoved(AEntity);
+  DoUpdated(AEntity);
 end;
 
 procedure TdGOpf.ExecuteInsert(AEntity: TObject; AIgnorePK: Boolean);
@@ -3015,6 +3034,7 @@ begin
   // raises it from its own frame
   FFailureClass := nil;
   FFailureMsg := '';
+  FWriteApplied := False;
   if AEntity = nil then
   begin
     FFailureClass := EdOpf;
@@ -3037,6 +3057,7 @@ begin
   // deferred: see ExecuteInsert - failures are recorded, not raised
   FFailureClass := nil;
   FFailureMsg := '';
+  FWriteApplied := False;
   if AEntity = nil then
   begin
     FFailureClass := EdOpf;
@@ -3059,6 +3080,7 @@ begin
   // deferred: see ExecuteInsert - failures are recorded, not raised
   FFailureClass := nil;
   FFailureMsg := '';
+  FWriteApplied := False;
   if AEntity = nil then
   begin
     FFailureClass := EdOpf;
@@ -3076,10 +3098,14 @@ begin
   end;
 end;
 
-function TdGOpf.TakeFailure(out AMsg: string): TClass;
+function TdGOpf.TakeFailure(out AMsg: string; out AApplied: Boolean): TClass;
 begin
   Result := FFailureClass;
   AMsg := FFailureMsg;
+  // the flag of the statement that just ran: True means the row was
+  // written (or removed) before the failure, so the queue closes the
+  // operation instead of keeping it for a retry
+  AApplied := FWriteApplied;
   FFailureClass := nil;
   FFailureMsg := '';
 end;
