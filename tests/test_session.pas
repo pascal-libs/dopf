@@ -73,6 +73,22 @@ type
 
   TTagSessionOpf = specialize TdGSQLdbSessionOpf<TSessionTag>;
 
+  { TSessionComp - a row with a composite key }
+  TSessionComp = class(TObject)
+  private
+    FId: Int64;
+    FCode: string;
+    FName: string;
+  published
+    property Id: Int64 read FId write FId;
+    property Code: string read FCode write FCode;
+    property Name: string read FName write FName;
+  end;
+
+  TCompSessionOpf = specialize TdGSQLdbSessionOpf<TSessionComp>;
+  // a standalone (session-less) one for the assertions
+  TPlainCompOpf = specialize TdGSQLdbEntityOpf<TSessionComp>;
+
   TTestSession = class(TTestCase)
   private
     FCon: TdSQLdbConnector;
@@ -89,6 +105,12 @@ type
     // transaction the DDL opened
     procedure CreateTagTable;
     function TrackedTags: Integer;
+    // Creates the composite-key table (the database supplies the second
+    // key column when the insert leaves it out) and closes the
+    // transaction the DDL opened
+    procedure CreateCompTable;
+    function TrackedComps: Integer;
+    procedure AssertCompCount(AExpected: Integer);
   public
     procedure SetUp; override;
     procedure TearDown; override;
@@ -115,6 +137,7 @@ type
     procedure TestSingleEntityFindKeepsOneTrackedInstance;
     procedure TestAddRegistersTrackedInstance;
     procedure TestAddWithUnknownKeyDoesNotTrack;
+    procedure TestCompositeInsertWithoutKeysIsNotTracked;
     procedure TestEmptyStringKeyIsAnIdentity;
     procedure TestRollbackRestoresReplacedRowInstance;
     procedure TestRemoveEvictsTrackedInstance;
@@ -690,6 +713,78 @@ end;
 function TTestSession.TrackedTags: Integer;
 begin
   Result := FSess.IdentityMap.TrackedCount(TSessionTag);
+end;
+
+procedure TTestSession.CreateCompTable;
+var
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table sessioncomp (id integer, code varchar(10) not null ' +
+      'default ''gen'', name varchar(100), primary key (id, code))';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+end;
+
+function TTestSession.TrackedComps: Integer;
+begin
+  Result := FSess.IdentityMap.TrackedCount(TSessionComp);
+end;
+
+procedure TTestSession.AssertCompCount(AExpected: Integer);
+var
+  Opf: TPlainCompOpf;
+  Comps: TPlainCompOpf.TEntities;
+begin
+  Opf := TPlainCompOpf.Create(FCon, 'sessioncomp');
+  try
+    Comps := TPlainCompOpf.TEntities.Create;
+    try
+      Opf.List(Comps);
+      AssertEquals(AExpected, Comps.Count);
+    finally
+      Comps.Free;
+    end;
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestSession.TestCompositeInsertWithoutKeysIsNotTracked;
+var
+  Opf: TCompSessionOpf;
+begin
+  // codex review round 14: the insert omitted a COMPOSITE primary key.
+  // The read-back reports one generated number, but the other key
+  // columns were omitted just the same, and what the database put there
+  // is not in the entity. The complete key is not known, so the row
+  // must not be tracked under half of it
+  CreateCompTable;
+  Opf := TCompSessionOpf.Create(FSess);
+  // the key is (id, code) - an OPF starts with the default key 'id'
+  Opf.Table.PrimaryKeys.Clear;
+  Opf.Table.PrimaryKeys.Add('id');
+  Opf.Table.PrimaryKeys.Add('code');
+  Opf.Entity.Name := 'Waldir';
+  Opf.Add; // the key columns are left out
+  AssertCompCount(1);
+  AssertEquals('the entity kept its second key column as it was', '',
+    Opf.Entity.Code);
+  AssertEquals('a row of a half-known composite key is not tracked', 0,
+    TrackedComps);
+  // with the complete key carried by the INSERT it is known - and tracked
+  Opf.Entity.Id := 7;
+  Opf.Entity.Code := 'seven';
+  Opf.Entity.Name := 'Renat';
+  Opf.Add(False);
+  AssertCompCount(2);
+  AssertEquals('the row with its complete key is tracked', 1, TrackedComps);
 end;
 
 procedure TTestSession.TestEmptyStringKeyIsAnIdentity;

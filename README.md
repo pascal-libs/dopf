@@ -50,7 +50,9 @@ automatically; string keys (UUIDs and the like) remain the caller's
 responsibility. When the broker cannot report a key (an unsupported driver
 or a custom broker), nothing is written either — and a session cannot
 track the row yet, its key being unknown: the first load creates the
-row's instance.
+row's instance. The same holds for a composite key: the read-back covers
+the first key column only, so a row inserted without its key columns is
+not tracked either.
 
 Driver support (SQLdb broker, classified by `ConnectorType`):
 

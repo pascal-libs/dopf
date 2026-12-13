@@ -2964,13 +2964,16 @@ begin
   // the insert omitted the primary key, the DB-generated key is read
   // back into the entity; 0 means the broker cannot report it
   // (unsupported driver or custom broker) - the value stays untouched,
-  // and so the key of the row stays unknown here
+  // and so the key of the row stays unknown here. The read-back is that
+  // of the FIRST key column only: with a composite key the other columns
+  // were omitted just the same, and what the database put there is not
+  // in the entity - the complete key is unknown then as well
   KeyKnown := not AIgnorePrimaryKeys;
   if AIgnorePrimaryKeys and (FTable.PrimaryKeys.Count > 0) then
   begin
     NewId := FQuery.GetLastInsertId;
-    KeyKnown := NewId <> 0;
-    if KeyKnown then
+    KeyKnown := (NewId <> 0) and (FTable.PrimaryKeys.Count = 1);
+    if NewId <> 0 then
       SetKeyPropValue(AEntity, FTable.PrimaryKeys[0], NewId);
   end;
   // the values as the statement wrote them (the generated key included):
