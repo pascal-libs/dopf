@@ -61,6 +61,12 @@ procedure dSetParams(APropList: PPropList; const APropCount: Integer;
 procedure dSetParams(AObject: TObject; AParams: TParams;
   const ANulls: Boolean = False; const AUseUtf8: Boolean = False); overload;
 function GetKeyPropValue(AObject: TObject; const APropName: string): string;
+// The key property's value as text; False when AObject has no such key -
+// the property is missing or of a kind a key cannot have, or a nullable
+// wrapper that is not set. A present empty string is a value:
+// GetKeyPropValue answers '' for both and cannot tell them apart
+function dKeyPropValue(AObject: TObject; const APropName: string;
+  out AValue: string): Boolean;
 procedure SetKeyPropValue(AObject: TObject; const APropName: string;
   const AValue: Int64);
 // Frames one identity-map key component: length-prefixed, so a composite
@@ -326,15 +332,18 @@ begin
   end;
 end;
 
-function GetKeyPropValue(AObject: TObject; const APropName: string): string;
+function dKeyPropValue(AObject: TObject; const APropName: string;
+  out AValue: string): Boolean;
 var
   PropInfo: PPropInfo;
   W: TObject;
   VI: PPropInfo;
 begin
+  AValue := EmptyStr;
+  // a property AObject does not have is no key
   PropInfo := GetPropInfo(AObject, APropName);
   if PropInfo = nil then
-    Exit(EmptyStr);
+    Exit(False);
 
   // a nullable wrapper key: unwrap the published Value; an unset wrapper
   // is no key, so the relation loaders skip the owner like with an empty
@@ -343,34 +352,43 @@ begin
   begin
     W := GetNullableWrapper(AObject, PropInfo);
     if not Assigned(W) then
-      Exit(EmptyStr);
+      Exit(False);
     if GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0 then
-      Exit(EmptyStr);
+      Exit(False);
     VI := GetPropInfo(W, 'Value');
     if not Assigned(VI) then
-      Exit(EmptyStr);
+      Exit(False);
     case VI^.PropType^.Kind of
       tkInteger, tkInt64, tkQWord:
-        Result := IntToStr(GetInt64Prop(W, VI));
+        AValue := IntToStr(GetInt64Prop(W, VI));
       tkString, tkLString, tkAString, tkWString, tkUString:
-        Result := GetStrProp(W, VI);
+        AValue := GetStrProp(W, VI);
     else
-      Result := EmptyStr;
+      Exit(False);
     end;
-    Exit;
+    Exit(True);
   end;
 
   case PropInfo^.PropType^.Kind of
     tkInteger, tkInt64, tkQWord:
-      Result := IntToStr(GetInt64Prop(AObject, PropInfo));
+      AValue := IntToStr(GetInt64Prop(AObject, PropInfo));
     // tkAString is what published AnsiString ({$H+} string) properties
     // report in objfpc mode; without it string keys came back empty
     tkString, tkLString, tkAString, tkWString, tkUString:
-      Result := GetStrProp(AObject, PropInfo);
-    else
-      // fallback for any cases
-      Result := EmptyStr;
+      AValue := GetStrProp(AObject, PropInfo);
+  else
+    // a kind a key cannot have
+    Exit(False);
   end;
+  Result := True;
+end;
+
+function GetKeyPropValue(AObject: TObject; const APropName: string): string;
+begin
+  // '' for no key and for a present empty string alike: the relation
+  // loaders and the conditions take both as "no key"
+  if not dKeyPropValue(AObject, APropName, Result) then
+    Result := EmptyStr;
 end;
 
 procedure SetKeyPropValue(AObject: TObject; const APropName: string;

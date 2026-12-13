@@ -60,6 +60,19 @@ type
     constructor Create(ASession: TdSQLdbSession); reintroduce;
   end;
 
+  { TSessionTag - a row keyed by a string, where the empty string is a
+    key like any other }
+  TSessionTag = class(TObject)
+  private
+    FCode: string;
+    FName: string;
+  published
+    property Code: string read FCode write FCode;
+    property Name: string read FName write FName;
+  end;
+
+  TTagSessionOpf = specialize TdGSQLdbSessionOpf<TSessionTag>;
+
   TTestSession = class(TTestCase)
   private
     FCon: TdSQLdbConnector;
@@ -72,6 +85,10 @@ type
     procedure SeedOrdersFor(ARel: TRelPersonSessionOpf);
     // How many person rows the session's identity map tracks
     function TrackedPersons: Integer;
+    // Creates the tag table (a string primary key) and closes the
+    // transaction the DDL opened
+    procedure CreateTagTable;
+    function TrackedTags: Integer;
   public
     procedure SetUp; override;
     procedure TearDown; override;
@@ -98,6 +115,7 @@ type
     procedure TestSingleEntityFindKeepsOneTrackedInstance;
     procedure TestAddRegistersTrackedInstance;
     procedure TestAddWithUnknownKeyDoesNotTrack;
+    procedure TestEmptyStringKeyIsAnIdentity;
     procedure TestRemoveEvictsTrackedInstance;
     procedure TestSessionListDoesNotOwnItsEntities;
     procedure TestPlainOpfStaysUntracked;
@@ -649,6 +667,74 @@ begin
   Opf.Entity.Name := 'Manual';
   Opf.Add(False);
   AssertEquals('the row with a known key is tracked', 1, TrackedPersons);
+end;
+
+procedure TTestSession.CreateTagTable;
+var
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table sessiontag (code varchar(40) not null primary key, ' +
+      'name varchar(100))';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+end;
+
+function TTestSession.TrackedTags: Integer;
+begin
+  Result := FSess.IdentityMap.TrackedCount(TSessionTag);
+end;
+
+procedure TTestSession.TestEmptyStringKeyIsAnIdentity;
+var
+  Opf: TTagSessionOpf;
+  L, L2: TTagSessionOpf.TEntities;
+  First: TSessionTag;
+begin
+  // codex review round 12: the key of the row is the empty string - a
+  // value like any other for a string primary key, and the one the
+  // row-based key of a load identifies the row by. Read off the entity
+  // it looked like "no key": Add did not track the row and Remove did
+  // not evict it, so a re-inserted row resolved to the instance that
+  // was removed before
+  CreateTagTable;
+  Opf := TTagSessionOpf.Create(FSess);
+  // the key is the code - an OPF starts with the default primary key 'id'
+  Opf.Table.PrimaryKeys.Clear;
+  Opf.Table.PrimaryKeys.Add('code');
+  Opf.Entity.Name := 'Waldir';
+  Opf.Add(False); // a string key is the caller's: the INSERT carries it
+  AssertEquals('the row of the empty key is tracked right after Add', 1,
+    TrackedTags);
+  L := TTagSessionOpf.TEntities.Create;
+  L2 := TTagSessionOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.List(L));
+    AssertEquals(1, L.Count);
+    First := L[0];
+    AssertEquals('Waldir', First.Name);
+    Opf.Remove(First);
+    AssertEquals('Remove evicts the entry of the empty key', 0, TrackedTags);
+    // the row comes back under the same key: its load must not resolve
+    // to the instance that was removed
+    Opf.Entity.Name := 'Renat';
+    Opf.Add(False);
+    AssertEquals('the re-inserted row is tracked as its own', 1,
+      TrackedTags);
+    AssertTrue(Opf.List(L2));
+    AssertEquals(1, L2.Count);
+    AssertTrue('a fresh instance for the re-inserted row', L2[0] <> First);
+    AssertEquals('Renat', L2[0].Name);
+  finally
+    L2.Free;
+    L.Free;
+  end;
 end;
 
 procedure TTestSession.TestRemoveEvictsTrackedInstance;

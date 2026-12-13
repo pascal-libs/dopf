@@ -2505,10 +2505,12 @@ begin
     Exit;
   for I := 0 to FTable.PrimaryKeys.Count - 1 do
   begin
-    Part := GetKeyPropValue(AEntity, FTable.PrimaryKeys[I]);
-    // an empty component (a missing or unset key property) means the
-    // entity has no identity
-    if Part = '' then
+    // a key property the entity does not carry (missing, or a nullable
+    // one that is not set) means the entity has no identity. A present
+    // empty string is a value like any other: it is what the row-based
+    // CurrentRowKey identifies the row by, so Add and Remove have to
+    // track and evict the row under the same key
+    if not dKeyPropValue(AEntity, FTable.PrimaryKeys[I], Part) then
       Exit('');
     Result := Result + dFrameKeyComponent(Part);
   end;

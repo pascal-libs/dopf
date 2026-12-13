@@ -475,7 +475,9 @@ session dies:
   else and keep the tracked instance in sync from the same row — the
   passed object remains yours;
 - rows without a key (a NULL key column, raw SQL that does not project
-  the primary keys) load as fresh instances each time;
+  the primary keys) load as fresh instances each time — an empty string
+  is not "without": `''` is a key like any other, tracked by `Add` and
+  evicted by `Remove` under the same key a load finds it by;
 - to-many children and loaded rows are tracked; HasOne/BelongsTo targets
   are not — the entity owns them, as the contract below says.
 
