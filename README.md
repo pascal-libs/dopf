@@ -23,8 +23,9 @@ By specializing it with `TPerson`, it manages CRUD operations for the Person tab
 ### Apply:
 Apply flushes the query's cached updates (if any) and commits the active transaction.
 The statements themselves run immediately when `Add`, `Modify`, `Remove` or `Execute` is
-called — nothing is buffered until `Apply`. If no transaction is active, `Apply` logs a
-warning and does nothing, unless `StrictTransactions` is enabled (see Transactions).
+called — nothing is buffered until `Apply`. Since dOPF 4.0 a write without an
+active transaction raises `EdQuery` (StrictTransactions is the default, see
+Transactions); in the compatibility mode `Apply` logs a warning and does nothing.
 
 ### Add, Modify and Remove:
 Add: Adds a new record to the database.
@@ -237,18 +238,10 @@ Semantics and limits:
 ## Typed criteria API (filtering, ordering, paging)
 
 Business code does not need SQL strings for its searches: the `Find` and
-`List` overloads take a `TdCriteria` object and render it into the same
-select the string condition used to sit in — the WHERE fragment, the
-ORDER BY and the LIMIT/OFFSET.
-
-Before (the string condition is deprecated, removed in dOPF 4.0):
-
-```pascal
-opf.Entity.Name := '%a%';
-opf.Find(pers, 'name like (:name)');
-```
-
-After:
+`List` overloads take a `TdCriteria` object and render it into the
+select — the WHERE fragment, the ORDER BY and the LIMIT/OFFSET. The
+string-condition `Find` overloads are removed in dOPF 4.0; a search
+reads:
 
 ```pascal
 crit := TdCriteria.Create;
@@ -300,18 +293,16 @@ Notes:
   criteria)` fills both, `List(list, criteria)` fills the list; the
   entity-level wrappers (the OPF specialized over one entity) take the
   same overloads without the entity argument.
-- A full statement passed to the string `Find` is no longer detected:
-  the select-detection heuristic is gone, raw SQL keeps its explicit
-  `Search`/`List` entry points.
+- Raw SQL keeps its explicit `Search`/`List` entry points: a statement
+  the criteria API cannot express goes there, not into `Find`.
 - The demo in `demos/query` uses the criteria API with no SQL strings.
 
 ## Nullable types
 
 NULL and "empty" are different things: an `Amount` column can hold `NULL`
-and it can hold `0`. The deprecated `Nulls` switch (below) guessed the
-difference by sentinel values - a property equal to 0/'' was written as
-NULL, which made storing a real 0 impossible. The nullable wrappers make
-it explicit instead:
+and it can hold `0`. The sentinel guessing of the removed `Nulls` switch
+(a property equal to 0/'' was written as NULL, which made storing a real
+0 impossible) is gone; the nullable wrappers make it explicit instead:
 
 ```pascal
 uses dNullable;
@@ -367,12 +358,11 @@ Mapping semantics (unit `dUtils`, every read and write path):
 - Writing (`Add`, `Modify`, the dataset fills): `HasValue = False` - and a
   nil wrapper whose getter was never called - travels as **NULL**.
   `HasValue = True` travels as the value, and a real **0 stays 0**, an
-  empty string stays an empty string: the wrappers never trip the old
-  sentinel comparisons, whatever `Nulls` says.
+  empty string stays an empty string: nothing maps sentinels to NULL.
 - Reading (`Get`, `Find`, `List`, `LoadWith`, the batch loaders): a NULL
   column yields `HasValue = False` (the stored `Value` zeroes, so the
   wrapper reads back deterministic); a value yields `HasValue = True`
-  plus `Value`. This works regardless of the `Nulls` switch.
+  plus `Value`.
 
 Notes:
 
@@ -392,15 +382,6 @@ Notes:
   when the instance does not exist yet): writes send no value for it
   (the column keeps its default, a fresh parameter travels as NULL) and
   reads never touch the wrapper.
-
-### The `Nulls` switch is deprecated
-
-`Nulls := True` mapped the sentinel values 0/''/False to NULL on write
-and NULL back to those sentinels on read - so `Amount = 0` could not be
-stored. It is deprecated since dOPF 3.3, removal planned for 4.0:
-declare the nullable columns through the wrappers instead. Until 4.0 the
-switch keeps working exactly as before for the plain properties; the
-nullable wrappers ignore it entirely.
 
 ## Sessions and ownership
 
@@ -543,10 +524,10 @@ The rules, in detail:
   (`Sess.Track/Insert/Update/Delete` refuse otherwise); the deferred
   `Opf.Add` path always has one — its own.
 - `Flush` runs no transaction management of its own: the transaction
-  model applies unchanged. In the compatibility mode the writes go into
-  the implicit transaction; under `StrictTransactions` the flush is
-  refused with the usual `EdQuery` until you call `StartTransaction` —
-  the queue stays intact for the retry.
+  model applies unchanged. Under the strict default the flush is refused
+  with the usual `EdQuery` until you call `StartTransaction` — the queue
+  stays intact for the retry; in the compatibility mode the writes go
+  into the implicit transaction.
 - A failure aborts the flush, and what did not run yet stays queued.
   What happens to the failing entry depends on whether its statement
   ran: a statement that did not run (the database refused it,
@@ -669,21 +650,20 @@ a rolled-back unit of work, with no `Opf.Free` anywhere.
 
 All queries of a connector share a single transaction, and with FPC SQLdb it
 is started implicitly by the first statement: read a row and the transaction
-is already open. `Add`, `Modify`, `Remove` and `Query.Execute` run their SQL
-immediately inside it, and `Apply` flushes the query's cached updates (if
-any) and commits. In effect that is an implicit unit of work ending at
-`Apply`/`Commit` — with two traps: a forgotten commit rolls the writes back
-when the connection closes, and `StartTransaction` after any statement finds
-the transaction already active.
+is already open.
 
-dOPF makes the model explicit instead:
+Since dOPF 4.0 the writes require an explicit transaction (see
+StrictTransactions below): `Add`, `Modify`, `Remove` and `Query.Execute`
+run their SQL inside the transaction you opened, and `Apply` flushes the
+query's cached updates (if any) and commits it. The model:
 
 - `StartTransaction` adopts an implicitly started transaction (only a
   transaction you started yourself makes it raise `EdConnection`), so an
   explicit unit of work can begin anywhere in the session.
 - The query-side transaction methods (`Apply`, `ApplyRetaining`, `Undo`,
-  `UndoRetaining`, `Commit`, `Rollback`) require an active transaction; with
-  none active they are ignored with a logged warning (compatibility mode).
+  `UndoRetaining`, `Commit`, `Rollback`) require an active transaction;
+  in strict mode a missing one raises `EdQuery`, in compatibility mode
+  they are ignored with a logged warning.
 - `Connection.CommitIfActive` closes the implicit transaction a read may
   have started; it is a no-op when none is active.
 - `Connection.TransactionsEnded` counts the transactions the connection
@@ -730,22 +710,23 @@ transaction is left open for its owner to commit. A missing callback raises
 
 ### StrictTransactions
 
-By default dOPF keeps the historical behavior: writes run inside the implicit
-transaction whether you opened one or not. Set
-
-```pascal
-con.StrictTransactions := True;
-```
-
-to require an explicit transaction for every write: `Add`, `Modify`,
-`Remove`, `Query.Execute`, the cached-update flushes `Query.Apply`,
-`Query.ApplyRetaining` and `Query.ApplyUpdates`, and the dataset writes
-`Query.Post` / `Query.Delete` (they write directly when SQLdb's
-`sqoAutoApplyUpdates` is enabled) raise `EdQuery` until you call
+Since dOPF 4.0 this is the default: every write requires an explicit
+transaction. `Add`, `Modify`, `Remove`, `Query.Execute`, the cached-update
+flushes `Query.Apply`, `Query.ApplyRetaining` and `Query.ApplyUpdates`, and
+the dataset writes `Query.Post` / `Query.Delete` (they write directly when
+SQLdb's `sqoAutoApplyUpdates` is enabled) raise `EdQuery` until you call
 `StartTransaction` or `RunInTransaction` (a commit without an active
 transaction becomes an `EdQuery` error as well). `Query.Open` and
 `Active := True` reject statements whose leading keyword is a write verb
 (PostgreSQL `insert ... returning` included); the SQL text is not parsed,
 so a CTE-wrapped write is not detected — route such statements through
-`Query.Execute`. This is the intended contract; the default will change
-to `True` in dOPF 4.0.
+`Query.Execute`. Reads run without a transaction, as before.
+
+Set
+
+```pascal
+con.StrictTransactions := False;
+```
+
+to restore the historical behavior: writes run inside the implicit
+transaction whether you opened one or not.
