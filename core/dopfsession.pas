@@ -156,7 +156,8 @@ type
     // The entry whose executor runs right now (nil outside a Flush):
     // its registration methods refuse what would pull the ground from
     // under the running statement - dropping the entry itself, or
-    // clearing the queue
+    // clearing the queue - and so does a flush started from a write
+    // event of the running one
     FExecuting: TdWorkEntry;
     // The failure of the last Flush: the executors record a failed
     // write instead of raising it (an FPC 3.2.2 win64 bug breaks the
@@ -918,6 +919,15 @@ procedure TdUnitOfWork.Flush;
 var
   I, Seq: Integer;
 begin
+  // a flush from inside a write event of the flush (a handler calling
+  // Flush or Apply) would run the queue under the running statement -
+  // and the entry of that statement still reads as a pending operation,
+  // so its statement would run twice. Refused before anything is
+  // touched, like Clear; the error surfaces like any other handler error
+  if FExecuting <> nil then
+    raise EdOpf.Create(
+      'The work queue cannot be flushed from inside a write event of ' +
+      'its own flush.');
   FFailureClass := nil;
   FFailureMsg := '';
   // the entries created up to here belong to this flush; ones the write

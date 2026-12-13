@@ -551,8 +551,9 @@ The rules, in detail:
   the statement that fired it — the entity stays measured against the
   values that statement wrote, so the next dirty check writes the
   change (for an insert that is the same `Flush`: its dirty-check
-  phase follows the inserts). Rolling the session back from inside its
-  own flush is refused with `EdOpf`.
+  phase follows the inserts). Rolling the session back, or flushing it
+  again (`Flush`/`Apply`), from inside its own flush is refused with
+  `EdOpf`.
 - `Apply` is `Flush` + `Commit`; flushing nothing with no transaction
   active is an explicit `EdOpf`, not a silent no-op.
 - `Rollback` (and the session's death) clears the queue without writing.

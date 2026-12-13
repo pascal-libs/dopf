@@ -116,6 +116,8 @@ type
     procedure AmountSenderOnce(Sender: TObject);
     // rolls the session back
     procedure RollbackOnce(Sender: TObject);
+    // flushes the session again, from inside the flush that fired it
+    procedure FlushOnce(Sender: TObject);
     // The RunInTransaction bodies of the eviction tests and their
     // lookup in FTracked
     procedure RemoveTrackedAndRaise;
@@ -159,6 +161,7 @@ type
     procedure TestCallbackFreeingAnotherOpfKeepsWalk;
     procedure TestReDeleteOfExecutedDeleteIsIgnored;
     procedure TestRollbackInsideWriteEventIsRefused;
+    procedure TestFlushInsideWriteEventIsRefused;
     procedure TestCallbackChangeAfterUpdateWaitsForNextFlush;
     procedure TestCallbackChangeAfterInsertIsWrittenBySameFlush;
     procedure TestEditAfterFlushedInsertUpdates;
@@ -371,6 +374,13 @@ begin
   Inc(FCallbackCalls);
   if FCallbackCalls = 1 then
     FSess.Rollback;
+end;
+
+procedure TTestSessionUow.FlushOnce(Sender: TObject);
+begin
+  Inc(FCallbackCalls);
+  if FCallbackCalls = 1 then
+    FSess.Flush;
 end;
 
 procedure TTestSessionUow.RemoveTrackedAndRaise;
@@ -1357,6 +1367,40 @@ begin
   AssertEquals('the insert counts as done: a membership stays', 1,
     FSess.PendingCount);
   AssertPersonCount(1, 'the row is in the database');
+end;
+
+procedure TTestSessionUow.TestFlushInsideWriteEventIsRefused;
+var
+  Raised: Boolean;
+begin
+  // deferred: a handler flushing the session from inside the flush that
+  // fired it would run the queue under the running statement - and the
+  // entry of that statement still reads as a pending insert, so its
+  // INSERT would run a second time. The re-entrant flush is refused
+  // before anything is touched, and the refusal surfaces like any other
+  // handler error
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.OnUpdated := @FlushOnce;
+  FCallbackCalls := 0;
+  PersonOpf.Add;
+  StartCounting;
+  Raised := False;
+  try
+    FSess.Flush;
+  except
+    on E: EdOpf do
+    begin
+      Raised := True;
+      AssertTrue('the refusal names the cause',
+        Pos('cannot be flushed', E.Message) > 0);
+    end;
+  end;
+  AssertTrue('the re-entrant flush was refused', Raised);
+  AssertEquals('one INSERT ran', 1, SqlCount('INSERT'));
+  AssertEquals('the insert counts as done: a membership stays', 1,
+    FSess.PendingCount);
+  AssertPersonCount(1, 'exactly one row is in the database');
 end;
 
 procedure TTestSessionUow.TestCallbackChangeAfterUpdateWaitsForNextFlush;
