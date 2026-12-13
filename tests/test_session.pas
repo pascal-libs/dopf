@@ -116,6 +116,7 @@ type
     procedure TestAddRegistersTrackedInstance;
     procedure TestAddWithUnknownKeyDoesNotTrack;
     procedure TestEmptyStringKeyIsAnIdentity;
+    procedure TestRollbackRestoresReplacedRowInstance;
     procedure TestRemoveEvictsTrackedInstance;
     procedure TestSessionListDoesNotOwnItsEntities;
     procedure TestPlainOpfStaysUntracked;
@@ -732,6 +733,52 @@ begin
     AssertTrue('a fresh instance for the re-inserted row', L2[0] <> First);
     AssertEquals('Renat', L2[0].Name);
   finally
+    L2.Free;
+    L.Free;
+  end;
+end;
+
+procedure TTestSession.TestRollbackRestoresReplacedRowInstance;
+var
+  Opf: TPersonSessionOpf;
+  L, L2: TPersonSessionOpf.TEntities;
+  First, Replacement: TSessionPerson;
+begin
+  // codex review round 13: inside a transaction that rolls back, a
+  // tracked row is deleted and another row takes its key. The insert
+  // tracks a stub there; the rollback brings the original row back, and
+  // the instance the caller held for it has to be its instance again -
+  // the stub was tracked after the eviction, for a row the rollback undoes
+  Opf := TPersonSessionOpf.Create(FSess);
+  Opf.Entity.Name := 'Waldir';
+  Opf.Add;
+  FSess.Commit;
+  L := TPersonSessionOpf.TEntities.Create;
+  L2 := TPersonSessionOpf.TEntities.Create;
+  Replacement := TSessionPerson.Create;
+  try
+    AssertTrue(Opf.List(L));
+    First := L[0];
+    FSess.StartTransaction;
+    Opf.Remove(First);
+    AssertEquals('the deleted row is evicted', 0, TrackedPersons);
+    Replacement.Id := First.Id;
+    Replacement.Name := 'Renat';
+    Opf.Add(Replacement, False); // the same key, carried by the INSERT
+    AssertEquals('the new row is tracked under the key', 1, TrackedPersons);
+    // deleted and replaced once more: only the first eviction of a key
+    // holds the instance the transaction started with
+    Opf.Remove(Replacement);
+    Opf.Add(Replacement, False);
+    FSess.Rollback;
+    AssertEquals('one row is tracked again', 1, TrackedPersons);
+    AssertTrue(Opf.List(L2));
+    AssertEquals(1, L2.Count);
+    AssertTrue('the restored row is the instance the caller held',
+      L2[0] = First);
+    AssertEquals('Waldir', L2[0].Name);
+  finally
+    Replacement.Free; // the caller's object, never the map's
     L2.Free;
     L.Free;
   end;

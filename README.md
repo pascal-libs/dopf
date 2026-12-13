@@ -571,7 +571,8 @@ The rules, in detail:
 - `Rollback` (and the session's death) clears the queue without writing.
   A rollback also brings the deleted rows back, and their identity-map
   entries with them — a later load still resolves to one instance per
-  row.
+  row, to the one tracked before the delete: a row inserted under the
+  same key before the rollback had taken the entry, and gives way.
 - A scope that rolls back keeps the queue instead. Whatever its body
   flushed — or a `Flush` that failed on a statement — wrote into the
   transaction the rollback undid, so the statements that ran are

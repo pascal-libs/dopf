@@ -72,9 +72,13 @@ type
     // The eviction journal of the surrounding transaction: the session's
     // Commit retires it (the deletes are permanent), the session's
     // Rollback re-tracks the evicted entries (the deleted rows come
-    // back with the rollback). AFrom restores the entries journaled
-    // from that journal index on only: a scope that rolled back a
-    // transaction of its own must not touch what an earlier one left
+    // back with the rollback) - and the instance tracked before a
+    // delete is the instance of its key again: an entry tracked under
+    // that key after the eviction (the stub of an insert of another row
+    // with the same key) gives way, its row being undone with the
+    // transaction. AFrom restores the entries journaled from that
+    // journal index on only: a scope that rolled back a transaction of
+    // its own must not touch what an earlier one left
     function EvictionCount: Integer;
     procedure CommitEvictions;
     procedure RollbackEvictions(AFrom: Integer = 0);
@@ -625,16 +629,43 @@ end;
 
 procedure TdIdentityMap.RollbackEvictions(AFrom: Integer);
 var
-  I: Integer;
+  I, J, At: Integer;
+  Evicted: TEvicted;
+  Entry: TClassEntry;
+  FirstOfKey: Boolean;
 begin
   if AFrom < 0 then
     AFrom := 0;
   for I := AFrom to Pred(FEvicted.Count) do
-    // already-tracked entries are skipped: a reload between the eviction
-    // and the rollback may have tracked a fresh instance for the row
-    if FindInstance(FEvicted[I].EntityClass, FEvicted[I].Key) = nil then
-      TrackInstance(FEvicted[I].EntityClass, FEvicted[I].Key,
-        FEvicted[I].Instance);
+  begin
+    Evicted := FEvicted[I];
+    // the first eviction of a key is the one that holds the instance the
+    // transaction started with (the row may have been deleted,
+    // re-inserted and deleted again since): the later ones restore
+    // nothing
+    FirstOfKey := True;
+    for J := AFrom to I - 1 do
+      if (FEvicted[J].EntityClass = Evicted.EntityClass) and
+        (FEvicted[J].Key = Evicted.Key) then
+        FirstOfKey := False;
+    if not FirstOfKey then
+      Continue;
+    // whatever the key maps to now was tracked after that eviction,
+    // inside the transaction being rolled back - the stub of an insert
+    // of another row under the same key, or a load of that row - and
+    // that row is undone with the transaction. Only its lookup entry
+    // goes: the instance stays in the storage until the session dies,
+    // like every instance handed out
+    Entry := EntryOf(Evicted.EntityClass, False);
+    if Entry <> nil then
+    begin
+      At := Entry.Keys.IndexOf(Evicted.Key);
+      if (At >= 0) and (Entry.Keys.Objects[At] <> Evicted.Instance) then
+        Entry.Keys.Delete(At);
+    end;
+    if FindInstance(Evicted.EntityClass, Evicted.Key) = nil then
+      TrackInstance(Evicted.EntityClass, Evicted.Key, Evicted.Instance);
+  end;
   // what was journaled before AFrom belongs to an earlier transaction
   // and waits for its own outcome
   while FEvicted.Count > AFrom do
