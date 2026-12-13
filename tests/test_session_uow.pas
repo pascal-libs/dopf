@@ -90,6 +90,9 @@ type
     procedure TestTrackKeepsQueuedInsert;
     procedure TestTrackKeepsQueuedDelete;
     procedure TestSearchWithoutKeysSkipsIdentitySync;
+    procedure TestRollbackRestoresEvictedRow;
+    procedure TestFlushKeepsEnqueueOrder;
+    procedure TestDirtyUpdateExcludesPrimaryKeys;
   end;
 
 implementation
@@ -658,6 +661,128 @@ begin
     end;
   finally
     E.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestRollbackRestoresEvictedRow;
+var
+  L: TPersonUowOpf.TEntities;
+  E: TUowPerson;
+begin
+  // a rolled-back delete brings its row back: the evicted lookup entry
+  // must come back with it, or a reload would create a second live
+  // instance for the restored row
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Commit; // the insert stands on its own (the rollback must not undo it)
+  FSess.StartTransaction;
+  L := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(L));
+    PersonOpf.Remove(L[0]); // the immediate delete evicts the row
+    AssertEquals('the delete evicted the row', 0, TrackedPersons);
+    FSess.Rollback;
+    AssertEquals('the rollback restored the entry', 1, TrackedPersons);
+    // the restored instance resolves the reloaded row (no second instance)
+    E := TUowPerson.Create;
+    try
+      E.Id := 1;
+      AssertTrue('the restored row loads', PersonOpf.Get(E));
+      AssertEquals('Waldir', E.Name);
+      AssertEquals('still one instance per row', 1, TrackedPersons);
+    finally
+      E.Free;
+    end;
+  finally
+    L.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestFlushKeepsEnqueueOrder;
+var
+  Q: TdSQLdbQuery;
+  E: TUowPerson;
+  OrderOpf: TOrderUowOpf;
+  I, SecondIns: Integer;
+begin
+  // the flush runs each phase in enqueue order: a parent queued before
+  // its child inserts first (with the foreign key enforced, the child
+  // insert only passes after the parent row exists)
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer references uowperson(id), amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text := 'pragma foreign_keys = on';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  PersonOpf;
+  E := TUowPerson.Create;
+  try
+    E.Name := 'Parent';
+    FSess.Insert(E); // queued first: the parent of the order below
+    OrderOpf := TOrderUowOpf.Create(FSess);
+    OrderOpf.Entity.PersonId := 1; // the parent's key at flush time
+    OrderOpf.Entity.Amount := 5;
+    OrderOpf.Add;
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('both inserts ran', 2, SqlCount('INSERT'));
+    SecondIns := -1;
+    for I := SqlIndex('INSERT') + 1 to FQueries.Count - 1 do
+      if Pos('INSERT', FQueries[I]) > 0 then
+      begin
+        SecondIns := I;
+        Break;
+      end;
+    AssertTrue('the parent insert ran first',
+      Pos('uowperson', FQueries[SqlIndex('INSERT')]) > 0);
+    AssertTrue('the child insert ran second',
+      Pos('uoworder', FQueries[SecondIns]) > 0);
+    AssertTrue('the parent key landed in the entity', E.Id > 0);
+  finally
+    E.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestDirtyUpdateExcludesPrimaryKeys;
+var
+  L: TPersonUowOpf.TEntities;
+  U, SetPart: string;
+begin
+  // the dirty update writes changes only: the key columns stay out of
+  // the SET clause (generated or immutable identity columns refuse the
+  // ordinary dirty update on strict databases)
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Deferred := True;
+  L := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(L));
+    FSess.Track(L[0]);
+    L[0].Name := 'Changed';
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('one dirty update', 1, SqlCount('UPDATE'));
+    U := UpperCase(FQueries[SqlIndex('UPDATE')]);
+    SetPart := Copy(U, Pos(' SET ', U) + 5,
+      Pos(' WHERE', U) - Pos(' SET ', U) - 5);
+    AssertTrue('no key column in the SET clause', Pos('ID', SetPart) = 0);
+  finally
+    L.Free;
   end;
 end;
 

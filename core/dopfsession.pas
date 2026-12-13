@@ -44,9 +44,20 @@ type
     end;
     TClassEntries = specialize TFPGObjectList<TClassEntry>;
     TInstances = specialize TFPGObjectList<TObject>;
+    // One evicted lookup entry: the delete is not committed yet, so a
+    // rollback of the surrounding transaction brings the row back and
+    // its lookup entry must come back with it (CommitEvictions retires
+    // the journal, RollbackEvictions re-tracks the entries)
+    TEvicted = class
+      EntityClass: TClass;
+      Key: string;
+      Instance: TObject;
+    end;
+    TEvictedList = specialize TFPGObjectList<TEvicted>;
   private
     FEntries: TClassEntries;  // one lookup per entity class, owns the lists
     FStorage: TInstances;     // owns every tracked instance until session end
+    FEvicted: TEvictedList;   // evictions since the last session commit
     // The lookup of AClass or nil; with ACreate it is created on first
     // use (sorted, case-sensitive, duplicates refused at the list level)
     function EntryOf(AClass: TClass; ACreate: Boolean): TClassEntry;
@@ -58,6 +69,12 @@ type
       AInstance: TObject);
     procedure TrackUnidentified(AInstance: TObject);
     procedure EvictInstance(AClass: TClass; const AKey: string);
+    // The eviction journal of the surrounding transaction: the session's
+    // Commit retires it (the deletes are permanent), the session's
+    // Rollback re-tracks the evicted entries (the deleted rows come
+    // back with the rollback)
+    procedure CommitEvictions;
+    procedure RollbackEvictions;
     function TrackedCount(AClass: TClass): Integer;
   end;
 
@@ -94,6 +111,10 @@ type
     Target: IdOpfWorkTarget;
     IgnorePK: Boolean;    // the Add/Modify AIgnorePrimaryKeys flag
     IgnoreProps: Boolean; // the Remove AIgnoreProperties flag
+    // The delete phase marks its executed entries and removes them in a
+    // pass after the walk (deleting inside the ascending walk would
+    // shift the indexes above the walk bound)
+    Done: Boolean;
     // Reads the executor's recorded statement failure, if any, taking
     // it; False when the entry has no reporting target or the last
     // statement ran clean
@@ -150,10 +171,11 @@ type
     // Executes the queue in phases: the queued inserts, then the
     // dirty-checked entities (only those whose current values differ
     // from their registration snapshot), then the deletes. Each phase
-    // walks the entries queued before it started (downwards, so entries
-    // enqueued by the events of a flushed write go to the next Flush)
-    // and never reshuffles their indexes. A failed statement aborts the
-    // Flush; the queue keeps what did not run yet
+    // runs the entries queued before it started in ENQUEUE order, so
+    // foreign-key dependencies between queued writes hold (a parent
+    // queued before its child inserts first); entries enqueued by the
+    // events of a flushed write go to the next Flush. A failed
+    // statement aborts the Flush; the queue keeps what did not run yet
     procedure Flush;
     // The statement failure of the last Flush (nil when it ran clean)
     property FailureClass: TClass read FFailureClass;
@@ -333,6 +355,7 @@ begin
   inherited Create(AOwner);
   FEntries := TClassEntries.Create(True);
   FStorage := TInstances.Create(True);
+  FEvicted := TEvictedList.Create(True);
 end;
 
 destructor TdIdentityMap.Destroy;
@@ -340,12 +363,14 @@ var
   I: Integer;
 begin
   // the entries own their key lists but have no destructor of their own
-  // (fields only), so the lists go here; the entries themselves and the
-  // tracked instances are freed by the two owning lists
+  // (fields only), so the lists go here; the entries themselves, the
+  // evicted-entry records and the tracked instances are freed by the
+  // three owning lists
   for I := 0 to FEntries.Count - 1 do
     FEntries[I].Keys.Free;
   FEntries.Free;
   FStorage.Free;
+  FEvicted.Free;
   inherited Destroy;
 end;
 
@@ -404,7 +429,11 @@ begin
       [AClass.ClassName, AKey]);
   Entry := EntryOf(AClass, True);
   Entry.Keys.AddObject(AKey, AInstance);
-  FStorage.Add(AInstance);
+  // an eviction keeps its instance in the storage (references handed out
+  // stay valid), so the storage may hold it already - the ownership is
+  // per instance, the re-tracking of an evicted row must not add it twice
+  if FStorage.IndexOf(AInstance) < 0 then
+    FStorage.Add(AInstance);
 end;
 
 procedure TdIdentityMap.TrackUnidentified(AInstance: TObject);
@@ -418,12 +447,43 @@ procedure TdIdentityMap.EvictInstance(AClass: TClass; const AKey: string);
 var
   Entry: TClassEntry;
   Idx: Integer;
+  E: TEvicted;
 begin
   Entry := EntryOf(AClass, False);
   if (Entry <> nil) and Entry.Keys.Find(AKey, Idx) then
+  begin
+    // journaled: a rollback of the surrounding transaction brings the
+    // row back, and its lookup entry must come back with it (a load
+    // after the rollback would otherwise create a second instance for
+    // the restored row)
+    E := TEvicted.Create;
+    E.EntityClass := AClass;
+    E.Key := AKey;
+    E.Instance := Entry.Keys.Objects[Idx];
+    FEvicted.Add(E);
     // only the lookup entry goes: the instance stays in the storage
     // until the session dies, references handed out keep pointing at it
     Entry.Keys.Delete(Idx);
+  end;
+end;
+
+procedure TdIdentityMap.CommitEvictions;
+begin
+  // the deletes are permanent now: their evictions are final
+  FEvicted.Clear;
+end;
+
+procedure TdIdentityMap.RollbackEvictions;
+var
+  I: Integer;
+begin
+  for I := 0 to Pred(FEvicted.Count) do
+    // already-tracked entries are skipped: a reload between the eviction
+    // and the rollback may have tracked a fresh instance for the row
+    if FindInstance(FEvicted[I].EntityClass, FEvicted[I].Key) = nil then
+      TrackInstance(FEvicted[I].EntityClass, FEvicted[I].Key,
+        FEvicted[I].Instance);
+  FEvicted.Clear;
 end;
 
 function TdIdentityMap.TrackedCount(AClass: TClass): Integer;
@@ -517,6 +577,11 @@ begin
     E.Exec := AUpdateExec;
     E.Owner := AOwner;
     FillTarget(E, AOwner);
+    // the dirty update writes CHANGES only, never the identity: the same
+    // default as Modify, so the key columns stay out of the SET clause
+    // (generated or immutable key columns would refuse the ordinary
+    // dirty update on strict databases)
+    E.IgnorePK := True;
   end;
   // a new membership snapshots the values NOW: what changes after this
   // call is the dirt the flush writes (register first, then edit). An
@@ -595,6 +660,7 @@ begin
   E.Owner := AOwner;
   FillTarget(E, AOwner);
   E.IgnoreProps := AIgnoreProps;
+  E.Done := False; // the flush marks it after the statement runs
   // a delete carries no values baseline
   E.Snapshot := '';
 end;
@@ -626,15 +692,20 @@ var
 begin
   FFailureClass := nil;
   FFailureMsg := '';
-  // every phase walks downwards from the entry count it started with:
-  // entries the write events enqueue land above the walk (the next
-  // Flush takes them) and nothing reshuffles the indexes below
+  // every phase walks the entries queued before it started in ENQUEUE
+  // order (ascending), so writes with foreign-key dependencies between
+  // them keep the order the caller queued them in - a parent queued
+  // before its child inserts first, a child queued before its parent
+  // deletes first. The walk bound is the count the phase started with:
+  // entries the write events enqueue land above it (the next Flush
+  // takes them). Nothing removes an entry inside the walk, so the
+  // indexes under the bound stay put
 
   // inserts first: the later phases see their rows, and each inserted
   // entity joins the dirty-check set with its values as they are now
   // (the generated primary key included)
   Limit := FEntries.Count - 1;
-  for I := Limit downto 0 do
+  for I := 0 to Limit do
     if FEntries[I].Kind = wkInsert then
     begin
       FEntries[I].Exec(FEntries[I].Entity, FEntries[I].IgnorePK);
@@ -658,7 +729,7 @@ begin
   // an unchanged entity produces no UPDATE, a refill from an identical
   // row never looks like a change
   Limit := FEntries.Count - 1;
-  for I := Limit downto 0 do
+  for I := 0 to Limit do
     if FEntries[I].Kind in [wkTrack, wkUpdate] then
     begin
       if dSnapshotValues(FEntries[I].Entity) <> FEntries[I].Snapshot then
@@ -683,7 +754,7 @@ begin
   // deletes last: a queued insert that was deleted above already left
   // the queue, so every entry here names a row that exists (or existed)
   Limit := FEntries.Count - 1;
-  for I := Limit downto 0 do
+  for I := 0 to Limit do
     if FEntries[I].Kind = wkDelete then
     begin
       FEntries[I].Exec(FEntries[I].Entity, FEntries[I].IgnoreProps);
@@ -695,10 +766,16 @@ begin
         FFailureMsg := FMsg;
         Exit;
       end;
-      // executed: the entry leaves the queue (the instance stays with
-      // the identity map until the session dies)
-      FEntries.Delete(I);
+      // executed: marked for the removal pass below - deleting inside
+      // the ascending walk would shift the indexes above the bound
+      FEntries[I].Done := True;
     end;
+  // the executed deletes leave the queue (the instances stay with the
+  // identity map until the session dies); the removal walks downwards,
+  // so the deletions cannot reshuffle the indexes still to visit
+  for I := FEntries.Count - 1 downto 0 do
+    if FEntries[I].Done then
+      FEntries.Delete(I);
 end;
 
 function TdUnitOfWork.PendingCount: Integer;
@@ -840,6 +917,9 @@ procedure TdGSession.Commit;
 begin
   RequireConnection;
   FConnection.Commit;
+  // the deletes the transaction carried are permanent now: their
+  // evictions are not restorable anymore
+  FIdentityMap.CommitEvictions;
 end;
 
 procedure TdGSession.Rollback;
@@ -849,6 +929,11 @@ begin
   // the queue clears even when the rollback itself fails below
   FWork.Clear;
   FConnection.Rollback;
+  // the rolled-back deletes bring their rows back: the evicted lookup
+  // entries come back with them, so a later load still resolves to one
+  // instance per row (only on a successful rollback - a failed one
+  // leaves the transaction open and the journal restorable)
+  FIdentityMap.RollbackEvictions;
 end;
 
 function TdGSession.GetWorkQueue: IdOpfWorkQueue;

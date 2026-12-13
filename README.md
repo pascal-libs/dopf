@@ -481,9 +481,11 @@ away (the default stays immediate — nothing changes until you opt in).
 The queue lives on the session next to the identity map, and `Flush`
 replays it: the queued inserts, then the dirty-checked entities (only
 those whose values differ from the snapshot taken at registration), then
-the deletes — whatever the calls happened in. The write events
-(`OnUpdating`/`OnUpdated`) and the identity-map maintenance fire at
-Flush, when the write really happens.
+the deletes. Each phase keeps the enqueue order, so writes with
+foreign-key dependencies between them hold — a parent queued before its
+child inserts first, a child queued before its parent deletes first.
+The write events (`OnUpdating`/`OnUpdated`) and the identity-map
+maintenance fire at Flush, when the write really happens.
 
 ```pascal
 Sess := TdSQLdbSession.Create(con);
@@ -516,12 +518,14 @@ The rules, in detail:
   what changes after that is the dirt `Flush` writes. An unchanged
   entity produces no UPDATE at all — the dirty check compares values,
   so re-reading an identical row never looks like a change, and NULL
-  (the nullable wrappers) is distinct from an empty value.
+  (the nullable wrappers) is distinct from an empty value. The dirty
+  update writes the non-key columns only, like a default `Modify`.
 - One entry per entity: a repeated `Track` adds nothing, an explicit
   operation replaces a pending one, `Update` of a row this session has
-  not inserted yet stays an insert, and `Delete` of a still-unwritten
-  insert drops the entry entirely. A `Delete` of a loaded row queues a
-  normal DELETE.
+  not inserted yet stays an insert, `Track` over a pending operation
+  keeps that operation (and its executor), and `Delete` of a
+  still-unwritten insert drops the entry entirely. A `Delete` of a
+  loaded row queues a normal DELETE.
 - The entity's class must have a session OPF **by registration time**
   (`Sess.Track/Insert/Update/Delete` refuse otherwise); the deferred
   `Opf.Add` path always has one — its own.
@@ -534,6 +538,12 @@ The rules, in detail:
 - `Apply` is `Flush` + `Commit`; flushing nothing with no transaction
   active is an explicit `EdOpf`, not a silent no-op.
 - `Rollback` (and the session's death) clears the queue without writing.
+  A rollback also brings the deleted rows back, and their identity-map
+  entries with them — a later load still resolves to one instance per
+  row. The session's `Commit` retires those eviction records; eviction
+  journaling covers `StartTransaction`/`Commit`/`Rollback` and the
+  implicit-transaction writes, not `RunInTransaction` (its commit and
+  rollback happen on the connection, under the session's feet).
 - Do not free an entity that is still queued: the entries reference the
   instances until `Flush`/`Rollback`/the end of the session.
 - Freeing a session OPF early drops its queued work with it — the queued
