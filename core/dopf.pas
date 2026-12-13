@@ -483,6 +483,13 @@ type
     // the maintenance after the statement failed - and the operation
     // must not run again; False: nothing was written)
     function TakeFailure(out AMsg: string; out AApplied: Boolean): TClass;
+    // The published values of the entity as the last executor's
+    // statement wrote them, taken between the statement and its
+    // OnUpdated event: the dirty check measures the entity against
+    // this baseline, so a change an OnUpdated handler makes is still
+    // dirt for the next Flush (it was not written). '' for a delete
+    // and when the statement did not run
+    function WrittenSnapshot: string;
   end;
 
   { TdGOpf }
@@ -525,6 +532,11 @@ type
     // it means the row is in (or gone) and the operation is done - the
     // queue decides by this flag
     FWriteApplied: Boolean;
+    // The published values of the entity as the statement of the running
+    // Write* call wrote them (dSnapshotValues, taken right after the
+    // statement - before OnUpdated): what a handler changes after that
+    // was not written, the queue's dirty check measures against this
+    FWritten: string;
     // cached write statements: SQL of a stable table configuration does not
     // change between calls, so Add/Modify/Remove reuse it instead of
     // rebuilding it (and a builder instance) on every call
@@ -668,6 +680,9 @@ type
     // call recorded, taken (nil, '' when it ran clean), with AApplied
     // telling whether its statement had already run (see the interface)
     function TakeFailure(out AMsg: string; out AApplied: Boolean): TClass;
+    // The IdOpfWorkTarget baseline report: the published values as the
+    // last executor's statement wrote them (see the interface)
+    function WrittenSnapshot: string;
     procedure Empty; virtual;
     procedure Commit; virtual;
     procedure Rollback; virtual;
@@ -2949,6 +2964,9 @@ begin
     if NewId <> 0 then
       SetKeyPropValue(AEntity, FTable.PrimaryKeys[0], NewId);
   end;
+  // the values as the statement wrote them (the generated key included):
+  // whatever an OnUpdated handler changes below is not in the row yet
+  FWritten := dSnapshotValues(AEntity);
   // the row is in and its key is known: track it (as a stub twin - the
   // first load refills it), so the session keeps one instance per row.
   // Before the event, not after it: a raising OnUpdated handler must
@@ -2985,6 +3003,8 @@ begin
   SetParams(AEntity);
   FQuery.Execute;
   FWriteApplied := True; // the statement ran, see WriteInsert
+  // the values as the statement wrote them - before OnUpdated
+  FWritten := dSnapshotValues(AEntity);
   DoUpdated(AEntity);
 end;
 
@@ -3015,6 +3035,7 @@ begin
   SetParams(AEntity);
   FQuery.Execute;
   FWriteApplied := True; // the statement ran, see WriteInsert
+  FWritten := ''; // a delete writes no values
   // the row is gone: drop its lookup entry, so a later load creates a
   // fresh instance instead of returning the deleted row's stale one (the
   // instance itself stays in the session's storage until the session
@@ -3035,6 +3056,7 @@ begin
   FFailureClass := nil;
   FFailureMsg := '';
   FWriteApplied := False;
+  FWritten := '';
   if AEntity = nil then
   begin
     FFailureClass := EdOpf;
@@ -3058,6 +3080,7 @@ begin
   FFailureClass := nil;
   FFailureMsg := '';
   FWriteApplied := False;
+  FWritten := '';
   if AEntity = nil then
   begin
     FFailureClass := EdOpf;
@@ -3081,6 +3104,7 @@ begin
   FFailureClass := nil;
   FFailureMsg := '';
   FWriteApplied := False;
+  FWritten := '';
   if AEntity = nil then
   begin
     FFailureClass := EdOpf;
@@ -3108,6 +3132,11 @@ begin
   AApplied := FWriteApplied;
   FFailureClass := nil;
   FFailureMsg := '';
+end;
+
+function TdGOpf.WrittenSnapshot: string;
+begin
+  Result := FWritten;
 end;
 
 function TdGOpf.InsertExecutor: TdWorkExec;

@@ -542,6 +542,17 @@ The rules, in detail:
   read-back failed) counts the write as done: the error still surfaces
   from `Flush`, the entry closes as executed and the identity map is
   already up to date, and the next `Flush` never repeats that statement.
+- The write events (`OnUpdating` before the statement, `OnUpdated`
+  after it) may work with the session while the flush runs. Entities
+  they newly queue run at the next `Flush`. On the entity being
+  written their changes take effect at once: a `Delete` replaces the
+  running insert (the delete phase of the same `Flush` removes the
+  row), and a property changed by `OnUpdated` is **not** written by
+  the statement that fired it — the entity stays measured against the
+  values that statement wrote, so the next dirty check writes the
+  change (for an insert that is the same `Flush`: its dirty-check
+  phase follows the inserts). Rolling the session back from inside its
+  own flush is refused with `EdOpf`.
 - `Apply` is `Flush` + `Commit`; flushing nothing with no transaction
   active is an explicit `EdOpf`, not a silent no-op.
 - `Rollback` (and the session's death) clears the queue without writing.

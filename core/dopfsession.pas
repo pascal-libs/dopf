@@ -88,6 +88,9 @@ type
     update into a fresh wkTrack with a new snapshot, delete into nothing). }
   TdWorkKind = (wkTrack, wkInsert, wkUpdate, wkDelete);
 
+  { TdFlushPhase - the phases of a Flush, in the order they run }
+  TdFlushPhase = (fpInsert, fpDirty, fpDelete);
+
   { TdWorkEntry - one queued unit of work: the entity instance (not owned
     - the identity map owns every tracked instance, entries only refer to
     them), its class (diagnostics and the executor lookup) and the values
@@ -99,6 +102,10 @@ type
     Kind: TdWorkKind;
     EntityClass: TClass;
     Entity: TObject;
+    // the creation order over the whole queue: a Flush runs the entries
+    // created before it started, whatever happens to the list indexes
+    // meanwhile (write events may remove entries, shifting the rest)
+    Seq: Integer;
     // published values at dirty-check registration ('' until the dirty
     // check fills it in, see Flush); a delete entry keeps none
     Snapshot: string;
@@ -124,6 +131,10 @@ type
     // the failure happened (the row is written: the operation is done)
     function TakeFailure(out AClass: TClass; out AMsg: string;
       out AApplied: Boolean): Boolean;
+    // The published values of the entity as the statement that just ran
+    // wrote them (the executor's report; '' without a reporting target
+    // or after a delete) - the baseline of the membership to come
+    function WrittenSnapshot: string;
   end;
 
   { TdUnitOfWork - the session's deferred-write queue (IdOpfWorkQueue):
@@ -131,7 +142,8 @@ type
     One entry per entity instance: an explicit operation (insert / update
     / delete) replaces a pending one, Track only fills a gap (it must not
     cancel a queued write), and delete of a still-unwritten insert drops
-    the entry - the row never reached the database. Flush executes the
+    the entry - the row never reached the database (never while that
+    insert's executor runs, see EnqueueDelete). Flush executes the
     queue in phases, inserts before updates before deletes; every entry
     carries its executor from registration, so Flush needs no lookups of
     its own. }
@@ -139,6 +151,13 @@ type
   private
     FEntries: specialize TFPGObjectList<TdWorkEntry>; // owns the entries
     FDeferred: Boolean;
+    // The creation counter behind TdWorkEntry.Seq
+    FSeq: Integer;
+    // The entry whose executor runs right now (nil outside a Flush):
+    // its registration methods refuse what would pull the ground from
+    // under the running statement - dropping the entry itself, or
+    // clearing the queue
+    FExecuting: TdWorkEntry;
     // The failure of the last Flush: the executors record a failed
     // write instead of raising it (an FPC 3.2.2 win64 bug breaks the
     // unwinding of exceptions that cross their frames), Flush stores
@@ -152,16 +171,35 @@ type
     // Resolves AOwner to the failure-report interface of the entry
     // (nil when the owner does not implement it)
     procedure FillTarget(AEntry: TdWorkEntry; AOwner: TObject);
-    // Closes AEntry whose statement ran: an insert or update becomes a
-    // membership with a fresh snapshot, a delete leaves the queue.
-    // Called from the aborted flush only (CaptureFailure), which exits
-    // right after - a delete removed here must not shift a walk
-    procedure SettleApplied(AEntry: TdWorkEntry);
+    // The baseline of the membership AEntry becomes after its statement
+    // ran: the values as the statement wrote them (the executor's
+    // report), falling back to the entity's values without a target
+    function Baseline(AEntry: TdWorkEntry): string;
+    // Closes the operation AKind of AEntry after its statement ran: a
+    // delete leaves the queue (or is only marked with ADeferRemoval,
+    // for the removal pass after a running walk), an insert or update
+    // becomes a membership on its baseline. A write event may have
+    // replaced the operation meanwhile (a delete queued from OnUpdated):
+    // what it queued stays, only the operation that ran is closed
+    procedure CloseExecuted(AEntry: TdWorkEntry; AKind: TdWorkKind;
+      const ADeferRemoval: Boolean);
     // Reads the failure AEntry's executor recorded, if any, and stores
     // it for the session to raise. A failure after the statement ran
-    // closes the entry first: the row is written, a retry must not
-    // write it again. True when a failure was reported (Flush stops)
-    function CaptureFailure(AEntry: TdWorkEntry): Boolean;
+    // closes the operation first: the row is written, a retry must not
+    // write it again (the walk aborts right after, so an executed
+    // delete goes at once). True when a failure was reported
+    function CaptureFailure(AEntry: TdWorkEntry; AKind: TdWorkKind): Boolean;
+    // Runs the statement of AEntry (its operation is AKind, the flag is
+    // the Add/Modify/Remove argument) and closes the operation when it
+    // ran clean; a recorded failure is captured and left in
+    // FFailureClass for the walk to see
+    procedure RunStatement(AEntry: TdWorkEntry; AKind: TdWorkKind;
+      AFlag: Boolean; const ADeferRemoval: Boolean);
+    // One phase of the Flush over the entries created up to ASeq
+    // (TdWorkEntry.Seq), in enqueue order: what the write events create
+    // meanwhile goes to the next Flush. Stops with FFailureClass set
+    // when a statement fails
+    procedure RunPhase(ASeq: Integer; APhase: TdFlushPhase);
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -185,15 +223,20 @@ type
     // Executes the queue in phases: the queued inserts, then the
     // dirty-checked entities (only those whose current values differ
     // from their registration snapshot), then the deletes. Each phase
-    // runs the entries queued before it started in ENQUEUE order, so
-    // foreign-key dependencies between queued writes hold (a parent
-    // queued before its child inserts first); entries enqueued by the
-    // events of a flushed write go to the next Flush. A failure aborts
-    // the Flush: what did not run yet stays queued, and so does the
-    // entry whose statement did not run (nothing was written - the
-    // retry runs it). A failure AFTER a statement ran (the OnUpdated
-    // event, the key read-back) closes that entry first: the row is
-    // written and must not be written again
+    // runs the entries created before the Flush started in ENQUEUE
+    // order, so foreign-key dependencies between queued writes hold (a
+    // parent queued before its child inserts first). Entries the write
+    // events create go to the next Flush; what an event changes on an
+    // EXISTING entry takes effect in the phases still to come (a delete
+    // queued from the OnUpdated of an insert runs in this very Flush).
+    // A failure aborts the Flush: what did not run yet stays queued,
+    // and so does the entry whose statement did not run (nothing was
+    // written - the retry runs it). A failure AFTER a statement ran
+    // (the OnUpdated event, the key read-back) closes that operation
+    // first: the row is written and must not be written again. The
+    // membership this leaves measures the entity against the values the
+    // statement wrote, so a change an OnUpdated handler makes is dirt
+    // for the next dirty check (it was not written)
     procedure Flush;
     // The failure of the last Flush (nil when it ran clean)
     property FailureClass: TClass read FFailureClass;
@@ -557,6 +600,10 @@ begin
   Result.Kind := wkTrack;
   Result.Entity := AEntity;
   Result.EntityClass := AClass;
+  // the creation order: a flush takes the entries up to the counter it
+  // saw at its start, however the indexes move below
+  Inc(FSeq);
+  Result.Seq := FSeq;
   // the values snapshot lands here with the dirty check (Flush), a
   // delete entry keeps none
   Result.Snapshot := '';
@@ -584,6 +631,13 @@ begin
   Result := AClass <> nil;
 end;
 
+function TdWorkEntry.WrittenSnapshot: string;
+begin
+  Result := '';
+  if Target <> nil then
+    Result := Target.WrittenSnapshot;
+end;
+
 procedure TdUnitOfWork.FillTarget(AEntry: TdWorkEntry; AOwner: TObject);
 begin
   AEntry.Target := nil;
@@ -591,21 +645,50 @@ begin
     Supports(AOwner, IdOpfWorkTarget, AEntry.Target);
 end;
 
-procedure TdUnitOfWork.SettleApplied(AEntry: TdWorkEntry);
+function TdUnitOfWork.Baseline(AEntry: TdWorkEntry): string;
 begin
-  if AEntry.Kind = wkDelete then
+  // without a reporting target the entity's values stand in for the
+  // written ones
+  if AEntry.Target = nil then
+    Result := dSnapshotValues(AEntry.Entity)
+  else
+    Result := AEntry.WrittenSnapshot;
+end;
+
+procedure TdUnitOfWork.CloseExecuted(AEntry: TdWorkEntry; AKind: TdWorkKind;
+  const ADeferRemoval: Boolean);
+begin
+  // a write event may have replaced the operation meanwhile (a delete
+  // queued from OnUpdated): what it queued stays for a later phase or
+  // the next Flush - only the operation that ran is closed
+  if AEntry.Kind <> AKind then
+    Exit;
+  if AKind = wkDelete then
+  begin
     // the instance stays with the identity map until the session dies
-    FEntries.Delete(FEntries.IndexOf(AEntry))
+    if ADeferRemoval then
+      AEntry.Done := True // the removal pass after the walk takes it
+    else
+      FEntries.Delete(FEntries.IndexOf(AEntry));
+  end
   else
   begin
-    // the row now matches what the entity carries (an insert carries
-    // its generated primary key): a membership that keeps watching
+    // a membership from here on: clean against what the statement wrote
+    // (not against what an OnUpdated handler changed afterwards), and
+    // its dirty updates write the non-key columns only, like Modify
     AEntry.Kind := wkTrack;
-    AEntry.Snapshot := dSnapshotValues(AEntry.Entity);
+    AEntry.IgnorePK := True;
+    AEntry.Snapshot := Baseline(AEntry);
+    // ...through the UPDATE executor: an insert's entry carried the
+    // INSERT one until now, and the membership writes its later changes
+    // as updates (a dirty inserted entity must never insert again)
+    if AEntry.Target <> nil then
+      AEntry.Exec := AEntry.Target.UpdateExecutor;
   end;
 end;
 
-function TdUnitOfWork.CaptureFailure(AEntry: TdWorkEntry): Boolean;
+function TdUnitOfWork.CaptureFailure(AEntry: TdWorkEntry;
+  AKind: TdWorkKind): Boolean;
 var
   Cls: TClass;
   Msg: string;
@@ -617,11 +700,76 @@ begin
   // the statement ran and something after it failed (the OnUpdated
   // event, the key read-back, the identity maintenance): the row is
   // written, so the operation is done - keeping it queued would run
-  // the statement again on the next Flush (a second row for an insert)
+  // the statement again on the next Flush (a second row for an insert).
+  // The walk aborts right after: an executed delete goes at once
   if Applied then
-    SettleApplied(AEntry);
+    CloseExecuted(AEntry, AKind, False);
   FFailureClass := Cls;
   FFailureMsg := Msg;
+end;
+
+procedure TdUnitOfWork.RunStatement(AEntry: TdWorkEntry; AKind: TdWorkKind;
+  AFlag: Boolean; const ADeferRemoval: Boolean);
+begin
+  // the executor records a failure instead of raising it (an FPC 3.2.2
+  // win64 bug breaks the unwinding of exceptions that cross its frames
+  // upward) and it is read back below. FExecuting publishes the entry
+  // to the registrations the write events may run
+  FExecuting := AEntry;
+  AEntry.Exec(AEntry.Entity, AFlag);
+  FExecuting := nil;
+  if CaptureFailure(AEntry, AKind) then
+    Exit;
+  // ran clean: the operation is done
+  CloseExecuted(AEntry, AKind, ADeferRemoval);
+end;
+
+procedure TdUnitOfWork.RunPhase(ASeq: Integer; APhase: TdFlushPhase);
+var
+  I: Integer;
+  E: TdWorkEntry;
+begin
+  // inserts first: the later phases see their rows, and each inserted
+  // entity joins the dirty-check set. The dirty-check phase writes a
+  // tracked membership or an explicit update only when the values
+  // differ from the registration snapshot - an unchanged entity
+  // produces no UPDATE, a refill from an identical row never looks like
+  // a change. Deletes last: an insert deleted by its own event is one
+  I := 0;
+  while (I < FEntries.Count) and (FEntries[I].Seq <= ASeq) do
+  begin
+    E := FEntries[I];
+    case APhase of
+      fpInsert:
+        if E.Kind = wkInsert then
+          RunStatement(E, wkInsert, E.IgnorePK, False);
+      fpDirty:
+        if E.Kind in [wkTrack, wkUpdate] then
+        begin
+          if dSnapshotValues(E.Entity) <> E.Snapshot then
+            RunStatement(E, E.Kind, E.IgnorePK, False)
+          else if E.Kind = wkUpdate then
+          begin
+            // a one-shot update with nothing to write becomes the
+            // persistent membership, which keeps watching
+            E.Kind := wkTrack;
+            E.IgnorePK := True;
+          end;
+        end;
+      fpDelete:
+        if E.Kind = wkDelete then
+          RunStatement(E, wkDelete, E.IgnoreProps, True);
+    end;
+    // a recorded failure stops the whole flush: Flush checks
+    // FFailureClass when the phase returns
+    if FFailureClass <> nil then
+      Exit;
+    // advance: a write event may have removed entries - when the slot
+    // no longer holds E, the rest shifted down (or E itself is gone),
+    // and the entry in the slot has not run yet: the walk stays here
+    if (I < FEntries.Count) and (FEntries[I] = E) then
+      Inc(I);
+  end;
 end;
 
 procedure TdUnitOfWork.EnqueueTrack(AEntity: TObject; AClass: TClass;
@@ -705,7 +853,6 @@ end;
 procedure TdUnitOfWork.EnqueueDelete(AEntity: TObject; AClass: TClass;
   AIgnoreProps: Boolean; AExec: TdWorkExec; AOwner: TObject);
 var
-  I: Integer;
   E: TdWorkEntry;
 begin
   if AEntity = nil then
@@ -713,14 +860,23 @@ begin
   // deleting a loaded row is the normal flow: the entry is created when
   // the entity has none yet
   E := EntryOf(AEntity, AClass, True);
-  if E.Kind = wkInsert then
+  if E.Kind = wkDelete then
+    // already a pending delete (or one that ran in this flush and waits
+    // for the removal pass): a repeated request adds nothing and must
+    // not un-mark the executed one for a second run
+    Exit;
+  if (E.Kind = wkInsert) and (E <> FExecuting) then
   begin
     // insert-then-delete of the same new entity: the row never reached
     // the database, the whole entry goes
-    I := FEntries.IndexOf(E);
-    FEntries.Delete(I);
+    FEntries.Delete(FEntries.IndexOf(E));
     Exit;
   end;
+  // an insert whose executor runs right now (the delete comes from its
+  // own OnUpdating/OnUpdated event) is not dropped: the flush walk sits
+  // on its index, and the statement writes or wrote the row. The delete
+  // replaces the operation instead and the delete phase of the same
+  // flush removes the row
   E.Kind := wkDelete;
   E.Exec := AExec;
   E.Owner := AOwner;
@@ -745,6 +901,14 @@ end;
 
 procedure TdUnitOfWork.Clear;
 begin
+  // a rollback from inside a write event of the flush (a handler calling
+  // the session's Rollback) would free the entry whose executor is
+  // still running: refused before anything is freed, the error surfaces
+  // like any other failure of the statement's event
+  if FExecuting <> nil then
+    raise EdOpf.Create(
+      'The work queue cannot be cleared from inside a write event of ' +
+      'its own flush.');
   // the entries are owned; the entity instances they reference stay
   // with the identity map
   FEntries.Clear;
@@ -752,76 +916,25 @@ end;
 
 procedure TdUnitOfWork.Flush;
 var
-  I, Limit: Integer;
+  I, Seq: Integer;
 begin
   FFailureClass := nil;
   FFailureMsg := '';
-  // every phase walks the entries queued before it started in ENQUEUE
-  // order (ascending), so writes with foreign-key dependencies between
-  // them keep the order the caller queued them in - a parent queued
-  // before its child inserts first, a child queued before its parent
-  // deletes first. The walk bound is the count the phase started with:
-  // entries the write events enqueue land above it (the next Flush
-  // takes them). Nothing removes an entry inside the walk, so the
-  // indexes under the bound stay put
-
+  // the entries created up to here belong to this flush; ones the write
+  // events create carry a higher sequence number and go to the next one
+  Seq := FSeq;
   // inserts first: the later phases see their rows, and each inserted
-  // entity joins the dirty-check set with its values as they are now
-  // (the generated primary key included)
-  Limit := FEntries.Count - 1;
-  for I := 0 to Limit do
-    if FEntries[I].Kind = wkInsert then
-    begin
-      FEntries[I].Exec(FEntries[I].Entity, FEntries[I].IgnorePK);
-      // the executor records a failure instead of raising it (an FPC
-      // 3.2.2 win64 bug breaks the unwinding of exceptions that cross
-      // its frames upward): a recorded one is stored for the session
-      // to raise and stops the flush here
-      if CaptureFailure(FEntries[I]) then
-        Exit;
-      FEntries[I].Kind := wkTrack;
-      FEntries[I].Snapshot := dSnapshotValues(FEntries[I].Entity);
-    end;
-
-  // the dirty-check phase: tracked memberships and explicit updates
-  // write only when the values differ from the registration snapshot -
-  // an unchanged entity produces no UPDATE, a refill from an identical
-  // row never looks like a change
-  Limit := FEntries.Count - 1;
-  for I := 0 to Limit do
-    if FEntries[I].Kind in [wkTrack, wkUpdate] then
-    begin
-      if dSnapshotValues(FEntries[I].Entity) <> FEntries[I].Snapshot then
-      begin
-        FEntries[I].Exec(FEntries[I].Entity, FEntries[I].IgnorePK);
-        // deferred: see the insert phase - a recorded failure stops
-        // the flush here
-        if CaptureFailure(FEntries[I]) then
-          Exit;
-        // clean again: the row now matches what the entity carries
-        FEntries[I].Snapshot := dSnapshotValues(FEntries[I].Entity);
-      end;
-      // a one-shot update demotes to the persistent membership, which
-      // keeps watching for later changes
-      FEntries[I].Kind := wkTrack;
-    end;
-
-  // deletes last: a queued insert that was deleted above already left
-  // the queue, so every entry here names a row that exists (or existed)
-  Limit := FEntries.Count - 1;
-  for I := 0 to Limit do
-    if FEntries[I].Kind = wkDelete then
-    begin
-      FEntries[I].Exec(FEntries[I].Entity, FEntries[I].IgnoreProps);
-      // deferred: see the insert phase - a recorded failure stops
-      // the flush here (one after the statement ran takes the entry
-      // out of the queue on its way)
-      if CaptureFailure(FEntries[I]) then
-        Exit;
-      // executed: marked for the removal pass below - deleting inside
-      // the ascending walk would shift the indexes above the bound
-      FEntries[I].Done := True;
-    end;
+  // entity joins the dirty-check set with the values the statement
+  // wrote (the generated primary key included)
+  RunPhase(Seq, fpInsert);
+  if FFailureClass <> nil then
+    Exit;
+  RunPhase(Seq, fpDirty);
+  if FFailureClass <> nil then
+    Exit;
+  RunPhase(Seq, fpDelete);
+  if FFailureClass <> nil then
+    Exit;
   // the executed deletes leave the queue (the instances stay with the
   // identity map until the session dies); the removal walks downwards,
   // so the deletions cannot reshuffle the indexes still to visit

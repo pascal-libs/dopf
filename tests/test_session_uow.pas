@@ -73,7 +73,9 @@ type
     FPersonOpf: TPersonUowOpf;
     FQueries: TStringList; // every logged statement, in order
     FQueryCount: Integer;
-    FCallbackCalls: Integer; // calls of RaiseOnce so far
+    FCallbackCalls: Integer; // calls of the "once" handlers so far
+    FPendingEntity: TObject; // the queued insert DeletePendingOnce deletes
+    FFreeOpf: TObject; // the session OPF FreeOrderOpfOnce frees
     FTracked: TPersonUowOpf.TEntities; // the loaded rows of the scope tests
     function PersonOpf: TPersonUowOpf;
     procedure CountQuery(const AType: TdLogType; const AMsg: string);
@@ -89,9 +91,31 @@ type
       const AMsg: string = '');
     // How many person rows the session's identity map tracks
     function TrackedPersons: Integer;
-    // The OnUpdating/OnUpdated handler of the callback tests: raises
-    // EUowCallback on its first call only, so a retry gets through
+    // The row AId as the database holds it, through a session-less OPF
+    procedure LoadPersonFromDb(AId: Int64; out AName: string;
+      out AAmount: Double);
+    // The OnUpdating/OnUpdated handlers of the callback tests - each
+    // acts on its FIRST call only, so the statements it causes get
+    // through: RaiseOnce raises EUowCallback; the others touch the
+    // queue or the entity the way a real handler might
     procedure RaiseOnce(Sender: TObject);
+    // queues a delete of the entity the event was fired for
+    procedure DeleteSenderOnce(Sender: TObject);
+    // queues a delete of FPendingEntity, a queued insert that did not
+    // run yet
+    procedure DeletePendingOnce(Sender: TObject);
+    // frees FFreeOpf, a session OPF with a queued entry of its own
+    procedure FreeOrderOpfOnce(Sender: TObject);
+    // on its SECOND call (the OnUpdated of the second queued delete)
+    // queues a delete of the tracked 'First' row again - its delete
+    // has already run by then
+    procedure ReDeleteFirstOnSecondCall(Sender: TObject);
+    // renames the entity the event was fired for
+    procedure TouchSenderOnce(Sender: TObject);
+    // changes the amount of the entity the event was fired for
+    procedure AmountSenderOnce(Sender: TObject);
+    // rolls the session back
+    procedure RollbackOnce(Sender: TObject);
     // The RunInTransaction bodies of the eviction tests and their
     // lookup in FTracked
     procedure RemoveTrackedAndRaise;
@@ -129,6 +153,15 @@ type
     procedure TestCallbackErrorAfterUpdateDoesNotReplay;
     procedure TestCallbackErrorAfterDeleteDoesNotReplay;
     procedure TestCallbackErrorBeforeInsertKeepsItQueued;
+    procedure TestCallbackDeleteDuringInsertRunsDelete;
+    procedure TestCallbackDeleteDuringInsertFromOnUpdating;
+    procedure TestCallbackDeleteOfPendingInsertDropsIt;
+    procedure TestCallbackFreeingAnotherOpfKeepsWalk;
+    procedure TestReDeleteOfExecutedDeleteIsIgnored;
+    procedure TestRollbackInsideWriteEventIsRefused;
+    procedure TestCallbackChangeAfterUpdateWaitsForNextFlush;
+    procedure TestCallbackChangeAfterInsertIsWrittenBySameFlush;
+    procedure TestEditAfterFlushedInsertUpdates;
     procedure TestRunInTransactionRestoresEvictedRow;
     procedure TestRunInTransactionRetiresEvictionsOnCommit;
   end;
@@ -291,6 +324,55 @@ begin
     raise EUowCallback.Create('the write event handler refuses');
 end;
 
+procedure TTestSessionUow.DeleteSenderOnce(Sender: TObject);
+begin
+  Inc(FCallbackCalls);
+  if FCallbackCalls = 1 then
+    FSess.Delete(Sender);
+end;
+
+procedure TTestSessionUow.DeletePendingOnce(Sender: TObject);
+begin
+  Inc(FCallbackCalls);
+  if FCallbackCalls = 1 then
+    FSess.Delete(FPendingEntity);
+end;
+
+procedure TTestSessionUow.FreeOrderOpfOnce(Sender: TObject);
+begin
+  Inc(FCallbackCalls);
+  if FCallbackCalls = 1 then
+    FFreeOpf.Free;
+end;
+
+procedure TTestSessionUow.ReDeleteFirstOnSecondCall(Sender: TObject);
+begin
+  Inc(FCallbackCalls);
+  if FCallbackCalls = 2 then
+    FSess.Delete(FindTracked('First'));
+end;
+
+procedure TTestSessionUow.TouchSenderOnce(Sender: TObject);
+begin
+  Inc(FCallbackCalls);
+  if FCallbackCalls = 1 then
+    TUowPerson(Sender).Name := 'Touched';
+end;
+
+procedure TTestSessionUow.AmountSenderOnce(Sender: TObject);
+begin
+  Inc(FCallbackCalls);
+  if FCallbackCalls = 1 then
+    TUowPerson(Sender).Amount := 42;
+end;
+
+procedure TTestSessionUow.RollbackOnce(Sender: TObject);
+begin
+  Inc(FCallbackCalls);
+  if FCallbackCalls = 1 then
+    FSess.Rollback;
+end;
+
 procedure TTestSessionUow.RemoveTrackedAndRaise;
 begin
   PersonOpf.Remove(FindTracked('Waldir'));
@@ -314,6 +396,26 @@ begin
   for I := 0 to Pred(FTracked.Count) do
     if FTracked[I].Name = AName then
       Exit(FTracked[I]);
+end;
+
+procedure TTestSessionUow.LoadPersonFromDb(AId: Int64; out AName: string;
+  out AAmount: Double);
+var
+  Opf: TPlainUowPersonOpf;
+begin
+  AName := '';
+  AAmount := 0;
+  Opf := TPlainUowPersonOpf.Create(FCon, 'uowperson');
+  try
+    Opf.Entity.Id := AId;
+    if Opf.Get(Opf.Entity) then
+    begin
+      AName := Opf.Entity.Name;
+      AAmount := Opf.Entity.Amount;
+    end;
+  finally
+    Opf.Free;
+  end;
 end;
 
 procedure TTestSessionUow.TestDeferredAddWritesNothingUntilFlush;
@@ -1062,6 +1164,290 @@ begin
   AssertPersonCount(1, 'the row is in the database');
 end;
 
+procedure TTestSessionUow.TestCallbackDeleteDuringInsertRunsDelete;
+begin
+  // codex review round 7: the OnUpdated handler of a deferred insert
+  // queues a delete of the entity it was fired for. The INSERT already
+  // ran, so this is not the "unwritten insert" case that drops the
+  // entry (the flush walk sits on its index): the delete replaces the
+  // operation and the delete phase of the same flush removes the row
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.OnUpdated := @DeleteSenderOnce;
+  FCallbackCalls := 0;
+  PersonOpf.Add;
+  StartCounting;
+  FSess.Flush;
+  AssertEquals('one INSERT ran', 1, SqlCount('INSERT'));
+  AssertEquals('one DELETE ran', 1, SqlCount('DELETE'));
+  AssertTrue('the insert ran before the delete',
+    SqlIndex('INSERT') < SqlIndex('DELETE'));
+  AssertPersonCount(0, 'the row is gone again');
+  AssertEquals('nothing stays queued', 0, FSess.PendingCount);
+end;
+
+procedure TTestSessionUow.TestCallbackDeleteDuringInsertFromOnUpdating;
+begin
+  // deferred: the same from OnUpdating, BEFORE the statement - the
+  // insert is already running, so it completes and the delete phase
+  // undoes it (an insert and a delete, no row left)
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.OnUpdating := @DeleteSenderOnce;
+  FCallbackCalls := 0;
+  PersonOpf.Add;
+  StartCounting;
+  FSess.Flush;
+  AssertEquals('one INSERT ran', 1, SqlCount('INSERT'));
+  AssertEquals('one DELETE ran', 1, SqlCount('DELETE'));
+  AssertTrue('the insert ran before the delete',
+    SqlIndex('INSERT') < SqlIndex('DELETE'));
+  AssertPersonCount(0, 'the row is gone again');
+  AssertEquals('nothing stays queued', 0, FSess.PendingCount);
+end;
+
+procedure TTestSessionUow.TestCallbackDeleteOfPendingInsertDropsIt;
+var
+  A, B, C: TUowPerson;
+begin
+  // deferred: the handler of the first insert deletes a SECOND queued
+  // insert, which did not run yet - that entry goes in the middle of
+  // the walk (its row never reached the database). The rest shifts
+  // down: the third insert must still run, exactly once
+  FSess.Deferred := True;
+  PersonOpf; // the class must have its session OPF by registration time
+  A := TUowPerson.Create;
+  B := TUowPerson.Create;
+  C := TUowPerson.Create;
+  try
+    A.Name := 'A';
+    B.Name := 'B';
+    C.Name := 'C';
+    FSess.Insert(A);
+    FSess.Insert(B);
+    FSess.Insert(C);
+    FPendingEntity := B;
+    PersonOpf.OnUpdated := @DeletePendingOnce;
+    FCallbackCalls := 0;
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('the inserts of A and C ran', 2, SqlCount('INSERT'));
+    AssertEquals('no DELETE ran: B never reached the database', 0,
+      SqlCount('DELETE'));
+    AssertTrue('A is in', A.Id > 0);
+    AssertTrue('C is in', C.Id > 0);
+    AssertEquals(Int64(0), B.Id);
+    AssertEquals('two memberships stay queued', 2, FSess.PendingCount);
+    AssertPersonCount(2, 'A and C are in the database');
+  finally
+    C.Free;
+    B.Free;
+    A.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestCallbackFreeingAnotherOpfKeepsWalk;
+var
+  Q: TdSQLdbQuery;
+  OrderOpf: TOrderUowOpf;
+  A, C: TUowPerson;
+begin
+  // deferred: the OnUpdated handler of one insert frees another session
+  // OPF, which drops its own (already executed) entry BELOW the walk.
+  // The rest shifts down, and the walk must not skip what moved into
+  // the slot it just left: the third insert still runs in this flush
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  PersonOpf; // the class must have its session OPF by registration time
+  OrderOpf := TOrderUowOpf.Create(FSess);
+  OrderOpf.Entity.PersonId := 1;
+  OrderOpf.Entity.Amount := 5;
+  OrderOpf.Add;
+  A := TUowPerson.Create;
+  C := TUowPerson.Create;
+  try
+    A.Name := 'A';
+    C.Name := 'C';
+    FSess.Insert(A);
+    FSess.Insert(C);
+    FFreeOpf := OrderOpf;
+    PersonOpf.OnUpdated := @FreeOrderOpfOnce;
+    FCallbackCalls := 0;
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('the order and both persons were inserted', 3,
+      SqlCount('INSERT'));
+    AssertTrue('A is in', A.Id > 0);
+    AssertTrue('C is in too: the walk did not skip it', C.Id > 0);
+    AssertEquals('the two memberships stay, the order''s went with its OPF',
+      2, FSess.PendingCount);
+    AssertPersonCount(2, 'A and C are in the database');
+  finally
+    C.Free;
+    A.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestReDeleteOfExecutedDeleteIsIgnored;
+begin
+  // deferred: two queued deletes run in one flush. The second one's
+  // OnUpdated handler asks for the FIRST delete again - its entry has
+  // run already and only waits for the removal pass. The repeated
+  // request changes nothing: it must not keep the entry for a second run
+  PersonOpf.Entity.Name := 'First';
+  PersonOpf.Add;
+  PersonOpf.Entity.Name := 'Second';
+  PersonOpf.Add;
+  FSess.Deferred := True;
+  FTracked := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(FTracked));
+    FSess.Delete(FindTracked('First'));
+    FSess.Delete(FindTracked('Second'));
+    PersonOpf.OnUpdated := @ReDeleteFirstOnSecondCall;
+    FCallbackCalls := 0;
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('both deletes ran once', 2, SqlCount('DELETE'));
+    AssertEquals('both entries left the queue', 0, FSess.PendingCount);
+    FSess.Flush;
+    AssertEquals('nothing ran on the retry', 2, ExecutedCount);
+    AssertPersonCount(0, 'both rows are gone');
+  finally
+    FreeAndNil(FTracked);
+  end;
+end;
+
+procedure TTestSessionUow.TestRollbackInsideWriteEventIsRefused;
+var
+  Raised: Boolean;
+begin
+  // deferred: a handler calling the session's Rollback would clear the
+  // queue - and with it the entry whose executor is still running. The
+  // clear is refused before anything is freed, and the refusal surfaces
+  // like any other handler error
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.OnUpdated := @RollbackOnce;
+  FCallbackCalls := 0;
+  PersonOpf.Add;
+  Raised := False;
+  try
+    FSess.Flush;
+  except
+    on E: EdOpf do
+    begin
+      Raised := True;
+      AssertTrue('the refusal names the cause',
+        Pos('cannot be cleared', E.Message) > 0);
+    end;
+  end;
+  AssertTrue('the rollback was refused', Raised);
+  AssertTrue('the transaction survived the handler', FSess.InTransaction);
+  AssertEquals('the insert counts as done: a membership stays', 1,
+    FSess.PendingCount);
+  AssertPersonCount(1, 'the row is in the database');
+end;
+
+procedure TTestSessionUow.TestCallbackChangeAfterUpdateWaitsForNextFlush;
+var
+  L: TPersonUowOpf.TEntities;
+  DbName: string;
+  DbAmount: Double;
+begin
+  // codex review round 7: the OnUpdated handler of a deferred update
+  // renames the entity AFTER the statement. That change is not in the
+  // row, so the membership is not clean: the next flush writes it
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Deferred := True;
+  L := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(L));
+    FSess.Track(L[0]);
+    L[0].Name := 'Changed';
+    PersonOpf.OnUpdated := @TouchSenderOnce;
+    FCallbackCalls := 0;
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('one UPDATE ran', 1, SqlCount('UPDATE'));
+    LoadPersonFromDb(L[0].Id, DbName, DbAmount);
+    AssertEquals('the statement wrote the value it was given', 'Changed',
+      DbName);
+    AssertEquals('the membership stays queued: the change is dirt', 1,
+      FSess.PendingCount);
+    FSess.Flush;
+    AssertEquals('the next flush wrote the handler change', 2,
+      SqlCount('UPDATE'));
+    LoadPersonFromDb(L[0].Id, DbName, DbAmount);
+    AssertEquals('Touched', DbName);
+    FSess.Flush;
+    AssertEquals('nothing is left to write', 2, SqlCount('UPDATE'));
+  finally
+    L.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestCallbackChangeAfterInsertIsWrittenBySameFlush;
+var
+  DbName: string;
+  DbAmount: Double;
+begin
+  // deferred: the same for an insert. The insert phase runs before the
+  // dirty check, so the handler's change is written by the same flush
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.OnUpdated := @AmountSenderOnce;
+  FCallbackCalls := 0;
+  PersonOpf.Add;
+  StartCounting;
+  FSess.Flush;
+  AssertEquals('one INSERT ran', 1, SqlCount('INSERT'));
+  AssertTrue('the update followed the insert',
+    SqlIndex('INSERT') < SqlIndex('UPDATE'));
+  AssertEquals('the same flush wrote the handler change', 1,
+    SqlCount('UPDATE'));
+  // before the session-less load below: its SELECT counts as a statement
+  FSess.Flush;
+  AssertEquals('nothing is left to write', 2, ExecutedCount);
+  LoadPersonFromDb(PersonOpf.Entity.Id, DbName, DbAmount);
+  AssertEquals('Waldir', DbName);
+  AssertTrue('the row carries the changed amount', Abs(DbAmount - 42) < 1E-9);
+end;
+
+procedure TTestSessionUow.TestEditAfterFlushedInsertUpdates;
+var
+  DbName: string;
+  DbAmount: Double;
+begin
+  // an entity edited after its deferred insert was flushed is dirt at
+  // the next flush, and its row exists: the change is an UPDATE. The
+  // membership must have left the insert executor behind - running it
+  // again inserted the row a second time
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Flush;
+  StartCounting;
+  PersonOpf.Entity.Name := 'Later';
+  FSess.Flush;
+  AssertEquals('no second INSERT', 0, SqlCount('INSERT'));
+  AssertEquals('the change is an UPDATE', 1, SqlCount('UPDATE'));
+  LoadPersonFromDb(PersonOpf.Entity.Id, DbName, DbAmount);
+  AssertEquals('Later', DbName);
+  AssertPersonCount(1, 'still one row');
+end;
+
 procedure TTestSessionUow.TestRunInTransactionRestoresEvictedRow;
 begin
   // codex review round 7: a delete inside RunInTransaction whose body
@@ -1092,8 +1478,8 @@ procedure TTestSessionUow.TestRunInTransactionRetiresEvictionsOnCommit;
 var
   L: TPersonUowOpf.TEntities;
 begin
-  // a scope with a transaction of its own commits it - its evictions
-  // are final, a later rollback restores only its own delete
+  // deferred: a scope with a transaction of its own commits it - its
+  // evictions are final, a later rollback restores only its own delete
   PersonOpf.Entity.Name := 'Waldir';
   PersonOpf.Add;
   PersonOpf.Entity.Name := 'Renat';
