@@ -794,6 +794,11 @@ begin
   Result := '';
   if IdentityMap = nil then
     Exit;
+  // a plain (non-relational) target carries no class metadata: it stays
+  // unidentified (the lazy path supports plain targets - CreateTarget
+  // creates them too - and MetadataFor would refuse the class)
+  if not ATargetClass.InheritsFrom(TdRelationalEntity) then
+    Exit;
   // the class metadata carries the primary keys of the target class
   // (the 'id' default, like TdGTable)
   Pks := TdMetadataRegistry.MetadataFor(ATargetClass).PrimaryKeys;

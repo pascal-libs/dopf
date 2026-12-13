@@ -1000,6 +1000,11 @@ var
   Opf: TComponent;
 begin
   RequireConnection;
+  // the entity is validated before its class is read: a nil entity is
+  // an EdOpf, not an access violation (the queue would check too, but
+  // the class resolution above runs first)
+  if AEntity = nil then
+    raise EdOpf.Create('Track: the entity is not assigned.');
   // resolve first, enqueue second: FPC evaluates the arguments of the
   // enqueue call right to left, so an inline FindWorkTarget would leave
   // Opf uninitialized when the owner argument is read
@@ -1014,6 +1019,9 @@ var
   Opf: TComponent;
 begin
   RequireConnection;
+  // validate before the class is read: see Track
+  if AEntity = nil then
+    raise EdOpf.Create('Insert: the entity is not assigned.');
   // resolve first, enqueue second: see Track
   Target := FindWorkTarget(AEntity.ClassType, Opf);
   FWork.EnqueueInsert(AEntity, AEntity.ClassType, True,
@@ -1026,6 +1034,9 @@ var
   Opf: TComponent;
 begin
   RequireConnection;
+  // validate before the class is read: see Track
+  if AEntity = nil then
+    raise EdOpf.Create('Update: the entity is not assigned.');
   // resolve first, enqueue second: see Track
   Target := FindWorkTarget(AEntity.ClassType, Opf);
   FWork.EnqueueUpdate(AEntity, AEntity.ClassType, True,
@@ -1038,6 +1049,9 @@ var
   Opf: TComponent;
 begin
   RequireConnection;
+  // validate before the class is read: see Track
+  if AEntity = nil then
+    raise EdOpf.Create('Delete: the entity is not assigned.');
   // resolve first, enqueue second: see Track
   Target := FindWorkTarget(AEntity.ClassType, Opf);
   FWork.EnqueueDelete(AEntity, AEntity.ClassType, True,

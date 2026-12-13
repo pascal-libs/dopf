@@ -9,6 +9,19 @@ uses
   dSqlBuilder, sqlite3conn, sqldb, Classes, SysUtils, Contnrs;
 
 type
+  { TUowPlainNote - a plain (non-relational) to-many target: the lazy
+    relation loader must not demand relational metadata from it }
+  TUowPlainNote = class(TPersistent)
+  private
+    FId: Int64;
+    FPersonId: Int64;
+    FNote: string;
+  published
+    property Id: Int64 read FId write FId;
+    property PersonId: Int64 read FPersonId write FPersonId;
+    property Note: string read FNote write FNote;
+  end;
+
   { TUowPerson - the unit-of-work fixture person }
   TUowPerson = class(TdRelationalEntity)
   private
@@ -43,6 +56,8 @@ type
   end;
 
   TOrderUowOpf = specialize TdGSQLdbSessionOpf<TUowOrder>;
+  // the relational session OPF: the lazy relation loader for the person
+  TUowPersonRelOpf = specialize TdGSQLdbRelationalSessionOpf<TUowPerson>;
 
   { TTestSessionUow - the deferred writes: the session work queue,
     Flush/Apply/Rollback and the value-based dirty check }
@@ -93,13 +108,17 @@ type
     procedure TestRollbackRestoresEvictedRow;
     procedure TestFlushKeepsEnqueueOrder;
     procedure TestDirtyUpdateExcludesPrimaryKeys;
+    procedure TestPlainRelationTargetLoadsLazily;
+    procedure TestNilEntityRegistrationRaisesEdOpf;
   end;
 
 implementation
 
 procedure TUowPerson.ConfigureRelations(ARelations: TdRelationList);
 begin
-  // no relations of its own
+  // a to-many to a plain (non-relational) target: the lazy loader must
+  // load it without relational metadata (see the plain-target test)
+  HasMany('Notes', TUowPlainNote, 'uownotes', 'personid', 'id');
 end;
 
 procedure TUowOrder.ConfigureRelations(ARelations: TdRelationList);
@@ -784,6 +803,80 @@ begin
   finally
     L.Free;
   end;
+end;
+
+procedure TTestSessionUow.TestPlainRelationTargetLoadsLazily;
+var
+  Q: TdSQLdbQuery;
+  RelOpf: TUowPersonRelOpf;
+  P: TUowPerson;
+  Notes: TObjectList;
+begin
+  // a to-many relation to a plain (non-relational) target loads through
+  // a session OPF: the lazy loader leaves plain children unidentified
+  // instead of demanding relational metadata from them
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uownotes (id integer primary key autoincrement, ' +
+      'personid integer, note varchar(100))';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uownotes (personid, note) values (1, ''a'')';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uownotes (personid, note) values (1, ''b'')';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  P := TUowPerson.Create;
+  try
+    P.Id := 1;
+    RelOpf.LoadRelationForEntity(P, 'Notes');
+    Notes := TObjectList(P.GetRelationValue('Notes'));
+    AssertNotNull('the notes list', Notes);
+    AssertEquals('both plain children loaded', 2, Notes.Count);
+    AssertEquals('a', TUowPlainNote(Notes[0]).Note);
+    AssertEquals('b', TUowPlainNote(Notes[1]).Note);
+  finally
+    P.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestNilEntityRegistrationRaisesEdOpf;
+var
+  Raised: Boolean;
+
+  procedure ExpectEdOpf(const AWhat: string);
+  begin
+    Raised := False;
+    try
+      if AWhat = 'Track' then
+        FSess.Track(nil)
+      else if AWhat = 'Insert' then
+        FSess.Insert(nil)
+      else if AWhat = 'Update' then
+        FSess.Update(nil)
+      else
+        FSess.Delete(nil);
+    except
+      on EdOpf do
+        Raised := True;
+    end;
+    AssertTrue(AWhat + ' refused a nil entity with EdOpf', Raised);
+  end;
+
+begin
+  // a nil entity is an EdOpf from the registration, not an access
+  // violation from reading the class of nothing (the OPF must exist,
+  // so the nil check is what the registration reaches first)
+  PersonOpf;
+  ExpectEdOpf('Track');
+  ExpectEdOpf('Insert');
+  ExpectEdOpf('Update');
+  ExpectEdOpf('Delete');
 end;
 
 initialization
