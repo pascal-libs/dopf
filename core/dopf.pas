@@ -216,13 +216,11 @@ type
     function GetPosition: Int64; virtual;
     function GetSQL: TStrings; virtual;
     function GetState: TDataSetState; virtual;
-    function GetNulls: Boolean; virtual;
     function GetUseUtf8: Boolean; virtual;
     procedure SetActive(const AValue: Boolean); virtual;
     procedure SetConnection(AValue: TObject); virtual;
     procedure SetDataSource(AValue: TDataSource); virtual;
     procedure SetPosition(const AValue: Int64); virtual;
-    procedure SetNulls(const AValue: Boolean); virtual;
     procedure SetUseUtf8(const AValue: Boolean); virtual;
   public
     constructor Create; virtual;
@@ -278,10 +276,6 @@ type
     property FieldDefs: TFieldDefs read GetFieldDefs;
     property DataSource: TDataSource read GetDataSource write SetDataSource;
     property Connection: TObject read GetConnection write SetConnection;
-    // deprecated since 3.3: sentinel-NULL mapping (0/''/False <-> NULL),
-    // replaced by the nullable wrappers (dNullable); kept until 4.0.
-    // The wrappers ignore this switch: they always distinguish NULL.
-    property Nulls: Boolean read GetNulls write SetNulls;
     property UseUtf8: Boolean read GetUseUtf8 write SetUseUtf8;
   end;
 
@@ -299,7 +293,6 @@ type
     function GetFieldDefs: TFieldDefs;
     function GetFields: TFields;
     function GetModified: Boolean;
-    function GetNulls: Boolean;
     function GetParams: TParams;
     function GetPosition: Int64;
     function GetSQL: TStrings;
@@ -307,7 +300,6 @@ type
     function GetUseUtf8: Boolean;
     procedure SetActive(const AValue: Boolean);
     procedure SetDataSource(AValue: TDataSource);
-    procedure SetNulls(const AValue: Boolean);
     procedure SetPosition(const AValue: Int64);
     procedure SetUseUtf8(const AValue: Boolean);
     // Lets the connection take note of the transaction state (see
@@ -382,9 +374,6 @@ type
     procedure AddSql(const ASql: string);
     property Connection: T2 read FConnection write FConnection;
     property Broker: T1 read FBroker write FBroker;
-    // deprecated since 3.3: sentinel-NULL mapping, replaced by the
-    // nullable wrappers (dNullable); kept until 4.0
-    property Nulls: Boolean read GetNulls write SetNulls;
     property SQL: TStrings read GetSQL;
     property Fields: TFields read GetFields;
     property FieldDefs: TFieldDefs read GetFieldDefs;
@@ -608,9 +597,7 @@ type
       const AIgnorePrimaryKeys: Boolean);
     procedure WriteDelete(AEntity: T3;
       const AIgnoreProperties: Boolean);
-    function GetNulls: Boolean;
     function GetUseUtf8: Boolean;
-    procedure SetNulls(const AValue: Boolean);
     procedure SetUseUtf8(const AValue: Boolean);
     procedure SetTable(AValue: TTable);
     procedure InvalidateSqlCache;
@@ -753,9 +740,6 @@ type
     // session OPF constructors, next to IdentityMap
     property WorkQueue: IdOpfWorkQueue read FWorkQueue write FWorkQueue;
     property Table: TTable read FTable write SetTable;
-    // deprecated since 3.3: sentinel-NULL mapping, replaced by the
-    // nullable wrappers (dNullable); kept until 4.0
-    property Nulls: Boolean read GetNulls write SetNulls;
     property UseUtf8: Boolean read GetUseUtf8 write SetUseUtf8;
     property UpdateKind: TdOpfUpdateKind read FUpdateKind;
     property FieldQuote: String read FFieldQuote write FFieldQuote;
@@ -1653,12 +1637,6 @@ begin
   NotImplementedError;
 end;
 
-function TdQueryBroker.GetNulls: Boolean;
-begin
-  Result := False;
-  NotImplementedError;
-end;
-
 function TdQueryBroker.GetActive: Boolean;
 begin
   Result := False;
@@ -1751,11 +1729,6 @@ begin
   NotImplementedError;
 end;
 
-procedure TdQueryBroker.SetNulls(const AValue: Boolean);
-begin
-  NotImplementedError;
-end;
-
 procedure TdQueryBroker.SetUseUtf8(const AValue: Boolean);
 begin
   NotImplementedError;
@@ -1799,7 +1772,7 @@ procedure TdGQuery.GetFields(AEntity: TObject);
 begin
   Connection.Logger.Log(ltCustom, 'Trying Query.GetFields');
   try
-    dUtils.dGetFields(AEntity, Fields, Nulls, UseUtf8);
+    dUtils.dGetFields(AEntity, Fields, UseUtf8);
   except
     on E: Exception do
     begin
@@ -1813,7 +1786,7 @@ procedure TdGQuery.SetFields(AEntity: TObject);
 begin
   Connection.Logger.Log(ltCustom, 'Trying Query.SetFields');
   try
-    dUtils.dSetFields(AEntity, Fields, Nulls, UseUtf8);
+    dUtils.dSetFields(AEntity, Fields, UseUtf8);
   except
     on E: Exception do
     begin
@@ -1827,7 +1800,7 @@ procedure TdGQuery.GetParams(AEntity: TObject);
 begin
   Connection.Logger.Log(ltCustom, 'Trying Query.GetParams');
   try
-    dUtils.dGetParams(AEntity, Params, Nulls, UseUtf8);
+    dUtils.dGetParams(AEntity, Params, UseUtf8);
   except
     on E: Exception do
     begin
@@ -1841,7 +1814,7 @@ procedure TdGQuery.SetParams(AEntity: TObject);
 begin
   Connection.Logger.Log(ltCustom, 'Trying Query.SetParams');
   try
-    dUtils.dSetParams(AEntity, Params, Nulls, UseUtf8);
+    dUtils.dSetParams(AEntity, Params, UseUtf8);
   except
     on E: Exception do
     begin
@@ -2030,12 +2003,6 @@ begin
   Result := FBroker.Modified;
 end;
 
-function TdGQuery.GetNulls: Boolean;
-begin
-  CheckBroker;
-  Result := FBroker.Nulls;
-end;
-
 function TdGQuery.GetParams: TParams;
 begin
   CheckBroker;
@@ -2081,12 +2048,6 @@ procedure TdGQuery.SetDataSource(AValue: TDataSource);
 begin
   CheckBroker;
   FBroker.DataSource := AValue;
-end;
-
-procedure TdGQuery.SetNulls(const AValue: Boolean);
-begin
-  CheckBroker;
-  FBroker.Nulls := AValue;
 end;
 
 procedure TdGQuery.SetPosition(const AValue: Int64);
@@ -2286,7 +2247,7 @@ begin
   CheckConnection;
   CheckReadonlyStatement('Query.Open');
   S := Trim(SQL.Text);
-  dUtils.dParameterizeSQL(S, Params, Nulls);
+  dUtils.dParameterizeSQL(S, Params);
   Connection.Logger.Log(ltSQL, 'Trying Query.Open: ' + S);
   try
     FBroker.Open;
@@ -2360,7 +2321,7 @@ begin
   CheckConnection;
   CheckExplicitTransaction('Query.Execute');
   S := Trim(SQL.Text);
-  dUtils.dParameterizeSQL(S, Params, Nulls);
+  dUtils.dParameterizeSQL(S, Params);
   Connection.Logger.Log(ltSQL, 'Trying Query.Execute: ' + S);
   try
     FBroker.Execute;
@@ -2538,19 +2499,9 @@ begin
   inherited Destroy;
 end;
 
-function TdGOpf.GetNulls: Boolean;
-begin
-  Result := FQuery.Nulls;
-end;
-
 function TdGOpf.GetUseUtf8: Boolean;
 begin
   Result := FQuery.UseUtf8;
-end;
-
-procedure TdGOpf.SetNulls(const AValue: Boolean);
-begin
-  FQuery.Nulls := AValue;
 end;
 
 procedure TdGOpf.SetUseUtf8(const AValue: Boolean);
@@ -2886,7 +2837,7 @@ end;
 procedure TdGOpf.SetParams(AEntity: TObject);
 begin
   dUtils.dSetParams(FTable.PropList, FTable.PropCount, AEntity, FQuery.Params,
-    FQuery.Nulls, FQuery.UseUtf8);
+    FQuery.UseUtf8);
 end;
 
 procedure TdGOpf.GetFields(AEntity: TObject);
@@ -2895,10 +2846,9 @@ begin
   // the whole result set (see FResolvedFields); outside it, resolve on the
   // fly - same behavior as before the optimization
   if FResolvedFields <> nil then
-    dUtils.dGetFields(AEntity, FQuery.Fields, FResolvedFields, FQuery.Nulls,
-      FQuery.UseUtf8)
+    dUtils.dGetFields(AEntity, FQuery.Fields, FResolvedFields, FQuery.UseUtf8)
   else
-    dUtils.dGetFields(AEntity, FQuery.Fields, FQuery.Nulls, FQuery.UseUtf8);
+    dUtils.dGetFields(AEntity, FQuery.Fields, FQuery.UseUtf8);
 end;
 
 function TdGOpf.Get(AEntity: T3; const AFillingObjectFilter: Boolean): Boolean;
@@ -2963,7 +2913,7 @@ begin
     SetSql(ASql);
   SetParams(AEntity);
   if Assigned(AParams) then
-    dUtils.dSetParams(AParams, FQuery.Params, FQuery.Nulls, FQuery.UseUtf8);
+    dUtils.dSetParams(AParams, FQuery.Params, FQuery.UseUtf8);
   FQuery.Open;
   Result := FQuery.Count > 0;
   if Result then
@@ -2992,7 +2942,7 @@ begin
   else
     SetSql(ASql);
   if Assigned(AParams) then
-    dUtils.dSetParams(AParams, FQuery.Params, FQuery.Nulls, FQuery.UseUtf8);
+    dUtils.dSetParams(AParams, FQuery.Params, FQuery.UseUtf8);
   FQuery.Open;
   Result := FQuery.Count > 0;
   if Result then

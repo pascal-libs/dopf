@@ -67,7 +67,6 @@ type
   protected
     function GetSQL: TStrings; override;
     function GetParams: TParams; override;
-    function GetNulls: Boolean; override;
     function GetUseUtf8: Boolean; override;
     function GetConnection: TObject; override;
     procedure SetConnection(AValue: TObject); override;
@@ -159,11 +158,6 @@ end;
 function TSqlMockQueryBroker.GetParams: TParams;
 begin
   Result := FParams;
-end;
-
-function TSqlMockQueryBroker.GetNulls: Boolean;
-begin
-  Result := False;
 end;
 
 function TSqlMockQueryBroker.GetUseUtf8: Boolean;
@@ -413,7 +407,7 @@ begin
       RP := dUtils.dResolveFields(TPerson, Q.Fields);
       SetLength(RP, Length(RP) + 1);
       try
-        dUtils.dGetFields(E, Q.Fields, RP, False, False);
+        dUtils.dGetFields(E, Q.Fields, RP, False);
         Fail('Expected exception');
       except
         on Ex: EdException do
