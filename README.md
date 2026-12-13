@@ -224,7 +224,11 @@ Semantics and limits:
   calls for these parents do not re-query.
 - A HasOne with several matching target rows loads the first one only,
   like a per-entity `LoadRelation` does; a HasOne without a matching row
-  keeps its value unset.
+  leaves its value unset.
+- Under a session a reloaded parent gets this load's HasOne target in
+  place of the previous one: the relation is refilled from scratch, so a
+  reference to the earlier target does not survive the reload, and a
+  target whose row is gone leaves the relation empty.
 
 ## Typed criteria API (filtering, ordering, paging)
 
