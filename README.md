@@ -555,25 +555,44 @@ The rules, in detail:
   the statement that fired it — the entity stays measured against the
   values that statement wrote, so the next dirty check writes the
   change (for an insert that is the same `Flush`: its dirty-check
-  phase follows the inserts). Rolling the session back, or flushing it
-  again (`Flush`/`Apply`), from inside its own flush is refused with
+  phase follows the inserts). Rolling the session back, flushing it
+  again (`Flush`/`Apply`), or starting a transaction scope
+  (`RunInTransaction`), from inside its own flush is refused with
   `EdOpf`.
 - `Apply` is `Flush` + `Commit`; flushing nothing with no transaction
   active is an explicit `EdOpf`, not a silent no-op.
 - `Rollback` (and the session's death) clears the queue without writing.
   A rollback also brings the deleted rows back, and their identity-map
   entries with them — a later load still resolves to one instance per
-  row. The session's `Commit` retires those eviction records, and its
-  `RunInTransaction` follows the outcome of its scope the same way (a
-  scope that rolled back restores the rows it deleted). Committing or
-  rolling back through the connection directly leaves the records
-  alone.
+  row.
+- A scope that rolls back keeps the queue instead. Whatever its body
+  flushed — or a `Flush` that failed on a statement — wrote into the
+  transaction the rollback undid, so the statements that ran are
+  pending again and a retry of the scope replays them: an insert or an
+  update is the operation it was (measured against the values it had),
+  a delete is queued anew. Work the scope never flushed is untouched.
+  Two later registrations stand in the way of that: a `Delete` registered
+  after the statement that wrote the entity (a rolled-back insert leaves
+  it nothing to delete), and a registration made for an entity whose
+  delete the scope ran. A scope that joined rolls back the whole
+  ambient transaction, so what earlier flushes wrote into it comes back
+  to the queue as well.
+- The session's `Commit` retires these records together with the
+  eviction records (a scope of its own does so at its commit).
+  Committing through the connection directly tells the session nothing:
+  the queue's records are retired the next time the session finds no
+  transaction active — at `Flush`, or when a scope starts a transaction
+  of its own — so a later rollback does not put committed writes back;
+  the eviction records stay until the session's next `Commit`. Rolling
+  back through the connection directly is not reconciled at all: use
+  the session's `Rollback` or its scopes.
 - Do not free an entity that is still queued: the entries reference the
   instances until `Flush`/`Rollback`/the end of the session.
-- Freeing a session OPF early drops its queued work with it — the queued
-  entries call the OPF's own write methods and must not outlive it (the
-  entity instances themselves stay with the session). Work queued through
-  other session OPFs survives.
+- Freeing a session OPF early drops its work with it — the queued
+  entries and the records of what it flushed into a transaction that is
+  still open (a rollback would put those back): the entries call the
+  OPF's own write methods and must not outlive it. The entity instances
+  themselves stay with the session. Work of other session OPFs survives.
 - `SaveWithRelations` follows `Deferred` like `Add`/`Modify`: under a
   deferred session it registers the main entity's write — an insert, or
   an update that the dirty check measures like a queued `Update` (so

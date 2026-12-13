@@ -56,6 +56,8 @@ type
   end;
 
   TOrderUowOpf = specialize TdGSQLdbSessionOpf<TUowOrder>;
+  // a standalone (session-less) order OPF for the assertions
+  TPlainUowOrderOpf = specialize TdGSQLdbEntityOpf<TUowOrder>;
   // the relational session OPF: the lazy relation loader for the person
   TUowPersonRelOpf = specialize TdGSQLdbRelationalSessionOpf<TUowPerson>;
 
@@ -89,6 +91,8 @@ type
     function SqlIndex(const AVerb: string): Integer;
     procedure AssertPersonCount(AExpected: Integer;
       const AMsg: string = '');
+    // How many order rows the database holds
+    procedure AssertOrderCount(AExpected: Integer; const AMsg: string = '');
     // How many person rows the session's identity map tracks
     function TrackedPersons: Integer;
     // The row AId as the database holds it, through a session-less OPF
@@ -123,6 +127,28 @@ type
     procedure RemoveTrackedAndRaise;
     procedure RemoveFirstTracked;
     function FindTracked(const AName: string): TUowPerson;
+    // The RunInTransaction bodies of the rollback tests of the queue:
+    // what the scope does before it ends
+    procedure JustFlush;
+    procedure FlushAndRaise;
+    procedure RaiseOnly;
+    // flushes, then queues a delete of the OPF's entity, then fails
+    procedure FlushDeleteEntityAndRaise;
+    // flushes, then registers an update of the tracked 'Waldir' row,
+    // then fails
+    procedure FlushUpdateWaldirAndRaise;
+    // flushes, edits the OPF's entity, flushes again, then fails
+    procedure FlushEditAndFlushAndRaise;
+    // Runs a scope that must fail with EUowCallback (it rolled back and
+    // re-raised); anything else gets out
+    procedure RunFailingScope(AProc: TdTransactionProc);
+    // the OnUpdated handler that starts a transaction scope on its first
+    // call, from inside the flush that fired it
+    procedure ScopeOnce(Sender: TObject);
+    // the OnUpdating/OnUpdated handler that raises EUowCallback on its
+    // SECOND call only: the first statement gets through, the second
+    // fails before it runs
+    procedure RaiseOnSecondCall(Sender: TObject);
   public
     procedure SetUp; override;
     procedure TearDown; override;
@@ -171,6 +197,19 @@ type
     procedure TestSaveWithRelationsUpdateFollowsDeferred;
     procedure TestSaveWithRelationsImmediateByDefault;
     procedure TestFreeingRelationalOpfDropsItsQueuedWork;
+    procedure TestScopeRollbackRestoresFlushedInsert;
+    procedure TestScopeRollbackRestoresFlushedUpdate;
+    procedure TestScopeRollbackRequeuesFlushedDelete;
+    procedure TestScopeRollbackKeepsUnflushedWork;
+    procedure TestScopeRollbackRestoresWritesBeforeFailedFlush;
+    procedure TestJoinedScopeRollbackRestoresEarlierFlush;
+    procedure TestScopeRollbackKeepsLaterDelete;
+    procedure TestScopeRollbackDropsDeleteOfReregisteredEntity;
+    procedure TestRunInTransactionInsideWriteEventIsRefused;
+    procedure TestScopeRollbackLeavesDirectlyCommittedWork;
+    procedure TestScopeRollbackLeavesWorkFlushedAfterDirectCommit;
+    procedure TestScopeRollbackRestoresInsertBeforeItsUpdate;
+    procedure TestFreeingOpfDropsItsExecutedWork;
   end;
 
 implementation
@@ -322,6 +361,29 @@ var
 begin
   Map := FSess.IdentityMap;
   Result := Map.TrackedCount(TUowPerson);
+end;
+
+procedure TTestSessionUow.AssertOrderCount(AExpected: Integer;
+  const AMsg: string);
+var
+  Opf: TPlainUowOrderOpf;
+  Orders: TPlainUowOrderOpf.TEntities;
+begin
+  Opf := TPlainUowOrderOpf.Create(FCon, 'uoworder');
+  try
+    Orders := TPlainUowOrderOpf.TEntities.Create;
+    try
+      Opf.List(Orders);
+      if AMsg <> '' then
+        AssertEquals(AMsg, AExpected, Orders.Count)
+      else
+        AssertEquals(AExpected, Orders.Count);
+    finally
+      Orders.Free;
+    end;
+  finally
+    Opf.Free;
+  end;
 end;
 
 procedure TTestSessionUow.RaiseOnce(Sender: TObject);
@@ -1658,6 +1720,444 @@ begin
   FSess.Flush;
   AssertEquals('nothing is left to write', 0, ExecutedCount);
   AssertPersonCount(0, 'the row never reached the database');
+end;
+
+{ The scopes of the rollback tests }
+
+procedure TTestSessionUow.JustFlush;
+begin
+  FSess.Flush;
+end;
+
+procedure TTestSessionUow.FlushAndRaise;
+begin
+  FSess.Flush;
+  raise EUowCallback.Create('abort the scope');
+end;
+
+procedure TTestSessionUow.RaiseOnly;
+begin
+  raise EUowCallback.Create('abort the scope');
+end;
+
+procedure TTestSessionUow.FlushDeleteEntityAndRaise;
+begin
+  FSess.Flush;
+  FSess.Delete(PersonOpf.Entity);
+  raise EUowCallback.Create('abort the scope');
+end;
+
+procedure TTestSessionUow.FlushUpdateWaldirAndRaise;
+begin
+  FSess.Flush;
+  FSess.Update(FindTracked('Waldir'));
+  raise EUowCallback.Create('abort the scope');
+end;
+
+procedure TTestSessionUow.FlushEditAndFlushAndRaise;
+begin
+  FSess.Flush;
+  PersonOpf.Entity.Name := 'Later';
+  FSess.Flush;
+  raise EUowCallback.Create('abort the scope');
+end;
+
+procedure TTestSessionUow.RunFailingScope(AProc: TdTransactionProc);
+begin
+  try
+    FSess.RunInTransaction(AProc);
+    Fail('the scope must re-raise the body''s error');
+  except
+    on E: EUowCallback do
+      ; // the scope rolled back and re-raised: checked by the caller
+  end;
+end;
+
+procedure TTestSessionUow.ScopeOnce(Sender: TObject);
+begin
+  Inc(FCallbackCalls);
+  if FCallbackCalls = 1 then
+    FSess.RunInTransaction(@RaiseOnly);
+end;
+
+procedure TTestSessionUow.RaiseOnSecondCall(Sender: TObject);
+begin
+  Inc(FCallbackCalls);
+  if FCallbackCalls = 2 then
+    raise EUowCallback.Create('the write event handler refuses');
+end;
+
+{ A scope that rolls back }
+
+procedure TTestSessionUow.TestScopeRollbackRestoresFlushedInsert;
+begin
+  // codex review round 10: a scope that flushes and then fails rolls
+  // its transaction back, the INSERT included. The flush had already
+  // turned the entry into a clean membership, so a retry found nothing
+  // to write and the row was lost. The rolled-back operation is
+  // pending again
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  RunFailingScope(@FlushAndRaise);
+  AssertPersonCount(0, 'the rollback undid the row');
+  AssertEquals('the rolled-back insert is queued again', 1,
+    FSess.PendingCount);
+  StartCounting;
+  FSess.RunInTransaction(@JustFlush);
+  AssertEquals('the retry runs the INSERT', 1, SqlCount('INSERT'));
+  AssertPersonCount(1, 'the row is in the database now');
+  AssertTrue('the DB key lands in the queued entity', PersonOpf.Entity.Id > 0);
+end;
+
+procedure TTestSessionUow.TestScopeRollbackRestoresFlushedUpdate;
+var
+  DbName: string;
+  DbAmount: Double;
+begin
+  // the UPDATE is undone with the scope's transaction: the row carries
+  // its old values again while the entity still carries the change, so
+  // the registration is pending again and the retry writes it
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Commit;
+  FSess.Deferred := True;
+  FTracked := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(FTracked));
+    FSess.Update(FTracked[0]);
+    FTracked[0].Name := 'Later';
+    RunFailingScope(@FlushAndRaise);
+    LoadPersonFromDb(FTracked[0].Id, DbName, DbAmount);
+    AssertEquals('the rollback undid the change', 'Waldir', DbName);
+    AssertEquals('the rolled-back update is queued again', 1,
+      FSess.PendingCount);
+    StartCounting;
+    FSess.RunInTransaction(@JustFlush);
+    AssertEquals('the retry runs the UPDATE', 1, SqlCount('UPDATE'));
+    AssertEquals('and nothing else', 1, ExecutedCount);
+    LoadPersonFromDb(FTracked[0].Id, DbName, DbAmount);
+    AssertEquals('Later', DbName);
+    AssertPersonCount(1, 'still one row');
+  finally
+    FreeAndNil(FTracked);
+  end;
+end;
+
+procedure TTestSessionUow.TestScopeRollbackRequeuesFlushedDelete;
+begin
+  // the DELETE is undone as well: the row is back, and so is its
+  // lookup entry (the eviction journal) - and the delete itself is
+  // queued again, the retry removes the row
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Commit;
+  FSess.Deferred := True;
+  FTracked := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(FTracked));
+    FSess.Delete(FTracked[0]);
+    RunFailingScope(@FlushAndRaise);
+    AssertEquals('the rolled-back delete is queued again', 1,
+      FSess.PendingCount);
+    AssertEquals('the row is tracked again', 1, TrackedPersons);
+    AssertPersonCount(1, 'the row is back');
+    StartCounting;
+    FSess.RunInTransaction(@JustFlush);
+    AssertEquals('the retry runs the DELETE', 1, SqlCount('DELETE'));
+    AssertPersonCount(0, 'the row is gone');
+    AssertEquals('the executed delete left the queue', 0,
+      FSess.PendingCount);
+  finally
+    FreeAndNil(FTracked);
+  end;
+end;
+
+procedure TTestSessionUow.TestScopeRollbackKeepsUnflushedWork;
+begin
+  // a scope that fails without flushing wrote nothing: its rollback
+  // undoes nothing of the queue, the pending work is still there
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  RunFailingScope(@RaiseOnly);
+  AssertEquals('the unflushed insert is still queued', 1,
+    FSess.PendingCount);
+  StartCounting;
+  FSess.RunInTransaction(@JustFlush);
+  AssertEquals('the INSERT runs', 1, SqlCount('INSERT'));
+  AssertPersonCount(1);
+end;
+
+procedure TTestSessionUow.TestScopeRollbackRestoresWritesBeforeFailedFlush;
+var
+  E1, E2, E3: TUowPerson;
+begin
+  // the usual shape of the failure: the scope is the flush itself and a
+  // statement in the middle of it fails. The transaction rolls back
+  // with the statements that ran before it, so those are pending again
+  // as well - a retry of the scope writes the whole queue
+  FSess.Deferred := True;
+  PersonOpf; // the class must have its session OPF by registration time
+  E1 := TUowPerson.Create;
+  E2 := TUowPerson.Create;
+  E3 := TUowPerson.Create;
+  try
+    E1.Name := 'First';
+    E2.Name := 'Second';
+    E3.Name := 'Third';
+    FSess.Insert(E1);
+    FSess.Insert(E2);
+    FSess.Insert(E3);
+    // the second statement (E2's insert) fails before it runs
+    FPersonOpf.OnUpdating := @RaiseOnSecondCall;
+    RunFailingScope(@JustFlush);
+    FPersonOpf.OnUpdating := nil;
+    AssertPersonCount(0, 'the rollback undid the first insert');
+    AssertEquals('all three inserts are pending again', 3,
+      FSess.PendingCount);
+    StartCounting;
+    FSess.RunInTransaction(@JustFlush);
+    AssertEquals('the retry writes the whole queue', 3, SqlCount('INSERT'));
+    AssertPersonCount(3);
+    AssertTrue('E1 has its key', E1.Id > 0);
+    AssertTrue('E2 has its key', E2.Id > 0);
+    AssertTrue('E3 has its key', E3.Id > 0);
+  finally
+    // the caller's objects: the map owns their stub twins, not these
+    E3.Free;
+    E2.Free;
+    E1.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestJoinedScopeRollbackRestoresEarlierFlush;
+begin
+  // a scope that joins rolls back the whole ambient transaction, the
+  // work flushed into it before the scope included: that is pending
+  // again too
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Flush; // into the implicit transaction, outside any scope
+  AssertTrue('the implicit transaction is open', FSess.InTransaction);
+  AssertPersonCount(1, 'the row is written, not committed');
+  RunFailingScope(@RaiseOnly);
+  AssertPersonCount(0, 'the rollback undid the earlier flush');
+  AssertEquals('its insert is pending again', 1, FSess.PendingCount);
+  StartCounting;
+  FSess.RunInTransaction(@JustFlush);
+  AssertEquals('the INSERT runs again', 1, SqlCount('INSERT'));
+  AssertPersonCount(1);
+end;
+
+procedure TTestSessionUow.TestScopeRollbackKeepsLaterDelete;
+begin
+  // a delete queued after the statement that wrote the entity stands:
+  // the rolled-back insert leaves it nothing to delete, and the entity
+  // is not written again
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  RunFailingScope(@FlushDeleteEntityAndRaise);
+  AssertEquals('the delete is queued', 1, FSess.PendingCount);
+  StartCounting;
+  FSess.RunInTransaction(@JustFlush);
+  AssertEquals('the entity is not inserted again', 0, SqlCount('INSERT'));
+  AssertEquals('the delete runs', 1, SqlCount('DELETE'));
+  AssertPersonCount(0);
+  AssertEquals('nothing is left queued', 0, FSess.PendingCount);
+end;
+
+procedure TTestSessionUow.TestScopeRollbackDropsDeleteOfReregisteredEntity;
+begin
+  // the other way round: the scope ran a delete, and the entity was
+  // registered again after it. That later registration stands - the
+  // delete the rollback would re-queue gives way to it
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Commit;
+  FSess.Deferred := True;
+  FTracked := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(FTracked));
+    FSess.Delete(FTracked[0]);
+    RunFailingScope(@FlushUpdateWaldirAndRaise);
+    AssertEquals('only the later registration is queued', 1,
+      FSess.PendingCount);
+    AssertEquals('the row is tracked again', 1, TrackedPersons);
+    StartCounting;
+    FSess.RunInTransaction(@JustFlush);
+    AssertEquals('nothing changed, nothing is written', 0, ExecutedCount);
+    AssertPersonCount(1, 'the row is back and stays');
+  finally
+    FreeAndNil(FTracked);
+  end;
+end;
+
+procedure TTestSessionUow.TestRunInTransactionInsideWriteEventIsRefused;
+begin
+  // a scope started from a write event joins the transaction the
+  // running flush writes into (statements already ran), and a failing
+  // one rolls it back under the flush: the rows written so far are
+  // gone while their entries close as executed. Refused before anything
+  // runs, like Rollback and a second Flush from there; the error
+  // surfaces like any other handler error
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FPersonOpf.OnUpdated := @ScopeOnce;
+  try
+    FSess.Flush;
+    Fail('the scope inside the write event must be refused');
+  except
+    on E: EdOpf do
+      AssertTrue('the refusal names the write event: ' + E.Message,
+        Pos('write event', E.Message) > 0);
+  end;
+  AssertPersonCount(1,
+    'the statement ran and its row is still there: no transaction was ' +
+    'rolled back');
+  // the refusal came from OnUpdated, after the statement: the write
+  // counts as done, the entry is the membership of the inserted row -
+  // not a pending insert
+  AssertEquals('the inserted entity is a member of the queue', 1,
+    FSess.PendingCount);
+  StartCounting;
+  FSess.Flush;
+  AssertEquals('its INSERT is not replayed', 0, SqlCount('INSERT'));
+end;
+
+procedure TTestSessionUow.TestScopeRollbackLeavesDirectlyCommittedWork;
+var
+  A, B: TUowPerson;
+begin
+  // a commit through the connection directly does not tell the session.
+  // The scope that then starts a transaction of its own finds none
+  // active: what the journal still holds ran in one that ended, and is
+  // not this scope's to put back - only its own rolled-back write is
+  FSess.Deferred := True;
+  PersonOpf; // the class must have its session OPF by registration time
+  A := TUowPerson.Create;
+  B := TUowPerson.Create;
+  try
+    A.Name := 'Waldir';
+    FSess.Insert(A);
+    FSess.Flush;
+    FCon.Commit; // directly
+    B.Name := 'Renat';
+    FSess.Insert(B);
+    RunFailingScope(@FlushAndRaise);
+    AssertPersonCount(1, 'only the committed row is left');
+    StartCounting;
+    FSess.RunInTransaction(@JustFlush);
+    AssertEquals('the committed row is not written again', 1,
+      SqlCount('INSERT'));
+    AssertPersonCount(2, 'Waldir and Renat');
+  finally
+    B.Free;
+    A.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestScopeRollbackLeavesWorkFlushedAfterDirectCommit;
+var
+  A, B: TUowPerson;
+begin
+  // the same with a scope that joins: the transaction it rolls back is
+  // the one the flush after the direct commit started, and the records
+  // of the ended one must be gone by then. Flush finds no transaction
+  // active at its start and retires them there
+  FSess.Deferred := True;
+  PersonOpf; // see above
+  A := TUowPerson.Create;
+  B := TUowPerson.Create;
+  try
+    A.Name := 'Waldir';
+    FSess.Insert(A);
+    FSess.Flush;
+    FCon.Commit; // directly
+    B.Name := 'Renat';
+    FSess.Insert(B);
+    FSess.Flush; // starts the transaction the scope joins
+    AssertTrue('the implicit transaction is open', FSess.InTransaction);
+    RunFailingScope(@RaiseOnly);
+    AssertPersonCount(1, 'only the committed row is left');
+    StartCounting;
+    FSess.RunInTransaction(@JustFlush);
+    AssertEquals('the committed row is not written again', 1,
+      SqlCount('INSERT'));
+    AssertPersonCount(2, 'Waldir and Renat');
+  finally
+    B.Free;
+    A.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestScopeRollbackRestoresInsertBeforeItsUpdate;
+var
+  DbName: string;
+  DbAmount: Double;
+begin
+  // two statements for one entry in the transaction: the insert, then
+  // the dirty update of the entity edited after it. The rollback undoes
+  // both, last first, so the entry ends as the pending insert it was -
+  // an update left pending would run against a row that is not there
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  RunFailingScope(@FlushEditAndFlushAndRaise);
+  AssertPersonCount(0, 'the rollback undid both statements');
+  StartCounting;
+  FSess.RunInTransaction(@JustFlush);
+  AssertEquals('the retry inserts', 1, SqlCount('INSERT'));
+  AssertEquals('and does not update', 0, SqlCount('UPDATE'));
+  LoadPersonFromDb(PersonOpf.Entity.Id, DbName, DbAmount);
+  AssertEquals('the insert wrote the current values', 'Later', DbName);
+  AssertPersonCount(1, 'one row');
+end;
+
+procedure TTestSessionUow.TestFreeingOpfDropsItsExecutedWork;
+var
+  Q: TdSQLdbQuery;
+  OrderOpf: TOrderUowOpf;
+  E: TUowOrder;
+begin
+  // an executed delete is parked in the journal while its transaction
+  // is open, waiting for its outcome. A rollback would put it back into
+  // the queue, to call the OPF it came from: an OPF freed before must
+  // take that work with it, like the work it never executed
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uoworder (id, personid, amount) ' +
+      'values (1, 1, 10)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  OrderOpf := TOrderUowOpf.Create(FSess);
+  E := TUowOrder.Create;
+  try
+    E.Id := 1;
+    FSess.Delete(E);
+    FSess.StartTransaction;
+    FSess.Flush; // the DELETE ran; its entry sits in the journal
+    AssertOrderCount(0, 'the row is deleted in the open transaction');
+    OrderOpf.Free; // the OPF dies before the transaction ends
+    RunFailingScope(@RaiseOnly); // joins, and rolls everything back
+    AssertOrderCount(1, 'the rollback brought the row back');
+    AssertEquals('the dying OPF took its executed work with it', 0,
+      FSess.PendingCount);
+  finally
+    E.Free;
+  end;
 end;
 
 initialization

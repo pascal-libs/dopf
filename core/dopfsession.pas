@@ -91,6 +91,21 @@ type
   { TdFlushPhase - the phases of a Flush, in the order they run }
   TdFlushPhase = (fpInsert, fpDirty, fpDelete);
 
+  { TdWorkState - a registration as the queue holds it: the operation
+    with its executor and arguments, and the values baseline. A statement
+    consumes its registration (the entry becomes a membership or leaves
+    the queue); the journal of the open transaction keeps a copy, and a
+    rollback puts it back }
+  TdWorkState = record
+    Kind: TdWorkKind;
+    Exec: TdWorkExec;
+    Owner: TObject;
+    Target: IdOpfWorkTarget;
+    IgnorePK: Boolean;
+    IgnoreProps: Boolean;
+    Snapshot: string;
+  end;
+
   { TdWorkEntry - one queued unit of work: the entity instance (not owned
     - the identity map owns every tracked instance, entries only refer to
     them), its class (diagnostics and the executor lookup) and the values
@@ -121,9 +136,10 @@ type
     Target: IdOpfWorkTarget;
     IgnorePK: Boolean;    // the Add/Modify AIgnorePrimaryKeys flag
     IgnoreProps: Boolean; // the Remove AIgnoreProperties flag
-    // The delete phase marks its executed entries and removes them in a
-    // pass after the walk (deleting inside the ascending walk would
-    // shift the indexes above the walk bound)
+    // The delete phase marks its executed entries and hands them over
+    // to their journal record in a pass after the walk (removing them
+    // inside the ascending walk would shift the indexes above the walk
+    // bound)
     Done: Boolean;
     // Reads the executor's recorded failure, if any, taking it; False
     // when the entry has no reporting target or the last statement ran
@@ -135,6 +151,35 @@ type
     // wrote them (the executor's report; '' without a reporting target
     // or after a delete) - the baseline of the membership to come
     function WrittenSnapshot: string;
+    // The registration as it stands, and its restoration: the journal
+    // of the open transaction (TdUnitOfWork.RollbackExecuted) puts a
+    // registration back when the database undoes the statement that
+    // consumed it
+    function Registration: TdWorkState;
+    procedure Restore(const ARegistration: TdWorkState);
+  end;
+
+  { TdWorkOp - one statement a Flush ran while the transaction it wrote
+    in is still open. The database undoing that transaction (a scope that
+    rolls back) takes the row back, so the operation has to be pending
+    again afterwards: the record holds the registration as it was before
+    the statement ran. A delete leaves the queue when it runs - its entry
+    lives on in the record until the outcome of the transaction is known:
+    a rollback puts it back, a commit retires it with the record. }
+  TdWorkOp = class
+  public
+    Entry: TdWorkEntry; // the entry the statement ran for
+    Kind: TdWorkKind;   // the operation that ran
+    // the registration as it was before the statement ran - taken
+    // before the executor is called, a write event may replace the
+    // operation while it runs
+    Prev: TdWorkState;
+    // the entry left the queue at its statement (a delete): the record
+    // owns it from then on
+    Parked: Boolean;
+    constructor Create(AEntry: TdWorkEntry; AKind: TdWorkKind;
+      const APrev: TdWorkState);
+    destructor Destroy; override;
   end;
 
   { TdUnitOfWork - the session's deferred-write queue (IdOpfWorkQueue):
@@ -165,6 +210,11 @@ type
     // what they report and the session raises it from its own frame
     FFailureClass: TClass;
     FFailureMsg: string;
+    // The journal of the open transaction: every statement its flushes
+    // ran, in order (TdWorkOp) - the session's Commit retires it, a
+    // rollback of the transaction puts the registrations back. The list
+    // owns the records, and through them the entries they parked
+    FOps: specialize TFPGObjectList<TdWorkOp>;
     // The entry of AEntity or nil; with ACreate the (tracked, empty
     // snapshot) entry is added when no operation is queued for it yet
     function EntryOf(AEntity: TObject; AClass: TClass;
@@ -176,24 +226,26 @@ type
     // ran: the values as the statement wrote them (the executor's
     // report), falling back to the entity's values without a target
     function Baseline(AEntry: TdWorkEntry): string;
-    // Closes the operation AKind of AEntry after its statement ran: a
-    // delete leaves the queue (or is only marked with ADeferRemoval,
-    // for the removal pass after a running walk), an insert or update
-    // becomes a membership on its baseline. A write event may have
-    // replaced the operation meanwhile (a delete queued from OnUpdated):
-    // what it queued stays, only the operation that ran is closed
-    procedure CloseExecuted(AEntry: TdWorkEntry; AKind: TdWorkKind;
-      const ADeferRemoval: Boolean);
+    // An executed delete leaves the queue without dying: its record in
+    // the journal owns it from here on (a rollback puts it back)
+    procedure Park(AEntry: TdWorkEntry);
+    // Closes the operation AOp ran after its statement ran: a delete
+    // leaves the queue into its record (or is only marked with
+    // ADeferRemoval, for the removal pass after a running walk), an
+    // insert or update becomes a membership on its baseline. A write
+    // event may have replaced the operation meanwhile (a delete queued
+    // from OnUpdated): what it queued stays, only the operation that ran
+    // is closed
+    procedure CloseExecuted(AOp: TdWorkOp; const ADeferRemoval: Boolean);
     // Reads the failure AEntry's executor recorded, if any, and stores
-    // it for the session to raise. A failure after the statement ran
-    // closes the operation first: the row is written, a retry must not
-    // write it again (the walk aborts right after, so an executed
-    // delete goes at once). True when a failure was reported
-    function CaptureFailure(AEntry: TdWorkEntry; AKind: TdWorkKind): Boolean;
+    // it for the session to raise; AApplied tells whether the statement
+    // had already run when it failed. True when a failure was reported
+    function CaptureFailure(AEntry: TdWorkEntry;
+      out AApplied: Boolean): Boolean;
     // Runs the statement of AEntry (its operation is AKind, the flag is
-    // the Add/Modify/Remove argument) and closes the operation when it
-    // ran clean; a recorded failure is captured and left in
-    // FFailureClass for the walk to see
+    // the Add/Modify/Remove argument), journals it once it ran and
+    // closes the operation when it ran clean; a recorded failure is
+    // captured and left in FFailureClass for the walk to see
     procedure RunStatement(AEntry: TdWorkEntry; AKind: TdWorkKind;
       AFlag: Boolean; const ADeferRemoval: Boolean);
     // One phase of the Flush over the entries created up to ASeq
@@ -201,6 +253,7 @@ type
     // meanwhile goes to the next Flush. Stops with FFailureClass set
     // when a statement fails
     procedure RunPhase(ASeq: Integer; APhase: TdFlushPhase);
+    function GetExecuting: Boolean;
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -219,7 +272,7 @@ type
     procedure DropEntriesOf(AOwner: TObject);
     // Drops every entry (session Rollback: the database work is undone,
     // the queue must not replay it); the entity instances stay with the
-    // identity map
+    // identity map. The journal goes with the queue
     procedure Clear;
     // Executes the queue in phases: the queued inserts, then the
     // dirty-checked entities (only those whose current values differ
@@ -242,6 +295,25 @@ type
     // The failure of the last Flush (nil when it ran clean)
     property FailureClass: TClass read FFailureClass;
     property FailureMsg: string read FFailureMsg;
+    // The transaction the flushes wrote in ended with a commit: the
+    // statements are permanent, nothing is left to put back at a
+    // rollback (the session's Commit, a scope of its own that
+    // committed - and the moment the session finds no transaction
+    // active, see TdGSession.RetireEndedWork)
+    procedure CommitExecuted;
+    // The transaction the flushes wrote in was rolled back: the rows are
+    // what they were before it, and so are the operations - last
+    // statement first, so an entry several statements ran for ends in
+    // the registration it had before the first. An insert or update is
+    // the pending operation it was (measured against the values it had),
+    // unless a Delete was registered after its statement: that one
+    // stands, a rolled-back insert leaves it nothing to delete. An
+    // executed delete is queued again, unless the entity was registered
+    // again meanwhile - that later registration stands
+    procedure RollbackExecuted;
+    // True while an executor of a Flush runs: the write events may
+    // refuse what would pull the ground from under the statement
+    property Executing: Boolean read GetExecuting;
     // How many entities are queued (tracked memberships included - tests,
     // diagnostics)
     function PendingCount: Integer;
@@ -338,6 +410,11 @@ type
     // out before the object dies, so the opRemove notification the dying
     // OPF sends finds an empty slot instead of a live entry to free again
     procedure DropOpf(AIndex: Integer);
+    // The transaction the flushes wrote in may end without the session
+    // (a commit through the connection directly): its journal records
+    // are not restorable anymore. Called where the session can tell - no
+    // transaction is active, so the one they ran in has ended
+    procedure RetireEndedWork;
   public
     // The session owns itself (the component owner is nil): free it when
     // the unit of work ends, the connection may live on for the next one
@@ -362,9 +439,11 @@ type
     procedure Rollback;
     function InTransaction: Boolean;
     // The connection's scope (join an active transaction, otherwise run
-    // and commit one of its own; a failure rolls back) with the eviction
-    // journal following the outcome: rows deleted inside a scope that
-    // rolled back are tracked again
+    // and commit one of its own; a failure rolls back) with both
+    // journals following the outcome: rows deleted inside a scope that
+    // rolled back are tracked again, and the statements its flushes ran
+    // are pending again (the whole ambient transaction when the scope
+    // joined). Refused with EdOpf from inside a write event of a flush
     procedure RunInTransaction(AProc: TdTransactionProc);
     // The deferred writes: an entity registered here is written at Flush,
     // not at call time. Track turns the dirty check on for it (a snapshot
@@ -579,11 +658,13 @@ constructor TdUnitOfWork.Create(AOwner: TComponent);
 begin
   inherited Create(AOwner);
   FEntries := specialize TFPGObjectList<TdWorkEntry>.Create(True);
+  FOps := specialize TFPGObjectList<TdWorkOp>.Create(True);
 end;
 
 destructor TdUnitOfWork.Destroy;
 begin
   FEntries.Free; // owns the entries; the entities stay with the map
+  FOps.Free;     // owns the records, and the entries they parked
   inherited Destroy;
 end;
 
@@ -639,6 +720,47 @@ begin
     Result := Target.WrittenSnapshot;
 end;
 
+function TdWorkEntry.Registration: TdWorkState;
+begin
+  Result.Kind := Kind;
+  Result.Exec := Exec;
+  Result.Owner := Owner;
+  Result.Target := Target;
+  Result.IgnorePK := IgnorePK;
+  Result.IgnoreProps := IgnoreProps;
+  Result.Snapshot := Snapshot;
+end;
+
+procedure TdWorkEntry.Restore(const ARegistration: TdWorkState);
+begin
+  Kind := ARegistration.Kind;
+  Exec := ARegistration.Exec;
+  Owner := ARegistration.Owner;
+  Target := ARegistration.Target;
+  IgnorePK := ARegistration.IgnorePK;
+  IgnoreProps := ARegistration.IgnoreProps;
+  Snapshot := ARegistration.Snapshot;
+end;
+
+{ TdWorkOp }
+
+constructor TdWorkOp.Create(AEntry: TdWorkEntry; AKind: TdWorkKind;
+  const APrev: TdWorkState);
+begin
+  inherited Create;
+  Entry := AEntry;
+  Kind := AKind;
+  Prev := APrev;
+end;
+
+destructor TdWorkOp.Destroy;
+begin
+  // an entry the record took out of the queue has no other owner
+  if Parked then
+    Entry.Free;
+  inherited Destroy;
+end;
+
 procedure TdUnitOfWork.FillTarget(AEntry: TdWorkEntry; AOwner: TObject);
 begin
   AEntry.Target := nil;
@@ -656,21 +778,54 @@ begin
     Result := AEntry.WrittenSnapshot;
 end;
 
-procedure TdUnitOfWork.CloseExecuted(AEntry: TdWorkEntry; AKind: TdWorkKind;
-  const ADeferRemoval: Boolean);
+procedure TdUnitOfWork.Park(AEntry: TdWorkEntry);
+var
+  I, At: Integer;
 begin
+  // the newest record of the entry is the one of the statement that
+  // just ran for it
+  for I := FOps.Count - 1 downto 0 do
+    if (FOps[I].Entry = AEntry) and not FOps[I].Parked then
+    begin
+      FOps[I].Parked := True;
+      // out of the queue without dying: the list frees what it removes
+      // while it owns its items, so it does not for this one removal -
+      // the record owns the entry now
+      At := FEntries.IndexOf(AEntry);
+      if At >= 0 then
+      begin
+        FEntries.FreeObjects := False;
+        FEntries.Delete(At);
+        FEntries.FreeObjects := True;
+      end;
+      Exit;
+    end;
+end;
+
+procedure TdUnitOfWork.CloseExecuted(AOp: TdWorkOp;
+  const ADeferRemoval: Boolean);
+var
+  AEntry: TdWorkEntry;
+  AKind: TdWorkKind;
+begin
+  AEntry := AOp.Entry;
+  AKind := AOp.Kind;
   // a write event may have replaced the operation meanwhile (a delete
   // queued from OnUpdated): what it queued stays for a later phase or
-  // the next Flush - only the operation that ran is closed
+  // the next Flush - only the operation that ran is closed. Its record
+  // is in the journal all the same: a rollback puts back the
+  // registration the statement started from
   if AEntry.Kind <> AKind then
     Exit;
   if AKind = wkDelete then
   begin
-    // the instance stays with the identity map until the session dies
+    // the instance stays with the identity map until the session dies.
+    // The entry leaves the queue into its record: right away, or after
+    // the walk (the removal pass takes the ones marked Done)
     if ADeferRemoval then
-      AEntry.Done := True // the removal pass after the walk takes it
+      AEntry.Done := True
     else
-      FEntries.Delete(FEntries.IndexOf(AEntry));
+      Park(AEntry);
   end
   else
   begin
@@ -689,29 +844,31 @@ begin
 end;
 
 function TdUnitOfWork.CaptureFailure(AEntry: TdWorkEntry;
-  AKind: TdWorkKind): Boolean;
+  out AApplied: Boolean): Boolean;
 var
   Cls: TClass;
   Msg: string;
-  Applied: Boolean;
 begin
-  Result := AEntry.TakeFailure(Cls, Msg, Applied);
+  AApplied := False;
+  Result := AEntry.TakeFailure(Cls, Msg, AApplied);
   if not Result then
     Exit;
-  // the statement ran and something after it failed (the OnUpdated
-  // event, the key read-back, the identity maintenance): the row is
-  // written, so the operation is done - keeping it queued would run
-  // the statement again on the next Flush (a second row for an insert).
-  // The walk aborts right after: an executed delete goes at once
-  if Applied then
-    CloseExecuted(AEntry, AKind, False);
   FFailureClass := Cls;
   FFailureMsg := Msg;
 end;
 
 procedure TdUnitOfWork.RunStatement(AEntry: TdWorkEntry; AKind: TdWorkKind;
   AFlag: Boolean; const ADeferRemoval: Boolean);
+var
+  // the registration the statement starts from, taken before the
+  // executor runs: a write event may replace the operation meanwhile,
+  // and this is what a rollback of the transaction puts back
+  Prev: TdWorkState;
+  Applied: Boolean;
+  Failed: Boolean;
+  Op: TdWorkOp;
 begin
+  Prev := AEntry.Registration;
   // the executor records a failure instead of raising it (an FPC 3.2.2
   // win64 bug breaks the unwinding of exceptions that cross its frames
   // upward) and it is read back below. FExecuting publishes the entry
@@ -719,10 +876,25 @@ begin
   FExecuting := AEntry;
   AEntry.Exec(AEntry.Entity, AFlag);
   FExecuting := nil;
-  if CaptureFailure(AEntry, AKind) then
+  Failed := CaptureFailure(AEntry, Applied);
+  // the statement did not run (the database refused it, OnUpdating
+  // raised): nothing was written, nothing is left to put back
+  if Failed and not Applied then
     Exit;
-  // ran clean: the operation is done
-  CloseExecuted(AEntry, AKind, ADeferRemoval);
+  // the row is written: from here on only a rollback of the transaction
+  // undoes it, and the journal is what carries that undo into the queue
+  Op := TdWorkOp.Create(AEntry, AKind, Prev);
+  FOps.Add(Op);
+  if Failed then
+    // a failure after the statement ran (the OnUpdated event, the key
+    // read-back, the identity maintenance): the row is written, so the
+    // operation is done - keeping it queued would run the statement
+    // again on the next Flush (a second row for an insert). The walk
+    // aborts right after: an executed delete goes at once
+    CloseExecuted(Op, False)
+  else
+    // ran clean: the operation is done
+    CloseExecuted(Op, ADeferRemoval);
 end;
 
 procedure TdUnitOfWork.RunPhase(ASeq: Integer; APhase: TdFlushPhase);
@@ -894,7 +1066,16 @@ var
 begin
   // the entries call AOwner's methods: an OPF freed before Flush takes
   // its queued work with it (the session frees its OPFs before the work
-  // queue, so this stays safe from the OPF destructor too)
+  // queue, so this stays safe from the OPF destructor too). The journal
+  // goes first, while its entries are all alive: a record of a dropped
+  // entry must not put it back at a rollback, and a parked entry calls
+  // AOwner's methods just the same (it goes with its record). The owner
+  // is read off the record's own copy of the registration, never off
+  // the entry: deleting a parked record frees its entry, and an older
+  // record of the same entry still follows in this loop
+  for I := FOps.Count - 1 downto 0 do
+    if FOps[I].Prev.Owner = AOwner then
+      FOps.Delete(I);
   for I := FEntries.Count - 1 downto 0 do
     if FEntries[I].Owner = AOwner then
       FEntries.Delete(I);
@@ -911,8 +1092,64 @@ begin
       'The work queue cannot be cleared from inside a write event of ' +
       'its own flush.');
   // the entries are owned; the entity instances they reference stay
-  // with the identity map
+  // with the identity map. The journal's records go the same way - with
+  // the executed deletes they hold
   FEntries.Clear;
+  FOps.Clear;
+end;
+
+procedure TdUnitOfWork.CommitExecuted;
+begin
+  // the statements are permanent: their records are not restorable
+  // anymore. The executed deletes they hold are done for good
+  FOps.Clear;
+end;
+
+procedure TdUnitOfWork.RollbackExecuted;
+var
+  I, At: Integer;
+  Op: TdWorkOp;
+  E: TdWorkEntry;
+begin
+  // last statement first: an entry several statements ran for (an
+  // insert, then its dirty update) passes back through the
+  // registrations it had and ends in the one before the first
+  for I := FOps.Count - 1 downto 0 do
+  begin
+    Op := FOps[I];
+    E := Op.Entry;
+    if Op.Kind = wkDelete then
+    begin
+      // the entry left the queue at its statement: it comes back as the
+      // pending delete it was. An entry the entity has by now is a
+      // registration made after that statement - it stands, and the
+      // record frees the one it held on the way out
+      if EntryOf(E.Entity, E.EntityClass, False) = nil then
+      begin
+        Op.Parked := False;
+        E.Done := False;
+        // back where the enqueue order had it
+        At := 0;
+        while (At < FEntries.Count) and (FEntries[At].Seq < E.Seq) do
+          Inc(At);
+        FEntries.Insert(At, E);
+      end;
+    end
+    // an insert or an update: the statement turned the operation into a
+    // membership, the registration it started from is pending again. A
+    // delete registered after that statement stands - a rolled-back
+    // insert left it nothing to delete, and writing the entity again
+    // would undo what the caller asked for
+    else if E.Kind <> wkDelete then
+      E.Restore(Op.Prev);
+  end;
+  // the records go, each taking the entry it still holds
+  FOps.Clear;
+end;
+
+function TdUnitOfWork.GetExecuting: Boolean;
+begin
+  Result := FExecuting <> nil;
 end;
 
 procedure TdUnitOfWork.Flush;
@@ -945,12 +1182,13 @@ begin
   RunPhase(Seq, fpDelete);
   if FFailureClass <> nil then
     Exit;
-  // the executed deletes leave the queue (the instances stay with the
-  // identity map until the session dies); the removal walks downwards,
-  // so the deletions cannot reshuffle the indexes still to visit
+  // the executed deletes leave the queue into their journal records
+  // (the instances stay with the identity map until the session dies);
+  // the removal walks downwards, so the removals cannot reshuffle the
+  // indexes still to visit
   for I := FEntries.Count - 1 downto 0 do
     if FEntries[I].Done then
-      FEntries.Delete(I);
+      Park(FEntries[I]);
 end;
 
 function TdUnitOfWork.PendingCount: Integer;
@@ -1095,6 +1333,8 @@ begin
   // the deletes the transaction carried are permanent now: their
   // evictions are not restorable anymore
   FIdentityMap.CommitEvictions;
+  // and so are the statements its flushes ran
+  FWork.CommitExecuted;
 end;
 
 procedure TdGSession.Rollback;
@@ -1109,6 +1349,17 @@ begin
   // instance per row (only on a successful rollback - a failed one
   // leaves the transaction open and the journal restorable)
   FIdentityMap.RollbackEvictions;
+end;
+
+procedure TdGSession.RetireEndedWork;
+begin
+  // with no transaction active, the one the journal's statements ran in
+  // has ended - without the session: a commit through the connection
+  // directly leaves it untold. What that transaction wrote is not
+  // restorable anymore, and the next statement opens a transaction the
+  // journal knows nothing about yet
+  if not FConnection.InTransaction then
+    FWork.CommitExecuted;
 end;
 
 function TdGSession.GetWorkQueue: IdOpfWorkQueue;
@@ -1147,6 +1398,7 @@ end;
 procedure TdGSession.Flush;
 begin
   RequireConnection;
+  RetireEndedWork;
   FWork.Flush;
   // the statement failure of the flush surfaces from this frame, not
   // from inside the queue: same class, same message as the failed
@@ -1245,11 +1497,25 @@ var
   Mark: Integer;
 begin
   RequireConnection;
+  // a scope started from a write event of a flush joins the transaction
+  // the running flush writes into (its statements already ran), and a
+  // failing one rolls it back under the flush: the rows written so far
+  // are gone while their entries close as executed. Refused before
+  // anything starts, like Rollback and a second Flush from there
+  if FWork.Executing then
+    raise EdOpf.Create(
+      'The session cannot run a transaction scope from inside a write ' +
+      'event of its own flush.');
   // the scope either joins an active transaction (its owner commits or
   // rolls it back later - through this session, which reconciles the
-  // journal itself) or runs one of its own: success commits it, a
-  // failure rolls it back. The journal follows that outcome
+  // journals itself) or runs one of its own: success commits it, a
+  // failure rolls it back. Both journals follow that outcome
   Joined := FConnection.InTransaction;
+  // a scope that starts a transaction of its own finds none active:
+  // what the work journal still holds ran in one that ended (see
+  // RetireEndedWork) and is not this scope's to put back
+  if not Joined then
+    FWork.CommitExecuted;
   Mark := FIdentityMap.EvictionCount;
   try
     FConnection.RunInTransaction(AProc);
@@ -1260,20 +1526,29 @@ begin
       // back, their lookup entries with them - all of them when it
       // joined (the ambient transaction went as a whole), its own ones
       // otherwise (what was journaled before belongs to someone else).
-      // A transaction still active means the rollback itself failed:
-      // the journal stays for the retry
+      // The statements the flushes ran are undone with the transaction
+      // too: their operations are pending again. A transaction still
+      // active means the rollback itself failed: the journals stay for
+      // the retry
       if (AProc <> nil) and not FConnection.InTransaction then
+      begin
         if Joined then
           FIdentityMap.RollbackEvictions
         else
           FIdentityMap.RollbackEvictions(Mark);
+        FWork.RollbackExecuted;
+      end;
       raise;
     end;
   end;
-  // the scope's own transaction committed: its evictions are final. A
-  // joined scope committed nothing - the owner's Commit decides
+  // the scope's own transaction committed: its evictions and its
+  // statements are final. A joined scope committed nothing - the
+  // owner's Commit decides
   if not Joined then
+  begin
     FIdentityMap.CommitEvictions;
+    FWork.CommitExecuted;
+  end;
 end;
 
 end.
