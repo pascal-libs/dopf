@@ -463,7 +463,12 @@ begin
           // every other class property carries no comparable value
           if IsNullableProp(PI) then
           begin
-            // the getter may create the wrapper, like the mapping does
+            // the getter may create the wrapper, like the mapping does.
+            // State and payload must not collide: SQL NULL and a value
+            // that reads 'null' are different column states, so every
+            // present value travels with the 'v#' prefix while the bare
+            // words ('nil', 'null', 'unsupported') stay reserved for
+            // the wrapper state
             W := GetObjectProp(AObject, PI);
             if W = nil then
               AddComponent(PI^.Name, 'nil')
@@ -477,16 +482,19 @@ begin
               else
                 case VI^.PropType^.Kind of
                   tkAString:
-                    AddComponent(PI^.Name, GetStrProp(W, VI));
+                    AddComponent(PI^.Name, 'v#' + GetStrProp(W, VI));
                   tkChar:
-                    AddComponent(PI^.Name, IntToStr(GetOrdProp(W, VI)));
+                    AddComponent(PI^.Name,
+                      'v#' + IntToStr(GetOrdProp(W, VI)));
                   tkInteger, tkInt64, tkQWord:
-                    AddComponent(PI^.Name, IntToStr(GetInt64Prop(W, VI)));
+                    AddComponent(PI^.Name,
+                      'v#' + IntToStr(GetInt64Prop(W, VI)));
                   tkBool:
                     AddComponent(PI^.Name,
-                      IntToStr(Ord(GetOrdProp(W, VI) <> 0)));
+                      'v#' + IntToStr(Ord(GetOrdProp(W, VI) <> 0)));
                   tkFloat:
-                    AddComponent(PI^.Name, FloatToStr(GetFloatProp(W, VI)));
+                    AddComponent(PI^.Name,
+                      'v#' + FloatToStr(GetFloatProp(W, VI)));
                 end;
             end;
           end;

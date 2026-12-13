@@ -551,8 +551,10 @@ type
     // no-ops while FIdentityMap is nil: after a single-entity fill the
     // tracked instance of the row is kept in sync (refilled from the same
     // row) or a twin filled from it is tracked - the passed entity stays
-    // the caller's; after Add the inserted row is tracked as a stub twin
-    // (the first load refills it); after Remove the lookup entry goes
+    // the caller's; the identity is taken from the result row (a custom
+    // SQL that projects no primary keys syncs nothing); after Add the
+    // inserted row is tracked as a stub twin (the first load refills it);
+    // after Remove the lookup entry goes
     procedure IdentitySyncFilled(AEntity: T3);
     procedure IdentityTrackAdded(AEntity: T3);
     procedure IdentityEvictRemoved(AEntity: T3);
@@ -2510,7 +2512,12 @@ var
   Key: string;
   Tracked: TObject;
 begin
-  Key := EntityKeyOf(AEntity);
+  // the identity comes from the RESULT ROW, not from the entity: a
+  // caller-supplied SQL may not project the primary keys at all, and
+  // then the entity keeps its stale key - syncing by it would refill
+  // the tracked instance of a different row with these values. A row
+  // without its keys is unidentified, like in PopulateEntities
+  Key := CurrentRowKey;
   if Key = '' then
     Exit;
   Tracked := FIdentityMap.FindInstance(T3, Key);

@@ -89,6 +89,7 @@ type
     procedure TestFreeingOpfDropsItsQueuedWork;
     procedure TestTrackKeepsQueuedInsert;
     procedure TestTrackKeepsQueuedDelete;
+    procedure TestSearchWithoutKeysSkipsIdentitySync;
   end;
 
 implementation
@@ -621,6 +622,42 @@ begin
     AssertPersonCount(0, 'the row is gone');
   finally
     L.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestSearchWithoutKeysSkipsIdentitySync;
+var
+  E: TUowPerson;
+  L: TPersonUowOpf.TEntities;
+begin
+  // a raw SQL that projects no primary keys fills the caller entity but
+  // must not sync the identity map: the entity keeps its stale key, and
+  // syncing by it would refill the tracked instance of a different row
+  // with these values
+  PersonOpf.Entity.Name := 'First';
+  PersonOpf.Add;
+  PersonOpf.Entity.Name := 'Second';
+  PersonOpf.Add;
+  E := TUowPerson.Create;
+  try
+    E.Id := 1;
+    AssertTrue('row 1 loaded', PersonOpf.Get(E));
+    L := TPersonUowOpf.TEntities.Create;
+    try
+      AssertTrue('the tracked instance is listed', PersonOpf.List(L));
+      AssertEquals('First', L[0].Name);
+      AssertTrue('the search filled the caller entity',
+        PersonOpf.Search(E, L, nil,
+          'select name, amount from uowperson where id = 2'));
+      AssertEquals('Second', E.Name);
+      // the tracked instance of row 1 kept its own values
+      AssertEquals('the tracked instance kept its values', 'First',
+        L[0].Name);
+    finally
+      L.Free;
+    end;
+  finally
+    E.Free;
   end;
 end;
 

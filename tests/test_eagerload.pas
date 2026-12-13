@@ -144,6 +144,17 @@ type
     property CompId: string read FCompId write FCompId;
   end;
 
+  { TEagerPartialLine - publishes the docid key component only: a
+    composite metadata key (id + docid) is then only partially published }
+  TEagerPartialLine = class(TdRelationalEntity)
+  private
+    FDocId: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property DocId: string read FDocId write FDocId;
+  end;
+
   { TEagerLoose - publishes no key and no foreign key column: the join
     must still project the FK and the child fill maps only the title }
   TEagerLoose = class(TdRelationalEntity)
@@ -240,6 +251,7 @@ type
     procedure TestSelfReferentialHasMany;
     procedure TestStringKeysExact;
     procedure TestCompositeKeyNoDelimiterCollision;
+    procedure TestPartialCompositeChildStaysUnidentified;
     procedure TestChildDedupStableAcrossParentInserts;
     procedure TestParentKeyProjectDespiteIgnored;
     procedure TestUnpublishedForeignKeyProjected;
@@ -349,6 +361,16 @@ begin
   HasMany('Lines', TEagerLine, 'edocs_lines', 'docid', 'id');
   // the target publishes only the title, not the docid foreign key
   HasMany('Loose', TEagerLoose, 'edoc_looses', 'docid', 'id');
+  // the target publishes docid but not id: its composite metadata key is
+  // only partially published (see TestPartialCompositeChildStaysUnidentified)
+  HasMany('Partial', TEagerPartialLine, 'edocs_lines', 'docid', 'id');
+end;
+
+{ TEagerPartialLine }
+
+procedure TEagerPartialLine.ConfigureRelations({%H-}ARelations: TdRelationList);
+begin
+  // belongs-to side is not exercised in these tests
 end;
 
 { TEagerLine }
@@ -1084,6 +1106,37 @@ begin
     AssertEquals('x', TEagerCompItem(Items[0]).CompId);
   finally
     Comps.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestPartialCompositeChildStaysUnidentified;
+var
+  Opf: TEDocOpf;
+  Docs: TEDocOpf.TEntities;
+  Lines: TObjectList;
+begin
+  // codex review round 3: the child's metadata key is composite
+  // (id + docid) while the class publishes only docid - building the key
+  // from the published rest merged both rows of one doc into one tracked
+  // instance, the later row overwriting the earlier's values. A key
+  // component the class does not publish leaves the row unidentified
+  TdMetadataRegistry.MetadataFor(TEagerPartialLine).PrimaryKeys.Add('docid');
+  Exec('insert into edocs (id, title) values (''abc'', ''doc'')');
+  Exec('insert into edocs_lines (id, docid) values (1, ''abc'')');
+  Exec('insert into edocs_lines (id, docid) values (3, ''abc'')');
+  Opf := TEDocOpf.Create(FConnection, 'edocs');
+  Docs := TEDocOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.LoadWith(Docs, ['Partial']));
+    AssertEquals('one parent', 1, Docs.Count);
+    Lines := TObjectList(Docs[0].GetRelationValue('Partial'));
+    AssertNotNull('the children list', Lines);
+    AssertEquals('both rows attached', 2, Lines.Count);
+    AssertTrue('unidentified rows stay distinct instances',
+      Lines[0] <> Lines[1]);
+  finally
+    Docs.Free;
     Opf.Free;
   end;
 end;

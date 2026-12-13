@@ -1805,7 +1805,16 @@ begin
                   KeyProp := GetPropInfo(PTypeInfo(Rels[R].TargetClass.ClassInfo),
                     TargetKeys[J]);
                   if KeyProp = nil then
-                    Continue;
+                  begin
+                    // a composite key whose class does not publish every
+                    // component cannot identify the row: a key built from
+                    // the rest would merge distinct rows into one tracked
+                    // instance (the later row overwriting the earlier's
+                    // values) - treat the row as unidentified, like a row
+                    // whose key column is missing or NULL
+                    ChildKey := '';
+                    Break;
+                  end;
                   KeyField := nil;
                   for I := 0 to Pred(FQuery.Fields.Count) do
                     if ChildResolved[R][I] = KeyProp then
