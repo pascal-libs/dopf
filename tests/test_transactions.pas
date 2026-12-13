@@ -45,6 +45,7 @@ type
     procedure TestRunInTransactionJoinsAmbientTransaction;
     procedure TestRunInTransactionJoinRollsBackAmbient;
     procedure TestCommitIfActiveClosesReadTransaction;
+    procedure TestConnectionCountsTransactionEnds;
   end;
 
 implementation
@@ -444,6 +445,57 @@ begin
   FCon.CommitIfActive; // closes it, no-op when there is none
   FCon.CommitIfActive;
   AssertFalse(FCon.InTransaction);
+end;
+
+procedure TTestTransactions.TestConnectionCountsTransactionEnds;
+var
+  Q: TdSQLdbQuery;
+  Ended: Integer;
+begin
+  // the session's journals stamp what they record with this count - the
+  // transaction a record was made in - so a rollback restores the
+  // records of the transaction it ends alone. The connection counts a
+  // transaction as ended when it looks and one it saw active is not
+  // anymore: its queries look before and after their statements and
+  // after their transaction calls, the connection looks in its own
+  Ended := FCon.TransactionsEnded; // the DDL transaction of SetUp ended
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text := 'select count(*) from person';
+    Q.Open;
+    AssertEquals('a transaction that started is no end', Ended,
+      FCon.TransactionsEnded);
+    // ended through the connection: seen at once
+    FCon.Commit;
+    AssertEquals('a commit through the connection is seen at once',
+      Ended + 1, FCon.TransactionsEnded);
+    // ended through the QUERY, and the next one started by a statement
+    // before anything asked: the end is counted all the same
+    Q.Open;
+    Q.Commit;
+    AssertEquals('an end through a query is counted', Ended + 2,
+      FCon.TransactionsEnded);
+    Q.Open;
+    AssertEquals('a statement opening the next one adds no end', Ended + 2,
+      FCon.TransactionsEnded);
+    Q.Rollback;
+    AssertEquals('a rollback through a query is counted', Ended + 3,
+      FCon.TransactionsEnded);
+    // a rollback through the connection counts like a commit
+    FCon.StartTransaction;
+    FCon.Rollback;
+    AssertEquals(Ended + 4, FCon.TransactionsEnded);
+    // the retaining variants keep the transaction: nothing ends
+    FCon.StartTransaction;
+    FCon.CommitRetaining;
+    AssertTrue(FCon.InTransaction);
+    AssertEquals('a retaining commit ends nothing', Ended + 4,
+      FCon.TransactionsEnded);
+    FCon.Rollback;
+    AssertEquals(Ended + 5, FCon.TransactionsEnded);
+  finally
+    Q.Free;
+  end;
 end;
 
 initialization

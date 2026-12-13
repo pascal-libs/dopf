@@ -48,7 +48,11 @@ Call `Add(False)` to insert an explicitly chosen key — dOPF then leaves the
 entity's key untouched. Only integer keys (`Integer`/`Int64`) are filled
 automatically; string keys (UUIDs and the like) remain the caller's
 responsibility. When the broker cannot report a key (an unsupported driver
-or a custom broker), nothing is written either.
+or a custom broker), nothing is written either — and a session cannot
+track the row yet, its key being unknown: the first load creates the
+row's instance. The same holds for a composite key: the read-back covers
+the first key column only, so a row inserted without its key columns is
+not tracked either.
 
 Driver support (SQLdb broker, classified by `ConnectorType`):
 
@@ -224,7 +228,11 @@ Semantics and limits:
   calls for these parents do not re-query.
 - A HasOne with several matching target rows loads the first one only,
   like a per-entity `LoadRelation` does; a HasOne without a matching row
-  keeps its value unset.
+  leaves its value unset.
+- Under a session a reloaded parent gets this load's HasOne target in
+  place of the previous one: the relation is refilled from scratch, so a
+  reference to the earlier target does not survive the reload, and a
+  target whose row is gone leaves the relation empty.
 
 ## Typed criteria API (filtering, ordering, paging)
 
@@ -429,8 +437,7 @@ end;
   class is unregistered).
 - **One OPF per entity class per session.** A second `TPersonOpf.Create`
   over the same session raises `EdOpf`; everything routes through the
-  cached instance (this cache is also the base for the identity map
-  planned for dOPF 4.x). Two sessions over one connection keep their own
+  cached instance. Two sessions over one connection keep their own
   OPFs.
 - The typed entry point is the specialization alias rather than a
   `Sess.Opf<TPerson>` method: FPC 3.2.2 supports no generic methods, and
@@ -445,6 +452,174 @@ end;
   notification: the cached OPFs are dropped and every later session call
   raises `EdOpf` — a dead session answers, it does not touch a dangling
   connection.
+
+### The identity map
+
+A session OPF keeps an identity map (`TdIdentityMap`): one live instance
+per database row per session. Whatever loads a row — `List`, `Find`, the
+relation loaders, `LoadWith` — hands out the same instance and refreshes
+its state from the fresh query result: the row wins the state, the map
+wins the identity. The map owns every instance it tracks, until the
+session dies:
+
+- the lists a session OPF fills are turned non-owning — freeing them never
+  frees the instances, the session does. Never free a session-tracked
+  instance yourself, and do not keep references past the session;
+- `Add` tracks the inserted row right away (as a stub instance the first
+  load refills), so subsequent loads resolve to one instance — unless the
+  row's key is unknown (an insert that omitted the primary key, which the
+  broker cannot report): nothing is tracked then, and the first load
+  creates the row's instance;
+- `Remove` evicts the row's lookup entry — a later load creates a fresh
+  instance, while the removed one stays alive until the session ends
+  (references handed out before remain valid);
+- the single-entity `Find`/`Get` fill the passed object as everywhere
+  else and keep the tracked instance in sync from the same row — the
+  passed object remains yours;
+- rows without a key (a NULL key column, raw SQL that does not project
+  the primary keys) load as fresh instances each time — an empty string
+  is not "without": `''` is a key like any other, tracked by `Add` and
+  evicted by `Remove` under the same key a load finds it by;
+- to-many children and loaded rows are tracked; HasOne/BelongsTo targets
+  are not — the entity owns them, as the contract below says.
+
+Outside a session nothing changes: every OPF over a bare connection keeps
+the immediate, owning behavior described below.
+
+### Deferred writes: Flush and Apply
+
+A session can also hold the writes back: set `Deferred := True` and its
+OPFs queue `Add`/`Modify`/`Remove` calls instead of running SQL right
+away (the default stays immediate — nothing changes until you opt in).
+The queue lives on the session next to the identity map, and `Flush`
+replays it: the queued inserts, then the dirty-checked entities (only
+those whose values differ from the snapshot taken at registration), then
+the deletes. Each phase keeps the enqueue order, so writes with
+foreign-key dependencies between them hold — a parent queued before its
+child inserts first, a child queued before its parent deletes first.
+The write events (`OnUpdating`/`OnUpdated`) and the identity-map
+maintenance fire at Flush, when the write really happens.
+
+```pascal
+Sess := TdSQLdbSession.Create(con);
+try
+  Sess.Deferred := True; // opt-in: from here on Add/Modify/Remove queue
+  Opf := TPersonOpf.Create(Sess);
+
+  Opf.Entity.Name := 'Waldir';
+  Opf.Add; // queued, no SQL yet
+
+  Pers := TPersonOpf.TEntities.Create;
+  try
+    Opf.List(Pers);              // loads are not deferred
+    Sess.Track(Pers[0]);         // dirty-check membership: snapshot NOW
+    Pers[0].Name := 'Changed';   // the flush writes exactly this delta
+    Sess.Flush;                  // INSERT + one UPDATE
+    Sess.Commit;                 // or Sess.Apply = Flush + Commit
+  finally
+    Pers.Free; // non-owning, the session keeps the instances
+  end;
+finally
+  Sess.Free; // unflushed work dies with the session
+end;
+```
+
+The rules, in detail:
+
+- **Register first, then edit.** `Sess.Track(entity)` (and a queued
+  `Update`) snapshots the entity's published values at registration;
+  what changes after that is the dirt `Flush` writes. An unchanged
+  entity produces no UPDATE at all — the dirty check compares values,
+  so re-reading an identical row never looks like a change, and NULL
+  (the nullable wrappers) is distinct from an empty value. The dirty
+  update writes the non-key columns only, like a default `Modify`.
+- One entry per entity: a repeated `Track` adds nothing, an explicit
+  operation replaces a pending one, `Update` of a row this session has
+  not inserted yet stays an insert, `Track` over a pending operation
+  keeps that operation (and its executor), and `Delete` of a
+  still-unwritten insert drops the entry entirely. A `Delete` of a
+  loaded row queues a normal DELETE.
+- The entity's class must have a session OPF **by registration time**
+  (`Sess.Track/Insert/Update/Delete` refuse otherwise); the deferred
+  `Opf.Add` path always has one — its own.
+- `Flush` runs no transaction management of its own: the transaction
+  model applies unchanged. In the compatibility mode the writes go into
+  the implicit transaction; under `StrictTransactions` the flush is
+  refused with the usual `EdQuery` until you call `StartTransaction` —
+  the queue stays intact for the retry.
+- A failure aborts the flush, and what did not run yet stays queued.
+  What happens to the failing entry depends on whether its statement
+  ran: a statement that did not run (the database refused it,
+  `OnUpdating` raised) leaves the entry queued — a retry runs it. A
+  failure *after* the statement ran (`OnUpdated` raised, the key
+  read-back failed) counts the write as done: the error still surfaces
+  from `Flush`, the entry closes as executed and the identity map is
+  already up to date, and the next `Flush` never repeats that statement.
+- The write events (`OnUpdating` before the statement, `OnUpdated`
+  after it) may work with the session while the flush runs. Entities
+  they newly queue run at the next `Flush`. On the entity being
+  written their changes take effect at once: a `Delete` replaces the
+  running insert (the delete phase of the same `Flush` removes the
+  row), and a property changed by `OnUpdated` is **not** written by
+  the statement that fired it — the entity stays measured against the
+  values that statement wrote, so the next dirty check writes the
+  change (for an insert that is the same `Flush`: its dirty-check
+  phase follows the inserts). Rolling the session back, flushing it
+  again (`Flush`/`Apply`), or starting a transaction scope
+  (`RunInTransaction`), from inside its own flush is refused with
+  `EdOpf`.
+- `Apply` is `Flush` + `Commit`; flushing nothing with no transaction
+  active is an explicit `EdOpf`, not a silent no-op.
+- `Rollback` (and the session's death) clears the queue without writing.
+  A rollback also brings the deleted rows back, and their identity-map
+  entries with them — a later load still resolves to one instance per
+  row, to the one tracked before the delete: a row inserted under the
+  same key before the rollback had taken the entry, and gives way.
+- A scope that rolls back keeps the queue instead. Whatever its body
+  flushed — or a `Flush` that failed on a statement — wrote into the
+  transaction the rollback undid, so the statements that ran are
+  pending again and a retry of the scope replays them: an insert or an
+  update is the operation it was (measured against the values it had),
+  a delete is queued anew. Work the scope never flushed is untouched.
+  Two later registrations stand in the way of that: a `Delete` registered
+  after the statement that wrote the entity (a rolled-back insert leaves
+  it nothing to delete), and a registration made for an entity whose
+  delete the scope ran. A scope that joined rolls back the whole
+  ambient transaction, so what earlier flushes wrote into it comes back
+  to the queue as well.
+- The session's `Commit` retires these records together with the
+  eviction records (a scope of its own does so at its commit).
+- A transaction can end without the session — a commit through the
+  connection directly — and what it wrote is final all the same: none
+  of it may come back at a later rollback. Every record of both
+  journals carries the transaction it was made in. The connection knows
+  that transaction by counting the ones it saw end (it takes note
+  before and after each statement of its queries and in its own
+  transaction calls). The session retires the records of the
+  transactions that are over wherever it looks — at `Flush`, `Rollback`
+  and the start of a scope — and a rollback restores the records of the
+  transaction it ends alone: a row deleted in a committed transaction
+  stays evicted, a statement it flushed is never queued again. A
+  failing scope restores only what the rollback it performs ended: a
+  transaction its body committed itself stays committed, even though
+  the scope fails.
+  Not seen: a transaction ended and the next one started by statements
+  that bypass dOPF's queries in between — the session takes them for
+  one. Rolling back through the connection directly is not reconciled
+  either — the rows come back, their identity-map entries and queued
+  statements do not: use the session's `Rollback` or its scopes.
+- Do not free an entity that is still queued: the entries reference the
+  instances until `Flush`/`Rollback`/the end of the session.
+- Freeing a session OPF early drops its work with it — the queued
+  entries and the records of what it flushed into a transaction that is
+  still open (a rollback would put those back): the entries call the
+  OPF's own write methods and must not outlive it. The entity instances
+  themselves stay with the session. Work of other session OPFs survives.
+- `SaveWithRelations` follows `Deferred` like `Add`/`Modify`: under a
+  deferred session it registers the main entity's write — an insert, or
+  an update that the dirty check measures like a queued `Update` (so
+  register first, then edit) — and `Flush` runs it. `DeleteWithCascade`
+  belongs to the plain relational OPFs; a session does not offer it.
 
 ### The ownership contract
 
@@ -465,8 +640,10 @@ Who frees what, everywhere in dOPF:
 - **An entity owns its loaded relations** (`TdRelationalEntity`): the
   HasOne target and the HasMany/BelongsToMany lists of one entity are
   freed with the entity, replaced when re-loaded, and freed early by
-  `UnloadRelation` — references taken before become invalid, the next
-  load queries again.
+  `UnloadRelation` — references to the list taken before become invalid,
+  the next load queries again. Under a session the lists hold no ownership
+  of their items: the identity map owns the children, so unloading frees
+  the list while the children stay alive (tracked) in the session.
 - **An entity owns its nullable wrappers** (`TdNullable*`): created by
   the entity's lazy getter, freed and replaced by the property setter,
   freed with the entity. The mapping treats a nil wrapper as NULL — it
@@ -474,10 +651,12 @@ Who frees what, everywhere in dOPF:
 - **`GetRelatedObjectList` returns a non-owning copy** of the entity's
   list: free the returned list object freely, never its items — they
   stay with the entity.
-- **A `TEntities` list owns its entities**: `Find`/`List`/`LoadWith`
-  append freshly created rows and `TFPGObjectList` frees them with the
-  list. `SafeCastList` returns a non-owning typed view — free the view,
-  not its items.
+- **A `TEntities` list owns its entities** outside a session:
+  `Find`/`List`/`LoadWith` append freshly created rows and
+  `TFPGObjectList` frees them with the list. The lists a session OPF
+  fills are the exception — they come back non-owning, the identity map
+  owns the instances (see above). `SafeCastList` returns a non-owning
+  typed view — free the view, not its items.
 - Do not keep references past the death of their owner: after
   `UnloadRelation`, after freeing an entity, after freeing the session's
   OPF. The safe pattern is to re-request (`GetRelatedObject` reloads) or
@@ -507,6 +686,11 @@ dOPF makes the model explicit instead:
   none active they are ignored with a logged warning (compatibility mode).
 - `Connection.CommitIfActive` closes the implicit transaction a read may
   have started; it is a no-op when none is active.
+- `Connection.TransactionsEnded` counts the transactions the connection
+  saw end: it takes note of the transaction state before and after each
+  statement of its queries and in its own transaction calls. A session
+  stamps its journal records with that count, so its rollback restores
+  the records of the transaction it ends alone (see *Deferred writes*).
 
 An explicit unit of work:
 

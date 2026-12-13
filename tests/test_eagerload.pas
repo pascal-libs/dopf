@@ -6,7 +6,7 @@ interface
 
 uses
   fpcunit, testregistry, dOpfRelations, dSQLdbBroker, dOpf, dClasses,
-  dSqlBuilder, DB, Classes, SysUtils, Contnrs
+  dOpfTableRegistry, dSqlBuilder, DB, Classes, SysUtils, Contnrs
   ;
 
 type
@@ -144,6 +144,17 @@ type
     property CompId: string read FCompId write FCompId;
   end;
 
+  { TEagerPartialLine - publishes the docid key component only: a
+    composite metadata key (id + docid) is then only partially published }
+  TEagerPartialLine = class(TdRelationalEntity)
+  private
+    FDocId: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property DocId: string read FDocId write FDocId;
+  end;
+
   { TEagerLoose - publishes no key and no foreign key column: the join
     must still project the FK and the child fill maps only the title }
   TEagerLoose = class(TdRelationalEntity)
@@ -191,6 +202,8 @@ type
   end;
 
   TEPersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerPerson>;
+  // the session-backed flavor: LoadWith over the session's identity map
+  TEPersonSessionOpf = specialize TdGSQLdbRelationalSessionOpf<TEagerPerson>;
   TEOrderOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerOrder>;
   TEMemberOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerMember>;
   TEDocOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerDoc>;
@@ -236,10 +249,14 @@ type
     procedure TestSharedPrefixAliasesStaySeparate;
     procedure TestLongNamesLoadUnderIndexAliases;
     procedure TestOneToOneEager;
+    procedure TestEagerToOneRefreshedOnTrackedParent;
+    procedure TestEagerToOneGoneOnTrackedParent;
+    procedure TestSessionKeepsKeylessChildrenDistinct;
     procedure TestEagerMarksRelationsLoaded;
     procedure TestSelfReferentialHasMany;
     procedure TestStringKeysExact;
     procedure TestCompositeKeyNoDelimiterCollision;
+    procedure TestPartialCompositeChildStaysUnidentified;
     procedure TestChildDedupStableAcrossParentInserts;
     procedure TestParentKeyProjectDespiteIgnored;
     procedure TestUnpublishedForeignKeyProjected;
@@ -349,6 +366,16 @@ begin
   HasMany('Lines', TEagerLine, 'edocs_lines', 'docid', 'id');
   // the target publishes only the title, not the docid foreign key
   HasMany('Loose', TEagerLoose, 'edoc_looses', 'docid', 'id');
+  // the target publishes docid but not id: its composite metadata key is
+  // only partially published (see TestPartialCompositeChildStaysUnidentified)
+  HasMany('Partial', TEagerPartialLine, 'edocs_lines', 'docid', 'id');
+end;
+
+{ TEagerPartialLine }
+
+procedure TEagerPartialLine.ConfigureRelations({%H-}ARelations: TdRelationList);
+begin
+  // belongs-to side is not exercised in these tests
 end;
 
 { TEagerLine }
@@ -925,6 +952,127 @@ begin
   end;
 end;
 
+procedure TTestEagerLoad.TestEagerToOneRefreshedOnTrackedParent;
+var
+  Sess: TdSQLdbSession;
+  Opf: TEPersonSessionOpf;
+  L1, L2: TEPersonSessionOpf.TEntities;
+begin
+  // codex review round 8: under a session the second LoadWith brings the
+  // tracked parent back. Its to-one relation still held the previous
+  // load's child, so the freshly loaded one looked like a surplus
+  // duplicate and was freed - the parent kept a stale relation and was
+  // marked loaded. The reload must replace it, like the to-many list
+  Exec('insert into epersons (id, name) values (1, ''alice'')');
+  Exec('insert into profiles (id, personid, bio) values (1, 1, ''alice bio'')');
+  // a session OPF takes its table name from the registry; registered
+  // here, not in the initialization - other suites clear the registry
+  TdTableRegistry.RegisterTable(TEagerPerson, 'epersons');
+  Sess := TdSQLdbSession.Create(FConnection);
+  try
+    Opf := TEPersonSessionOpf.Create(Sess);
+    L1 := TEPersonSessionOpf.TEntities.Create;
+    L2 := TEPersonSessionOpf.TEntities.Create;
+    try
+      AssertTrue(Opf.LoadWith(L1, ['Profile']));
+      AssertEquals('alice bio', ProfileOf(L1[0]).Bio);
+      // the child row changes in the database between the two loads
+      Exec('update profiles set bio = ''new bio'' where id = 1');
+      AssertTrue(Opf.LoadWith(L2, ['Profile']));
+      AssertEquals(1, L2.Count);
+      AssertTrue('the tracked parent comes back', L2[0] = L1[0]);
+      AssertNotNull('the parent has a profile', ProfileOf(L2[0]));
+      AssertEquals('the to-one relation is refilled from the row',
+        'new bio', ProfileOf(L2[0]).Bio);
+    finally
+      L2.Free;
+      L1.Free;
+    end;
+  finally
+    Sess.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestEagerToOneGoneOnTrackedParent;
+var
+  Sess: TdSQLdbSession;
+  Opf: TEPersonSessionOpf;
+  L1, L2: TEPersonSessionOpf.TEntities;
+begin
+  // The child row disappears between the loads: the reloaded parent must
+  // not keep the previous load's child either, and the empty relation is
+  // the loaded state - the parent stays marked loaded, like a lazy load
+  // that finds no row
+  Exec('insert into epersons (id, name) values (1, ''alice'')');
+  Exec('insert into profiles (id, personid, bio) values (1, 1, ''alice bio'')');
+  TdTableRegistry.RegisterTable(TEagerPerson, 'epersons'); // see above
+  Sess := TdSQLdbSession.Create(FConnection);
+  try
+    Opf := TEPersonSessionOpf.Create(Sess);
+    L1 := TEPersonSessionOpf.TEntities.Create;
+    L2 := TEPersonSessionOpf.TEntities.Create;
+    try
+      AssertTrue(Opf.LoadWith(L1, ['Profile']));
+      AssertNotNull('loaded the first time', ProfileOf(L1[0]));
+      Exec('delete from profiles where id = 1');
+      AssertTrue(Opf.LoadWith(L2, ['Profile']));
+      AssertTrue('the tracked parent comes back', L2[0] = L1[0]);
+      AssertNull('a target that is gone leaves the relation empty',
+        ProfileOf(L2[0]));
+      AssertTrue('and the relation is marked loaded',
+        L2[0].IsRelationLoaded('Profile'));
+    finally
+      L2.Free;
+      L1.Free;
+    end;
+  finally
+    Sess.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestSessionKeepsKeylessChildrenDistinct;
+var
+  Sess: TdSQLdbSession;
+  Opf: TEPersonSessionOpf;
+  Persons: TEPersonSessionOpf.TEntities;
+  Loose: TObjectList;
+begin
+  // codex review round 13: under a session a target that publishes no
+  // key stays unidentified - but the empty key LoadWith handed down was
+  // read as "not supplied", and a key was derived from the whole joined
+  // row instead: the PARENT's id (the child columns come back aliased).
+  // Every child of a parent resolved to the one tracked first, and each
+  // next row overwrote it
+  Exec('insert into epersons (id, name) values (1, ''alice'')');
+  Exec('insert into looses (id, ownerid, title) values (1, 1, ''a'')');
+  Exec('insert into looses (id, ownerid, title) values (2, 1, ''b'')');
+  TdTableRegistry.RegisterTable(TEagerPerson, 'epersons'); // see above
+  Sess := TdSQLdbSession.Create(FConnection);
+  try
+    Opf := TEPersonSessionOpf.Create(Sess);
+    Persons := TEPersonSessionOpf.TEntities.Create;
+    try
+      AssertTrue(Opf.LoadWith(Persons, ['Loose']));
+      AssertEquals(1, Persons.Count);
+      Loose := TObjectList(Persons[0].GetRelationValue('Loose'));
+      AssertEquals('both children load', 2, Loose.Count);
+      AssertTrue('distinct children are distinct instances',
+        Loose[0] <> Loose[1]);
+      AssertTrue('one child is "a": "' + TEagerLoose(Loose[0]).Title +
+        '" / "' + TEagerLoose(Loose[1]).Title + '"',
+        (TEagerLoose(Loose[0]).Title = 'a') or
+        (TEagerLoose(Loose[1]).Title = 'a'));
+      AssertTrue('one child is "b"',
+        (TEagerLoose(Loose[0]).Title = 'b') or
+        (TEagerLoose(Loose[1]).Title = 'b'));
+    finally
+      Persons.Free;
+    end;
+  finally
+    Sess.Free;
+  end;
+end;
+
 procedure TTestEagerLoad.TestEagerMarksRelationsLoaded;
 var
   Opf: TEPersonOpf;
@@ -1084,6 +1232,37 @@ begin
     AssertEquals('x', TEagerCompItem(Items[0]).CompId);
   finally
     Comps.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestPartialCompositeChildStaysUnidentified;
+var
+  Opf: TEDocOpf;
+  Docs: TEDocOpf.TEntities;
+  Lines: TObjectList;
+begin
+  // codex review round 3: the child's metadata key is composite
+  // (id + docid) while the class publishes only docid - building the key
+  // from the published rest merged both rows of one doc into one tracked
+  // instance, the later row overwriting the earlier's values. A key
+  // component the class does not publish leaves the row unidentified
+  TdMetadataRegistry.MetadataFor(TEagerPartialLine).PrimaryKeys.Add('docid');
+  Exec('insert into edocs (id, title) values (''abc'', ''doc'')');
+  Exec('insert into edocs_lines (id, docid) values (1, ''abc'')');
+  Exec('insert into edocs_lines (id, docid) values (3, ''abc'')');
+  Opf := TEDocOpf.Create(FConnection, 'edocs');
+  Docs := TEDocOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.LoadWith(Docs, ['Partial']));
+    AssertEquals('one parent', 1, Docs.Count);
+    Lines := TObjectList(Docs[0].GetRelationValue('Partial'));
+    AssertNotNull('the children list', Lines);
+    AssertEquals('both rows attached', 2, Lines.Count);
+    AssertTrue('unidentified rows stay distinct instances',
+      Lines[0] <> Lines[1]);
+  finally
+    Docs.Free;
     Opf.Free;
   end;
 end;

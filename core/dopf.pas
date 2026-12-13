@@ -123,6 +123,13 @@ type
     FLogger: T2;
     FStrictTransactions: Boolean;
     FExplicitTransaction: Boolean;
+    // The count behind TransactionsEnded - how many transactions ended
+    // as far as this connection saw - and whether one was active at its
+    // last look (NoteTransactionState). False once the broker turned
+    // out not to implement InTransaction: nothing is known then
+    FTransactionsEnded: Integer;
+    FTransactionSeen: Boolean;
+    FTransactionStateKnown: Boolean;
     function GetConnected: Boolean;
     function GetDatabase: string;
     function GetDriver: string;
@@ -156,6 +163,24 @@ type
     procedure Rollback;
     procedure RollbackRetaining;
     function InTransaction: Boolean;
+    // Takes note of the transaction state: a transaction that was
+    // active at the previous look and is not anymore ended meanwhile -
+    // without this connection being told, by the transaction object
+    // itself - and counts as ended. The queries look before and after
+    // their statements and after their transaction calls, the connection
+    // looks in its own: every transaction that starts or ends through
+    // them is seen. A statement that bypasses the queries between two
+    // looks can end one transaction and start the next unseen. The
+    // look is passive: a broker that does not implement InTransaction
+    // (the base class raises for it) keeps working, nothing is counted
+    // for it
+    procedure NoteTransactionState;
+    // How many transactions ended as far as the connection saw: the
+    // number of the transaction running now (the first one is number
+    // 0). A session stamps what its journals record with it, so a
+    // rollback tells the records of the transaction it ends from those
+    // of one that ended before
+    function TransactionsEnded: Integer;
     procedure RunInTransaction(AProc: TdTransactionProc);
     property Broker: T1 read FBroker write FBroker;
     property Logger: T2 read FLogger write FLogger;
@@ -285,6 +310,11 @@ type
     procedure SetNulls(const AValue: Boolean);
     procedure SetPosition(const AValue: Int64);
     procedure SetUseUtf8(const AValue: Boolean);
+    // Lets the connection take note of the transaction state (see
+    // TdGConnection.NoteTransactionState): the guards before a
+    // statement call it, and so does the look after one. Without a
+    // connection there is nobody to tell
+    procedure NoteTransactionState;
   protected
     procedure CheckConnection; virtual;
     procedure CheckBrokerClass; virtual;
@@ -395,9 +425,117 @@ type
     property Entity: T3 read FEntity write FEntity;
   end;
 
+  { IdOpfIdentityMap - the identity map contract behind the session's
+    instance cache (TdIdentityMap in dOpfSession): one live instance per
+    database row per session. The OPFs see it through this interface and
+    through primitive types only, so the base OPF code carries no
+    dependency on the session unit (nor the session on the OPF internals -
+    no unit cycle). A key is the framed primary-key tuple of one row
+    (dFrameKeyComponent); an empty key means the row has no identity
+    (a NULL or missing key column) and can only be tracked without a
+    lookup entry. }
+  IdOpfIdentityMap = interface
+    // The tracked instance of the row, or nil when the row is untracked
+    function FindInstance(AClass: TClass; const AKey: string): TObject;
+    // Tracks AInstance under AClass+AKey; the map owns the instance from
+    // here on, until the session it belongs to dies. Raises EdOpf when
+    // the key is already tracked - one instance per row is the invariant
+    procedure TrackInstance(AClass: TClass; const AKey: string;
+      AInstance: TObject);
+    // Tracks AInstance without a lookup entry (a row without identity).
+    // The map still owns the instance, so the non-owning lists a session
+    // OPF fills cannot leak it
+    procedure TrackUnidentified(AInstance: TObject);
+    // Drops the lookup entry; the instance itself stays alive in the
+    // map's storage until the session dies, so references handed out
+    // before keep pointing at a live object. AEpoch is the transaction
+    // the delete of the row ran in (TdGConnection.TransactionsEnded,
+    // read right after its statement): the map journals it, so a
+    // rollback restores the entries of the transaction it ends alone
+    procedure EvictInstance(AClass: TClass; const AKey: string;
+      AEpoch: Integer);
+    // How many rows of AClass are currently tracked (tests, diagnostics)
+    function TrackedCount(AClass: TClass): Integer;
+  end;
+
+  { IdOpfWorkQueue - the deferred-write queue behind the session's unit of
+    work (TdUnitOfWork in dOpfSession): the deferred counterpart of the
+    identity map. The OPFs see it through this interface and through
+    primitive types only, so the base OPF code carries no dependency on
+    the session unit (no unit cycle). While the queue reports Deferred,
+    the OPF write methods (Add/Modify/Remove) enqueue their work instead
+    of executing SQL; Flush later replays the queued statements through
+    the executor method pointer each entry carries (TdWorkExec below -
+    an event-style method pointer, the same construct as OnClick). A
+    failed statement is recorded by the executors, not raised out of
+    them - see IdOpfWorkTarget.TakeFailure. }
+  TdWorkExec = procedure(AEntity: TObject; AFlag: Boolean) of object;
+
+  IdOpfWorkQueue = interface
+    // True while write calls must defer into the queue; checked at every
+    // write call, so flipping the session's Deferred switch takes effect
+    // for every session OPF at once
+    function GetDeferred: Boolean;
+    // Registers AEntity for the dirty check: Flush writes the entity
+    // when its current values differ from the snapshot taken here.
+    // AUpdateExec is the executor the flush will run the UPDATE through
+    procedure EnqueueTrack(AEntity: TObject; AClass: TClass;
+      AUpdateExec: TdWorkExec; AOwner: TObject);
+    // Queues an INSERT of AEntity (executed at Flush); AIgnorePK carries
+    // the Add flag (the primary key may come back from the database)
+    procedure EnqueueInsert(AEntity: TObject; AClass: TClass;
+      AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject);
+    // Queues an UPDATE of AEntity (executed at Flush, dirty-checked)
+    procedure EnqueueUpdate(AEntity: TObject; AClass: TClass;
+      AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject);
+    // Queues a DELETE of AEntity (executed at Flush, never dirty-checked)
+    procedure EnqueueDelete(AEntity: TObject; AClass: TClass;
+      AIgnoreProps: Boolean; AExec: TdWorkExec; AOwner: TObject);
+    // Drops every entry AOwner queued: a session OPF freed before Flush
+    // takes its queued work with it (the entries call AOwner's write
+    // methods and must not outlive it)
+    procedure DropEntriesOf(AOwner: TObject);
+  end;
+
+  { IdOpfWorkTarget - the executor factory the session reads when a unit
+    of work is registered: the session OPF hands out its write executors
+    (the TObject-taking Execute* methods below), which the queue entries
+    store as plain method pointers and Flush calls back. Implemented by
+    TdGOpf. A failed statement is recorded by the executors, never
+    raised out of them (the FPC 3.2.2 win64 unwinding cannot carry an
+    exception across these frames upward, depending on code layout),
+    and read back through TakeFailure after the call. }
+  IdOpfWorkTarget = interface
+    ['{5C0A2E6A-9B4D-4E2F-8A31-D6E4F7B90C42}']
+    function InsertExecutor: TdWorkExec;
+    function UpdateExecutor: TdWorkExec;
+    function DeleteExecutor: TdWorkExec;
+    // The failure the last executor call recorded (nil and '' when it
+    // ran clean), taking it: the class of the recorded exception, its
+    // message, and whether the statement itself had already run when
+    // the failure happened (True: the row is written - a callback or
+    // the maintenance after the statement failed - and the operation
+    // must not run again; False: nothing was written)
+    function TakeFailure(out AMsg: string; out AApplied: Boolean): TClass;
+    // The published values of the entity as the last executor's
+    // statement wrote them, taken between the statement and its
+    // OnUpdated event: the dirty check measures the entity against
+    // this baseline, so a change an OnUpdated handler makes is still
+    // dirt for the next Flush (it was not written). '' for a delete
+    // and when the statement did not run
+    function WrittenSnapshot: string;
+    // The transaction the last executor's statement ran in, as the
+    // connection counts them (TdGConnection.TransactionsEnded), read
+    // right after the statement like WrittenSnapshot - a handler of the
+    // OnUpdated event that ends the transaction does not move the
+    // statement into the next one. The queue journals it, so a rollback
+    // restores the statements of the transaction it ends alone
+    function StatementEpoch: Integer;
+  end;
+
   { TdGOpf }
 
-  generic TdGOpf<T1, T2; T3: TObject> = class(TdComponent)
+  generic TdGOpf<T1, T2; T3: TObject> = class(TdComponent, IdOpfWorkTarget)
   public type
     TTable = specialize TdGTable<T3>;
     TSelectBuilder = specialize TdGSelectBuilder<TTable>;
@@ -413,6 +551,38 @@ type
     FQuery: T2;
     FTable: TTable;
     FUpdateKind: TdOpfUpdateKind;
+    // The identity map of the session this OPF belongs to, nil outside a
+    // session (the broker's session OPF constructors assign it). nil means
+    // vanilla behavior: every load creates fresh instances
+    FIdentityMap: IdOpfIdentityMap;
+    // The deferred-write queue of the session this OPF belongs to, nil
+    // outside a session (the broker's session OPF constructors assign it).
+    // While the queue reports Deferred, Add/Modify/Remove enqueue instead
+    // of executing; nil (or Deferred=False) means vanilla immediate writes
+    FWorkQueue: IdOpfWorkQueue;
+    // The statement failure the deferred executors recorded instead of
+    // raising it (nil when clean): the queue reads it back after every
+    // executed statement (TakeFailure) and the session raises it from
+    // its own frame
+    FFailureClass: TClass;
+    FFailureMsg: string;
+    // True once the statement of the running Write* call executed. The
+    // write events raise too (OnUpdating before the statement,
+    // OnUpdated after it): a failure before the statement leaves
+    // nothing written and the operation can run again, a failure after
+    // it means the row is in (or gone) and the operation is done - the
+    // queue decides by this flag
+    FWriteApplied: Boolean;
+    // The published values of the entity as the statement of the running
+    // Write* call wrote them (dSnapshotValues, taken right after the
+    // statement - before OnUpdated): what a handler changes after that
+    // was not written, the queue's dirty check measures against this
+    FWritten: string;
+    // The transaction the statement of the running Write* call ran in
+    // (FConnection.TransactionsEnded, read right after the statement -
+    // before OnUpdated, like FWritten): the identity map journals an
+    // eviction under it and the work queue its statement
+    FStatementEpoch: Integer;
     // cached write statements: SQL of a stable table configuration does not
     // change between calls, so Add/Modify/Remove reuse it instead of
     // rebuilding it (and a builder instance) on every call
@@ -428,6 +598,16 @@ type
     FDeleteIgnoreProps: Boolean;
     FDeleteQuote: string;
     FDeleteVersion: Integer;
+    // The immediate write bodies (extracted from Add/Modify/Remove so the
+    // deferred diversion keeps the public methods thin): the deferred
+    // Flush reaches them through the Execute* methods the queue entries
+    // store as method pointers
+    procedure WriteInsert(AEntity: T3;
+      const AIgnorePrimaryKeys: Boolean);
+    procedure WriteUpdate(AEntity: T3;
+      const AIgnorePrimaryKeys: Boolean);
+    procedure WriteDelete(AEntity: T3;
+      const AIgnoreProperties: Boolean);
     function GetNulls: Boolean;
     function GetUseUtf8: Boolean;
     procedure SetNulls(const AValue: Boolean);
@@ -435,6 +615,17 @@ type
     procedure SetTable(AValue: TTable);
     procedure InvalidateSqlCache;
     procedure CheckBuilderTableName;
+    // The identity-map maintenance of the single-entity and write paths,
+    // no-ops while FIdentityMap is nil: after a single-entity fill the
+    // tracked instance of the row is kept in sync (refilled from the same
+    // row) or a twin filled from it is tracked - the passed entity stays
+    // the caller's; the identity is taken from the result row (a custom
+    // SQL that projects no primary keys syncs nothing); after Add the
+    // inserted row is tracked as a stub twin (the first load refills it);
+    // after Remove the lookup entry goes
+    procedure IdentitySyncFilled(AEntity: T3);
+    procedure IdentityTrackAdded(AEntity: T3);
+    procedure IdentityEvictRemoved(AEntity: T3);
     // Builds FConnection/FQuery/FTable for both constructors: the query is
     // owned by this OPF (T2.Create(Self, AConnection)), so the whole
     // statement machinery dies with the OPF no matter who owns the OPF
@@ -447,6 +638,16 @@ type
     // per row. nil outside row loops. Protected so relation loaders in
     // dOpfRelations can publish their own mappings to the same hook.
     FResolvedFields: TdFieldProps;
+    // The framed identity key of AEntity by the table's primary keys
+    // (GetKeyPropValue per component, dFrameKeyComponent framing), ''
+    // while no map is set or when a key component is empty (the entity
+    // has no identity). Protected so the relation loaders share it for
+    // their owner entities
+    function EntityKeyOf(AEntity: T3): string;
+    // The framed identity key of the current result-set row by the
+    // table's primary keys, '' while no map is set or when a key column
+    // is missing from the result set or NULL (the row has no identity)
+    function CurrentRowKey: string;
     function CreateTable: TTable; virtual;
     procedure FreeTable; virtual;
     procedure CheckEntity(AEntity: T3); virtual;
@@ -508,6 +709,29 @@ type
       const AIgnorePrimaryKeys: Boolean = True); virtual;
     procedure Remove(AEntity: T3;
       const AIgnoreProperties: Boolean = True); virtual;
+    // The IdOpfWorkTarget executor bodies: the unit of work's queued
+    // entries call these through their TdWorkExec method pointers to run
+    // the deferred statements through this OPF (the flag carries the
+    // Add/Modify/Remove argument captured at enqueue time). They bypass
+    // the deferred diversion (they ARE the deferred execution)
+    procedure ExecuteInsert(AEntity: TObject; AIgnorePK: Boolean);
+    procedure ExecuteUpdate(AEntity: TObject; AIgnorePK: Boolean);
+    procedure ExecuteDelete(AEntity: TObject; AIgnoreProps: Boolean);
+    // The IdOpfWorkTarget factory: this OPF's write executors as the
+    // method pointers a queued entry stores
+    function InsertExecutor: TdWorkExec;
+    function UpdateExecutor: TdWorkExec;
+    function DeleteExecutor: TdWorkExec;
+    // The IdOpfWorkTarget failure report: the failure the last executor
+    // call recorded, taken (nil, '' when it ran clean), with AApplied
+    // telling whether its statement had already run (see the interface)
+    function TakeFailure(out AMsg: string; out AApplied: Boolean): TClass;
+    // The IdOpfWorkTarget baseline report: the published values as the
+    // last executor's statement wrote them (see the interface)
+    function WrittenSnapshot: string;
+    // The IdOpfWorkTarget stamp: the transaction the last executor's
+    // statement ran in (see the interface)
+    function StatementEpoch: Integer;
     procedure Empty; virtual;
     procedure Commit; virtual;
     procedure Rollback; virtual;
@@ -515,6 +739,19 @@ type
     procedure Discard; virtual;
     property Connection: T1 read FConnection;
     property Query: T2 read FQuery;
+    // The identity map of the session this OPF belongs to (nil for OPFs
+    // outside a session): when set, loads resolve rows to the tracked
+    // instances (one instance per row per session), Add registers the
+    // inserted row and Remove evicts it. The lists the OPF fills stop
+    // owning their items - the session owns every tracked instance until
+    // it dies. Written only by the session OPF constructors
+    property IdentityMap: IdOpfIdentityMap read FIdentityMap write FIdentityMap;
+    // The deferred-write queue of the session this OPF belongs to (nil
+    // for OPFs outside a session): while it reports Deferred, Add /
+    // Modify / Remove enqueue their work (Flush executes it through this
+    // OPF) instead of running SQL immediately. Written only by the
+    // session OPF constructors, next to IdentityMap
+    property WorkQueue: IdOpfWorkQueue read FWorkQueue write FWorkQueue;
     property Table: TTable read FTable write SetTable;
     // deprecated since 3.3: sentinel-NULL mapping, replaced by the
     // nullable wrappers (dNullable); kept until 4.0
@@ -869,6 +1106,7 @@ begin
   CheckLoggerClass;
   FBroker := T1.Create;
   FLogger := T2.Create('');
+  FTransactionStateKnown := True;
 end;
 
 destructor TdGConnection.Destroy;
@@ -1047,6 +1285,10 @@ begin
       end;
     end;
   end;
+  // the transaction stands from here, started or adopted: the
+  // connection sees it, so its end counts even without a statement
+  // in between
+  NoteTransactionState;
   FExplicitTransaction := True;
 end;
 
@@ -1063,6 +1305,10 @@ begin
       raise;
     end;
   end;
+  // the transaction is over: noted at once, so the next one counts as
+  // another one even when a statement that bypasses the queries
+  // starts it
+  NoteTransactionState;
   FExplicitTransaction := False;
 end;
 
@@ -1101,6 +1347,8 @@ begin
       raise;
     end;
   end;
+  // the transaction is over: noted at once, see Commit
+  NoteTransactionState;
   FExplicitTransaction := False;
 end;
 
@@ -1122,7 +1370,35 @@ end;
 function TdGConnection.InTransaction: Boolean;
 begin
   CheckBroker;
+  // this one is asked for, not just looked at (NoteTransactionState): a
+  // broker without InTransaction answers with the error it always did
   Result := FBroker.InTransaction;
+  // a transaction that was active at the previous look ended since
+  if FTransactionSeen and not Result then
+    Inc(FTransactionsEnded);
+  FTransactionSeen := Result;
+end;
+
+procedure TdGConnection.NoteTransactionState;
+begin
+  // the look is passive: InTransaction is the broker's to implement
+  // like every broker method, and a broker used for its statements
+  // alone may leave it out - that must not be what makes a statement
+  // fail. Nothing is known about the transaction for it then, and
+  // nothing is counted: asked once, never again
+  if not FTransactionStateKnown then
+    Exit;
+  try
+    InTransaction;
+  except
+    on EdNotImplemented do
+      FTransactionStateKnown := False;
+  end;
+end;
+
+function TdGConnection.TransactionsEnded: Integer;
+begin
+  Result := FTransactionsEnded;
 end;
 
 function TdGConnection.GetExplicitTransaction: Boolean;
@@ -1592,8 +1868,18 @@ begin
     raise EdQuery.Create('Connection not assigned.');
 end;
 
+procedure TdGQuery.NoteTransactionState;
+begin
+  if Connection <> nil then
+    Connection.NoteTransactionState;
+end;
+
 procedure TdGQuery.CheckExplicitTransaction(const AMethod: string);
 begin
+  // before the statement: the connection sees whether the transaction
+  // it saw active ended meanwhile, and counts that end before this
+  // statement opens the next one
+  NoteTransactionState;
   // a query without an owner has no strict mode to enforce
   if (Connection = nil) or not Connection.StrictTransactions or
     Connection.ExplicitTransaction then
@@ -1613,6 +1899,8 @@ var
   S, V: string;
   Depth, I: Integer;
 begin
+  // before the statement: see CheckExplicitTransaction
+  NoteTransactionState;
   if (Connection = nil) or not Connection.StrictTransactions or
     Connection.ExplicitTransaction then
     Exit;
@@ -1673,6 +1961,7 @@ end;
 function TdGQuery.CheckTransaction(const AMethod: string;
   ARequireExplicit: Boolean): Boolean;
 begin
+  // the look before the transaction call: InTransaction takes note
   if Connection.InTransaction then
   begin
     // A read leaves the implicit transaction active; in strict mode the
@@ -1782,6 +2071,9 @@ begin
   if AValue then
     CheckReadonlyStatement('Query.Active');
   FBroker.Active := AValue;
+  // opening ran a statement: the connection sees the transaction stand
+  if AValue then
+    NoteTransactionState;
 end;
 
 procedure TdGQuery.SetDataSource(AValue: TDataSource);
@@ -1857,6 +2149,7 @@ begin
       raise;
     end;
   end;
+  NoteTransactionState; // the call may have ended the transaction
 end;
 
 procedure TdGQuery.ApplyRetaining;
@@ -1893,6 +2186,7 @@ begin
       raise;
     end;
   end;
+  NoteTransactionState; // the call may have ended the transaction
 end;
 
 procedure TdGQuery.UndoRetaining;
@@ -1929,6 +2223,7 @@ begin
       raise;
     end;
   end;
+  NoteTransactionState; // the call may have ended the transaction
 end;
 
 procedure TdGQuery.Rollback;
@@ -1947,6 +2242,7 @@ begin
       raise;
     end;
   end;
+  NoteTransactionState; // the call may have ended the transaction
 end;
 
 procedure TdGQuery.Append;
@@ -2000,6 +2296,9 @@ begin
       raise;
     end;
   end;
+  // the statement may have opened a transaction: the connection sees
+  // it stand
+  NoteTransactionState;
 end;
 
 procedure TdGQuery.Close;
@@ -2071,6 +2370,9 @@ begin
       raise;
     end;
   end;
+  // the statement may have opened a transaction: the connection sees
+  // it stand
+  NoteTransactionState;
 end;
 
 function TdGQuery.RowsAffected: Int64;
@@ -2225,6 +2527,11 @@ end;
 
 destructor TdGOpf.Destroy;
 begin
+  // a session OPF freed before Flush takes its queued work with it: the
+  // entries call this OPF's own write methods and must not outlive it
+  // (the entity instances themselves stay with the session)
+  if FWorkQueue <> nil then
+    FWorkQueue.DropEntriesOf(Self);
   FQuery.Free;
   FreeTable;
   inherited Destroy;
@@ -2302,6 +2609,112 @@ begin
   GetConditions(Result, AIgnoreProperties);
 end;
 
+function TdGOpf.EntityKeyOf(AEntity: T3): string;
+var
+  I: Integer;
+  Part: string;
+begin
+  Result := '';
+  if FIdentityMap = nil then
+    Exit;
+  for I := 0 to FTable.PrimaryKeys.Count - 1 do
+  begin
+    // a key property the entity does not carry (missing, or a nullable
+    // one that is not set) means the entity has no identity. A present
+    // empty string is a value like any other: it is what the row-based
+    // CurrentRowKey identifies the row by, so Add and Remove have to
+    // track and evict the row under the same key
+    if not dKeyPropValue(AEntity, FTable.PrimaryKeys[I], Part) then
+      Exit('');
+    Result := Result + dFrameKeyComponent(Part);
+  end;
+end;
+
+function TdGOpf.CurrentRowKey: string;
+var
+  I: Integer;
+  Field: TField;
+begin
+  Result := '';
+  if FIdentityMap = nil then
+    Exit;
+  for I := 0 to FTable.PrimaryKeys.Count - 1 do
+  begin
+    Field := FQuery.Fields.FindField(FTable.PrimaryKeys[I]);
+    // a missing or NULL key column means the row has no identity (a raw
+    // SQL Search may not even project the primary keys)
+    if (Field = nil) or Field.IsNull then
+      Exit('');
+    Result := Result + dFrameKeyComponent(Field.AsString);
+  end;
+end;
+
+procedure TdGOpf.IdentitySyncFilled(AEntity: T3);
+var
+  Key: string;
+  Tracked: TObject;
+begin
+  // the identity comes from the RESULT ROW, not from the entity: a
+  // caller-supplied SQL may not project the primary keys at all, and
+  // then the entity keeps its stale key - syncing by it would refill
+  // the tracked instance of a different row with these values. A row
+  // without its keys is unidentified, like in PopulateEntities
+  Key := CurrentRowKey;
+  if Key = '' then
+    Exit;
+  Tracked := FIdentityMap.FindInstance(T3, Key);
+  if Tracked <> nil then
+    // row wins state: the tracked instance is refilled from the same row
+    // the caller's object was just filled from
+    GetFields(Tracked)
+  else
+  begin
+    // first sight of the row: track a twin filled from it (the cursor is
+    // still on the row), the passed entity stays the caller's own object
+    Tracked := T3.Create;
+    try
+      GetFields(Tracked);
+    except
+      Tracked.Free;
+      raise;
+    end;
+    FIdentityMap.TrackInstance(T3, Key, Tracked);
+  end;
+end;
+
+procedure TdGOpf.IdentityTrackAdded(AEntity: T3);
+var
+  Key: string;
+  Twin: T3;
+begin
+  Key := EntityKeyOf(AEntity);
+  if Key = '' then
+    Exit;
+  if FIdentityMap.FindInstance(T3, Key) <> nil then
+    Exit; // the row is already tracked (SaveWithRelations can re-add)
+  // a stub is enough: the session owns it and the first load refills it
+  // from its row (row wins state)
+  Twin := T3.Create;
+  try
+    FIdentityMap.TrackInstance(T3, Key, Twin);
+  except
+    Twin.Free;
+    raise;
+  end;
+end;
+
+procedure TdGOpf.IdentityEvictRemoved(AEntity: T3);
+var
+  Key: string;
+begin
+  Key := EntityKeyOf(AEntity);
+  if Key <> '' then
+    // only the lookup entry goes; the instance itself stays in the map's
+    // storage until the session dies, so references taken before keep
+    // pointing at a live object
+    FIdentityMap.EvictInstance(T3, Key, FStatementEpoch);
+end;
+
 procedure TdGOpf.CheckEntity(AEntity: T3);
 begin
   if not Assigned(AEntity) then
@@ -2346,7 +2759,10 @@ begin
   FQuery.Open;
   Result := FQuery.Count > 0;
   if Result and AFillingObjectFilter then
+  begin
     GetFields(AEntity);
+    IdentitySyncFilled(AEntity);
+  end;
 end;
 
 function TdGOpf.InternalCriteriaFind(AEntity: T3; AEntities: TEntities;
@@ -2382,7 +2798,10 @@ begin
   if Result then
   begin
     if Assigned(AEntity) and AFillingObjectFilter then
+    begin
       GetFields(AEntity);
+      IdentitySyncFilled(AEntity);
+    end;
     if Assigned(AEntities) then
       PopulateEntities(AEntities);
   end;
@@ -2391,7 +2810,9 @@ end;
 procedure TdGOpf.PopulateEntities(AEntities: TEntities);
 var
   E: T3;
+  Key: string;
   RP, Saved: TdFieldProps;
+  Tracked: TObject;
 begin
   // the field list is stable for the whole result set: resolve it against
   // the entity class once, then let the virtual GetFields fill every row
@@ -2400,12 +2821,41 @@ begin
   RP := dUtils.dResolveFields(T3, FQuery.Fields);
   Saved := FResolvedFields;
   FResolvedFields := RP;
+  // a session OPF hands out instances the session owns: the list must not
+  // free them with itself, the identity map's storage does
+  if FIdentityMap <> nil then
+    AEntities.FreeObjects := False;
   try
     FQuery.First;
     while not FQuery.EOF do
     begin
-      E := T3.Create;
-      GetFields(E);
+      Key := CurrentRowKey;
+      Tracked := nil;
+      if Key <> '' then
+        Tracked := FIdentityMap.FindInstance(T3, Key);
+      if Tracked <> nil then
+      begin
+        // row wins state: the tracked instance comes back and is refilled
+        // from the row - one instance per row is the identity map's
+        // promise, the state stays as fresh as the last query brought it
+        E := T3(Tracked);
+        GetFields(E);
+      end
+      else
+      begin
+        E := T3.Create;
+        GetFields(E);
+        if FIdentityMap <> nil then
+        begin
+          if Key <> '' then
+            FIdentityMap.TrackInstance(T3, Key, E)
+          else
+            // a row without identity (a NULL or missing key column) still
+            // needs an owner: tracked without a lookup entry, it lives in
+            // the map's storage like it would have lived in an owning list
+            FIdentityMap.TrackUnidentified(E);
+        end;
+      end;
       AEntities.Add(E);
       FQuery.Next;
     end;
@@ -2518,7 +2968,10 @@ begin
   if Result then
   begin
     if AFillingObjectFilter then
+    begin
       GetFields(AEntity);
+      IdentitySyncFilled(AEntity);
+    end;
     PopulateEntities(AEntities);
   end;
 end;
@@ -2546,9 +2999,54 @@ begin
 end;
 
 procedure TdGOpf.Add(AEntity: T3; const AIgnorePrimaryKeys: Boolean);
+begin
+  CheckEntity(AEntity);
+  // a deferred session queues the work instead of running SQL: the
+  // statement executes at Flush through this OPF (the update events and
+  // the identity-map maintenance fire then, when the write really happens)
+  if (FWorkQueue <> nil) and FWorkQueue.GetDeferred then
+  begin
+    FWorkQueue.EnqueueInsert(AEntity, T3, AIgnorePrimaryKeys,
+      @ExecuteInsert, Self);
+    Exit;
+  end;
+  WriteInsert(AEntity, AIgnorePrimaryKeys);
+end;
+
+procedure TdGOpf.Modify(AEntity: T3; const AIgnorePrimaryKeys: Boolean);
+begin
+  CheckEntity(AEntity);
+  // deferred: see Add - the UPDATE runs at Flush, dirty-checked there
+  if (FWorkQueue <> nil) and FWorkQueue.GetDeferred then
+  begin
+    FWorkQueue.EnqueueUpdate(AEntity, T3, AIgnorePrimaryKeys,
+      @ExecuteUpdate, Self);
+    Exit;
+  end;
+  WriteUpdate(AEntity, AIgnorePrimaryKeys);
+end;
+
+procedure TdGOpf.Remove(AEntity: T3; const AIgnoreProperties: Boolean);
+begin
+  CheckEntity(AEntity);
+  // deferred: see Add - the DELETE runs at Flush, never dirty-checked
+  if (FWorkQueue <> nil) and FWorkQueue.GetDeferred then
+  begin
+    FWorkQueue.EnqueueDelete(AEntity, T3, AIgnoreProperties,
+      @ExecuteDelete, Self);
+    Exit;
+  end;
+  WriteDelete(AEntity, AIgnoreProperties);
+end;
+
+procedure TdGOpf.WriteInsert(AEntity: T3;
+  const AIgnorePrimaryKeys: Boolean);
 var
   FS, PS: string;
   NewId: Int64;
+  // whether the key of the new row is known: the identity map can only
+  // track the row under it
+  KeyKnown: Boolean;
 begin
   CheckEntity(AEntity);
   FUpdateKind := ukAdd;
@@ -2573,19 +3071,45 @@ begin
   SetSql(FInsertSql);
   SetParams(AEntity);
   FQuery.Execute;
-  // The row is in: when the insert omitted the primary key, read the
-  // DB-generated key back into the entity. 0 means the broker cannot
-  // report it (unsupported driver or custom broker) - value untouched.
+  // the transaction the statement ran in, noted before anything a
+  // handler does can end it
+  FStatementEpoch := FConnection.TransactionsEnded;
+  // the statement ran: whatever fails below (the key read-back, the
+  // OnUpdated event, the identity maintenance) leaves the row written
+  FWriteApplied := True;
+  // The row is in. Its key is known when the INSERT carried it. When
+  // the insert omitted the primary key, the DB-generated key is read
+  // back into the entity; 0 means the broker cannot report it
+  // (unsupported driver or custom broker) - the value stays untouched,
+  // and so the key of the row stays unknown here. The read-back is that
+  // of the FIRST key column only: with a composite key the other columns
+  // were omitted just the same, and what the database put there is not
+  // in the entity - the complete key is unknown then as well
+  KeyKnown := not AIgnorePrimaryKeys;
   if AIgnorePrimaryKeys and (FTable.PrimaryKeys.Count > 0) then
   begin
     NewId := FQuery.GetLastInsertId;
+    KeyKnown := (NewId <> 0) and (FTable.PrimaryKeys.Count = 1);
     if NewId <> 0 then
       SetKeyPropValue(AEntity, FTable.PrimaryKeys[0], NewId);
   end;
+  // the values as the statement wrote them (the generated key included):
+  // whatever an OnUpdated handler changes below is not in the row yet
+  FWritten := dSnapshotValues(AEntity);
+  // The row is in: track it (as a stub twin - the first load refills
+  // it), so the session keeps one instance per row - under its key, so
+  // only when that is known. A stub under a stale key (the unset 0, as
+  // a rule) is never found by a load of the row, and a row that really
+  // carries that key would resolve to it. Before the event, not after
+  // it: a raising OnUpdated handler must not leave the session's
+  // bookkeeping half done
+  if KeyKnown then
+    IdentityTrackAdded(AEntity);
   DoUpdated(AEntity);
 end;
 
-procedure TdGOpf.Modify(AEntity: T3; const AIgnorePrimaryKeys: Boolean);
+procedure TdGOpf.WriteUpdate(AEntity: T3;
+  const AIgnorePrimaryKeys: Boolean);
 var
   FS, PS: string;
 begin
@@ -2611,10 +3135,15 @@ begin
   SetSql(FUpdateSql);
   SetParams(AEntity);
   FQuery.Execute;
+  FStatementEpoch := FConnection.TransactionsEnded; // see WriteInsert
+  FWriteApplied := True; // the statement ran, see WriteInsert
+  // the values as the statement wrote them - before OnUpdated
+  FWritten := dSnapshotValues(AEntity);
   DoUpdated(AEntity);
 end;
 
-procedure TdGOpf.Remove(AEntity: T3; const AIgnoreProperties: Boolean);
+procedure TdGOpf.WriteDelete(AEntity: T3;
+  const AIgnoreProperties: Boolean);
 var
   PS: string;
 begin
@@ -2639,7 +3168,130 @@ begin
   SetSql(FDeleteSql);
   SetParams(AEntity);
   FQuery.Execute;
+  FStatementEpoch := FConnection.TransactionsEnded; // see WriteInsert
+  FWriteApplied := True; // the statement ran, see WriteInsert
+  FWritten := ''; // a delete writes no values
+  // the row is gone: drop its lookup entry, so a later load creates a
+  // fresh instance instead of returning the deleted row's stale one (the
+  // instance itself stays in the session's storage until the session
+  // dies). Before the event, like the insert's bookkeeping
+  IdentityEvictRemoved(AEntity);
   DoUpdated(AEntity);
+end;
+
+procedure TdGOpf.ExecuteInsert(AEntity: TObject; AIgnorePK: Boolean);
+begin
+  // the unit of work's Flush: run the deferred statement through this
+  // OPF. The entity was captured under this OPF's class, so the cast is
+  // safe; nil is refused like any other write. A failure is recorded,
+  // not raised: the FPC 3.2.2 win64 unwinding cannot carry an exception
+  // across these frames upward (layout-dependent dispatch failure),
+  // so the queue reports the recorded failure instead and the session
+  // raises it from its own frame
+  FFailureClass := nil;
+  FFailureMsg := '';
+  FWriteApplied := False;
+  FWritten := '';
+  if AEntity = nil then
+  begin
+    FFailureClass := EdOpf;
+    FFailureMsg := 'ExecuteInsert: entity must not be nil.';
+    Exit;
+  end;
+  try
+    WriteInsert(T3(AEntity), AIgnorePK);
+  except
+    on E: Exception do
+    begin
+      FFailureClass := E.ClassType;
+      FFailureMsg := E.Message;
+    end;
+  end;
+end;
+
+procedure TdGOpf.ExecuteUpdate(AEntity: TObject; AIgnorePK: Boolean);
+begin
+  // deferred: see ExecuteInsert - failures are recorded, not raised
+  FFailureClass := nil;
+  FFailureMsg := '';
+  FWriteApplied := False;
+  FWritten := '';
+  if AEntity = nil then
+  begin
+    FFailureClass := EdOpf;
+    FFailureMsg := 'ExecuteUpdate: entity must not be nil.';
+    Exit;
+  end;
+  try
+    WriteUpdate(T3(AEntity), AIgnorePK);
+  except
+    on E: Exception do
+    begin
+      FFailureClass := E.ClassType;
+      FFailureMsg := E.Message;
+    end;
+  end;
+end;
+
+procedure TdGOpf.ExecuteDelete(AEntity: TObject; AIgnoreProps: Boolean);
+begin
+  // deferred: see ExecuteInsert - failures are recorded, not raised
+  FFailureClass := nil;
+  FFailureMsg := '';
+  FWriteApplied := False;
+  FWritten := '';
+  if AEntity = nil then
+  begin
+    FFailureClass := EdOpf;
+    FFailureMsg := 'ExecuteDelete: entity must not be nil.';
+    Exit;
+  end;
+  try
+    WriteDelete(T3(AEntity), AIgnoreProps);
+  except
+    on E: Exception do
+    begin
+      FFailureClass := E.ClassType;
+      FFailureMsg := E.Message;
+    end;
+  end;
+end;
+
+function TdGOpf.TakeFailure(out AMsg: string; out AApplied: Boolean): TClass;
+begin
+  Result := FFailureClass;
+  AMsg := FFailureMsg;
+  // the flag of the statement that just ran: True means the row was
+  // written (or removed) before the failure, so the queue closes the
+  // operation instead of keeping it for a retry
+  AApplied := FWriteApplied;
+  FFailureClass := nil;
+  FFailureMsg := '';
+end;
+
+function TdGOpf.WrittenSnapshot: string;
+begin
+  Result := FWritten;
+end;
+
+function TdGOpf.StatementEpoch: Integer;
+begin
+  Result := FStatementEpoch;
+end;
+
+function TdGOpf.InsertExecutor: TdWorkExec;
+begin
+  Result := @ExecuteInsert;
+end;
+
+function TdGOpf.UpdateExecutor: TdWorkExec;
+begin
+  Result := @ExecuteUpdate;
+end;
+
+function TdGOpf.DeleteExecutor: TdWorkExec;
+begin
+  Result := @ExecuteDelete;
 end;
 
 procedure TdGOpf.Commit;

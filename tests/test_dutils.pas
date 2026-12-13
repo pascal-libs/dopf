@@ -5,9 +5,20 @@ unit test_dutils;
 interface
 
 uses
-  fpcunit, testregistry, dutils, DB;
+  fpcunit, testregistry, dutils, dNullable, DB, Classes;
 
 type
+  { TNullableNote - a published nullable string, the snapshot fixture }
+  TNullableNote = class(TPersistent)
+  private
+    FNote: TdNullableStr;
+    function GetNote: TdNullableStr;
+  public
+    destructor Destroy; override;
+  published
+    property Note: TdNullableStr read GetNote;
+  end;
+
   TTestDUtils = class(TTestCase)
   published
     procedure TestParameterizeSQLNilParams;
@@ -16,6 +27,7 @@ type
     procedure TestSetFieldsNilObject;
     procedure TestGetParamsNilObject;
     procedure TestSetParamsNilObject;
+    procedure TestSnapshotNullableStateDistinct;
   end;
 
 implementation
@@ -92,6 +104,49 @@ begin
     Fail('Expected exception');
   except
     on E: EdException do ;
+  end;
+end;
+
+function TNullableNote.GetNote: TdNullableStr;
+begin
+  // the getter creates the wrapper, like the mapping does
+  if FNote = nil then
+    FNote := TdNullableStr.Create;
+  Result := FNote;
+end;
+
+destructor TNullableNote.Destroy;
+begin
+  FNote.Free;
+  inherited Destroy;
+end;
+
+procedure TTestDUtils.TestSnapshotNullableStateDistinct;
+var
+  O: TNullableNote;
+  NullSnap: string;
+begin
+  // SQL NULL and a value that reads 'null' (or 'nil', 'unsupported')
+  // are different column states: the dirty check must not see them as
+  // equal, whatever text the payload carries
+  O := TNullableNote.Create;
+  try
+    NullSnap := dSnapshotValues(O); // HasValue=False
+    O.Note.Value := 'null';
+    AssertTrue('a NULL and the text null must differ',
+      dSnapshotValues(O) <> NullSnap);
+    O.Note.Clear;
+    NullSnap := dSnapshotValues(O);
+    O.Note.Value := 'nil';
+    AssertTrue('a NULL and the text nil must differ',
+      dSnapshotValues(O) <> NullSnap);
+    O.Note.Clear;
+    NullSnap := dSnapshotValues(O);
+    O.Note.Value := 'unsupported';
+    AssertTrue('a NULL and the text unsupported must differ',
+      dSnapshotValues(O) <> NullSnap);
+  finally
+    O.Free;
   end;
 end;
 

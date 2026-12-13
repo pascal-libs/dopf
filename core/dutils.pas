@@ -61,8 +61,26 @@ procedure dSetParams(APropList: PPropList; const APropCount: Integer;
 procedure dSetParams(AObject: TObject; AParams: TParams;
   const ANulls: Boolean = False; const AUseUtf8: Boolean = False); overload;
 function GetKeyPropValue(AObject: TObject; const APropName: string): string;
+// The key property's value as text; False when AObject has no such key -
+// the property is missing or of a kind a key cannot have, or a nullable
+// wrapper that is not set. A present empty string is a value:
+// GetKeyPropValue answers '' for both and cannot tell them apart
+function dKeyPropValue(AObject: TObject; const APropName: string;
+  out AValue: string): Boolean;
 procedure SetKeyPropValue(AObject: TObject; const APropName: string;
   const AValue: Int64);
+// Frames one identity-map key component: length-prefixed, so a composite
+// key ('a', 'b') stays distinct from the single key 'a:b' that contains
+// the delimiter (the encoding LoadWith has always used for its row keys)
+function dFrameKeyComponent(const AValue: string): string;
+// Serializes the published property values of AObject into one comparable
+// string: a framed (dFrameKeyComponent) name+value component per value
+// property, nullable wrappers as their HasValue/Value state (a nil
+// wrapper or HasValue=False serializes as no value). Non-value kinds
+// (plain class references, methods) are skipped. The unit of work's
+// dirty check compares two snapshots of one entity - values only, so a
+// refill from an identical row never looks like a change
+function dSnapshotValues(AObject: TObject): string;
 
 implementation
 
@@ -314,15 +332,18 @@ begin
   end;
 end;
 
-function GetKeyPropValue(AObject: TObject; const APropName: string): string;
+function dKeyPropValue(AObject: TObject; const APropName: string;
+  out AValue: string): Boolean;
 var
   PropInfo: PPropInfo;
   W: TObject;
   VI: PPropInfo;
 begin
+  AValue := EmptyStr;
+  // a property AObject does not have is no key
   PropInfo := GetPropInfo(AObject, APropName);
   if PropInfo = nil then
-    Exit(EmptyStr);
+    Exit(False);
 
   // a nullable wrapper key: unwrap the published Value; an unset wrapper
   // is no key, so the relation loaders skip the owner like with an empty
@@ -331,34 +352,43 @@ begin
   begin
     W := GetNullableWrapper(AObject, PropInfo);
     if not Assigned(W) then
-      Exit(EmptyStr);
+      Exit(False);
     if GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0 then
-      Exit(EmptyStr);
+      Exit(False);
     VI := GetPropInfo(W, 'Value');
     if not Assigned(VI) then
-      Exit(EmptyStr);
+      Exit(False);
     case VI^.PropType^.Kind of
       tkInteger, tkInt64, tkQWord:
-        Result := IntToStr(GetInt64Prop(W, VI));
+        AValue := IntToStr(GetInt64Prop(W, VI));
       tkString, tkLString, tkAString, tkWString, tkUString:
-        Result := GetStrProp(W, VI);
+        AValue := GetStrProp(W, VI);
     else
-      Result := EmptyStr;
+      Exit(False);
     end;
-    Exit;
+    Exit(True);
   end;
 
   case PropInfo^.PropType^.Kind of
     tkInteger, tkInt64, tkQWord:
-      Result := IntToStr(GetInt64Prop(AObject, PropInfo));
+      AValue := IntToStr(GetInt64Prop(AObject, PropInfo));
     // tkAString is what published AnsiString ({$H+} string) properties
     // report in objfpc mode; without it string keys came back empty
     tkString, tkLString, tkAString, tkWString, tkUString:
-      Result := GetStrProp(AObject, PropInfo);
-    else
-      // fallback for any cases
-      Result := EmptyStr;
+      AValue := GetStrProp(AObject, PropInfo);
+  else
+    // a kind a key cannot have
+    Exit(False);
   end;
+  Result := True;
+end;
+
+function GetKeyPropValue(AObject: TObject; const APropName: string): string;
+begin
+  // '' for no key and for a present empty string alike: the relation
+  // loaders and the conditions take both as "no key"
+  if not dKeyPropValue(AObject, APropName, Result) then
+    Result := EmptyStr;
 end;
 
 procedure SetKeyPropValue(AObject: TObject; const APropName: string;
@@ -394,6 +424,102 @@ begin
   case PropInfo^.PropType^.Kind of
     tkInteger, tkInt64, tkQWord:
       SetInt64Prop(AObject, PropInfo, AValue);
+  end;
+end;
+
+function dFrameKeyComponent(const AValue: string): string;
+begin
+  Result := IntToStr(Length(AValue)) + ':' + AValue;
+end;
+
+function dSnapshotValues(AObject: TObject): string;
+var
+  C, I: Integer;
+  PL: PPropList = nil;
+  PI: PPropInfo;
+  W: TObject;
+  VI: PPropInfo;
+
+  // one framed name+value component; FloatToStr is locale-dependent but
+  // both snapshots of one comparison serialize in the same process with
+  // the same settings, so the strings compare deterministically
+  procedure AddComponent(const AName, AValue: string);
+  begin
+    Result := Result + dFrameKeyComponent(AName) +
+      dFrameKeyComponent(AValue);
+  end;
+
+begin
+  if not Assigned(AObject) then
+    raise EdException.Create('AObject must not be nil.');
+  Result := '';
+  C := GetPropList(PTypeInfo(AObject.ClassInfo), PL);
+  if not Assigned(PL) then
+    Exit;
+  try
+    for I := 0 to Pred(C) do
+    begin
+      PI := PL^[I];
+      case PI^.PropType^.Kind of
+        tkAString:
+          AddComponent(PI^.Name, GetStrProp(AObject, PI));
+        tkChar:
+          AddComponent(PI^.Name, IntToStr(GetOrdProp(AObject, PI)));
+        tkInteger, tkInt64, tkQWord:
+          AddComponent(PI^.Name, IntToStr(GetInt64Prop(AObject, PI)));
+        tkBool:
+          AddComponent(PI^.Name,
+            IntToStr(Ord(GetOrdProp(AObject, PI) <> 0)));
+        tkFloat:
+          AddComponent(PI^.Name, FloatToStr(GetFloatProp(AObject, PI)));
+        tkEnumeration:
+          AddComponent(PI^.Name, GetEnumProp(AObject, PI));
+        tkSet:
+          AddComponent(PI^.Name, GetSetProp(AObject, PI, False));
+        tkClass:
+          // a nullable wrapper serializes as its HasValue/Value state,
+          // every other class property carries no comparable value
+          if IsNullableProp(PI) then
+          begin
+            // the getter may create the wrapper, like the mapping does.
+            // State and payload must not collide: SQL NULL and a value
+            // that reads 'null' are different column states, so every
+            // present value travels with the 'v#' prefix while the bare
+            // words ('nil', 'null', 'unsupported') stay reserved for
+            // the wrapper state
+            W := GetObjectProp(AObject, PI);
+            if W = nil then
+              AddComponent(PI^.Name, 'nil')
+            else if GetOrdProp(W, GetPropInfo(W, 'HasValue')) = 0 then
+              AddComponent(PI^.Name, 'null')
+            else
+            begin
+              VI := GetPropInfo(W, 'Value');
+              if not NullableKindSupported(VI) then
+                AddComponent(PI^.Name, 'unsupported')
+              else
+                case VI^.PropType^.Kind of
+                  tkAString:
+                    AddComponent(PI^.Name, 'v#' + GetStrProp(W, VI));
+                  tkChar:
+                    AddComponent(PI^.Name,
+                      'v#' + IntToStr(GetOrdProp(W, VI)));
+                  tkInteger, tkInt64, tkQWord:
+                    AddComponent(PI^.Name,
+                      'v#' + IntToStr(GetInt64Prop(W, VI)));
+                  tkBool:
+                    AddComponent(PI^.Name,
+                      'v#' + IntToStr(Ord(GetOrdProp(W, VI) <> 0)));
+                  tkFloat:
+                    AddComponent(PI^.Name,
+                      'v#' + FloatToStr(GetFloatProp(W, VI)));
+                end;
+            end;
+          end;
+      end;
+    end;
+  finally
+    FreeMem(PL);
   end;
 end;
 

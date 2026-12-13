@@ -841,6 +841,12 @@ begin
   // unit of work ends. AddOpf raises EdOpf when the class already holds
   // one - one OPF per entity class per session
   inherited Create(nil, ASession.Connection, TdTableRegistry.GetTableName(T));
+  // the session's identity map tracks every row this OPF loads, adds or
+  // removes - one instance per row per session
+  IdentityMap := ASession.IdentityMap;
+  // the session's work queue takes the deferred Add/Modify/Remove calls
+  // while the session is in deferred mode
+  WorkQueue := ASession.WorkQueue;
   ASession.AddOpf(T, Self);
 end;
 
@@ -850,6 +856,12 @@ constructor TdGSQLdbRelationalSessionOpf.Create(ASession: TdSQLdbSession);
 begin
   ASession.RequireConnection;
   inherited Create(nil, ASession.Connection, TdTableRegistry.GetTableName(T));
+  // the session's identity map tracks every row this OPF loads, adds or
+  // removes - one instance per row per session
+  IdentityMap := ASession.IdentityMap;
+  // the session's work queue takes the deferred Add/Modify/Remove calls
+  // while the session is in deferred mode
+  WorkQueue := ASession.WorkQueue;
   ASession.AddOpf(T, Self);
 end;
 
