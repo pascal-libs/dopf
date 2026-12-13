@@ -19,6 +19,14 @@ type
     property Note: TdNullableStr read GetNote;
   end;
 
+  { TUtf8Row - a published string, the UseUtf8 fixture }
+  TUtf8Row = class(TPersistent)
+  private
+    FName: string;
+  published
+    property Name: string read FName write FName;
+  end;
+
   TTestDUtils = class(TTestCase)
   published
     procedure TestParameterizeSQLNilParams;
@@ -28,12 +36,14 @@ type
     procedure TestGetParamsNilObject;
     procedure TestSetParamsNilObject;
     procedure TestSnapshotNullableStateDistinct;
+    procedure TestUseUtf8StringFieldRoundTrip;
+        procedure TestUseUtf8StringParamRoundTrip;
   end;
 
 implementation
 
 uses
-  dClasses
+  dClasses, memds
   ;
 
 procedure TTestDUtils.TestParameterizeSQLNilParams;
@@ -147,6 +157,65 @@ begin
       dSnapshotValues(O) <> NullSnap);
   finally
     O.Free;
+  end;
+end;
+
+procedure TTestDUtils.TestUseUtf8StringFieldRoundTrip;
+var
+  A, B: TUtf8Row;
+  DS: TMemDataset;
+begin
+  // UseUtf8=True maps strings at the boundary: the write runs the
+  // property through UTF8Decode into the field, the read runs the field
+  // through UTF8Encode into the property - so a UTF-8 string property
+  // survives the round-trip whatever codepage the field layer uses
+  A := TUtf8Row.Create;
+  B := TUtf8Row.Create;
+  DS := TMemDataset.Create(nil);
+  try
+    DS.FieldDefs.Add('name', ftString, 100);
+    DS.Open;
+    DS.Append;
+    A.Name := #$D0#$96; // the Cyrillic Zhe as UTF-8 bytes
+    dSetFields(A, DS.Fields, True);
+    DS.Post;
+    DS.First;
+    dGetFields(B, DS.Fields, True);
+    // the property carries the UTF-8 encoding of the value; compare in
+    // UTF-16 - FPC's = between AnsiStrings of different codepage markers
+    // converts instead of comparing the equal bytes
+    AssertTrue('the UTF-8 value survives the field round-trip',
+      UTF8Decode(B.Name) = WideString(WideChar($0416)));
+  finally
+    DS.Free;
+    B.Free;
+    A.Free;
+  end;
+end;
+
+procedure TTestDUtils.TestUseUtf8StringParamRoundTrip;
+var
+  A, B: TUtf8Row;
+  Params: TParams;
+begin
+  // the same boundary conversion through the param path: the write
+  // decodes the property into the parameter, the read encodes the
+  // parameter back into the property
+  A := TUtf8Row.Create;
+  B := TUtf8Row.Create;
+  Params := TParams.Create(nil);
+  try
+    Params.CreateParam(ftString, 'name', ptInput);
+    A.Name := #$D0#$96; // the Cyrillic Zhe as UTF-8 bytes
+    dSetParams(A, Params, True);
+    dGetParams(B, Params, True);
+    // compare in UTF-16, see the field test
+    AssertTrue('the UTF-8 value survives the param round-trip',
+      UTF8Decode(B.Name) = WideString(WideChar($0416)));
+  finally
+    Params.Free;
+    B.Free;
+    A.Free;
   end;
 end;
 
