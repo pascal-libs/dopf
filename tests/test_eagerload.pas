@@ -251,6 +251,7 @@ type
     procedure TestOneToOneEager;
     procedure TestEagerToOneRefreshedOnTrackedParent;
     procedure TestEagerToOneGoneOnTrackedParent;
+    procedure TestSessionKeepsKeylessChildrenDistinct;
     procedure TestEagerMarksRelationsLoaded;
     procedure TestSelfReferentialHasMany;
     procedure TestStringKeysExact;
@@ -1023,6 +1024,49 @@ begin
     finally
       L2.Free;
       L1.Free;
+    end;
+  finally
+    Sess.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestSessionKeepsKeylessChildrenDistinct;
+var
+  Sess: TdSQLdbSession;
+  Opf: TEPersonSessionOpf;
+  Persons: TEPersonSessionOpf.TEntities;
+  Loose: TObjectList;
+begin
+  // codex review round 13: under a session a target that publishes no
+  // key stays unidentified - but the empty key LoadWith handed down was
+  // read as "not supplied", and a key was derived from the whole joined
+  // row instead: the PARENT's id (the child columns come back aliased).
+  // Every child of a parent resolved to the one tracked first, and each
+  // next row overwrote it
+  Exec('insert into epersons (id, name) values (1, ''alice'')');
+  Exec('insert into looses (id, ownerid, title) values (1, 1, ''a'')');
+  Exec('insert into looses (id, ownerid, title) values (2, 1, ''b'')');
+  TdTableRegistry.RegisterTable(TEagerPerson, 'epersons'); // see above
+  Sess := TdSQLdbSession.Create(FConnection);
+  try
+    Opf := TEPersonSessionOpf.Create(Sess);
+    Persons := TEPersonSessionOpf.TEntities.Create;
+    try
+      AssertTrue(Opf.LoadWith(Persons, ['Loose']));
+      AssertEquals(1, Persons.Count);
+      Loose := TObjectList(Persons[0].GetRelationValue('Loose'));
+      AssertEquals('both children load', 2, Loose.Count);
+      AssertTrue('distinct children are distinct instances',
+        Loose[0] <> Loose[1]);
+      AssertTrue('one child is "a": "' + TEagerLoose(Loose[0]).Title +
+        '" / "' + TEagerLoose(Loose[1]).Title + '"',
+        (TEagerLoose(Loose[0]).Title = 'a') or
+        (TEagerLoose(Loose[1]).Title = 'a'));
+      AssertTrue('one child is "b"',
+        (TEagerLoose(Loose[0]).Title = 'b') or
+        (TEagerLoose(Loose[1]).Title = 'b'));
+    finally
+      Persons.Free;
     end;
   finally
     Sess.Free;

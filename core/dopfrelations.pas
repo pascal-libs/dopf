@@ -245,11 +245,16 @@ type
     function RelatedRowKey(ATargetClass: TClass; AFields: TFields): string;
     // Resolves the current row to the tracked instance of ATargetClass
     // (refilled from the row - row wins state) or creates one and tracks
-    // it. AKey overrides the metadata key when the caller already framed
-    // one (LoadWith's child tuple). The instance is owned by the identity
-    // map when one is set, otherwise the caller keeps ownership
+    // it. With AKeyFramed the caller already resolved the row's identity
+    // from the columns that are the row's OWN (LoadWith: the child's,
+    // aliased in the joined result) and AKey is it, '' meaning the row
+    // has none. Without it the key is resolved from AFields here (the
+    // lazy and the batch loaders hand a field set of the child alone).
+    // The instance is owned by the identity map when one is set,
+    // otherwise the caller keeps ownership
     function RelatedRowInstance(ATargetClass: TClass; AFields: TFields;
-      AResolved: TdFieldProps; const AKey: string): TObject;
+      AResolved: TdFieldProps; const AKey: string;
+      const AKeyFramed: Boolean = False): TObject;
   public
     // Loading related data
     procedure LoadRelation(AEntity: T3; const ARelationName: string);
@@ -816,12 +821,19 @@ begin
 end;
 
 function TdGRelationalOpf.RelatedRowInstance(ATargetClass: TClass;
-  AFields: TFields; AResolved: TdFieldProps; const AKey: string): TObject;
+  AFields: TFields; AResolved: TdFieldProps; const AKey: string;
+  const AKeyFramed: Boolean): TObject;
 var
   Key: string;
   Tracked: TObject;
 begin
-  if AKey <> '' then
+  // a framed key is the row's identity as the caller read it from the
+  // columns that are the row's own - '' is "no identity" then, and
+  // nothing may be derived from AFields in its place: in LoadWith those
+  // are the whole joined result, where a key column looked up by name
+  // answers with the parent's (the child's come back aliased) - every
+  // child of a parent would resolve to one tracked instance
+  if AKeyFramed then
     Key := AKey
   else
     Key := RelatedRowKey(ATargetClass, AFields);
@@ -1847,9 +1859,13 @@ begin
                 end;
               end;
               // RelatedRowInstance dispatches the virtual constructor, see
-              // CreateTarget - a plain TClass.Create would skip it
+              // CreateTarget - a plain TClass.Create would skip it. The
+              // key above is the child's identity as framed here, an
+              // empty one included: the helper must not derive one from
+              // the joined field set, where the parent's key column
+              // would answer for the child's
               Child := RelatedRowInstance(Rels[R].TargetClass,
-                FQuery.Fields, ChildResolved[R], ChildKey);
+                FQuery.Fields, ChildResolved[R], ChildKey, True);
               TObjectList(Rel.GetRelationValue(Rels[R].PropertyName)).Add(Child);
             end
             else
