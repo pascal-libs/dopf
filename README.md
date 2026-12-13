@@ -547,10 +547,11 @@ The rules, in detail:
 - `Rollback` (and the session's death) clears the queue without writing.
   A rollback also brings the deleted rows back, and their identity-map
   entries with them — a later load still resolves to one instance per
-  row. The session's `Commit` retires those eviction records; eviction
-  journaling covers `StartTransaction`/`Commit`/`Rollback` and the
-  implicit-transaction writes, not `RunInTransaction` (its commit and
-  rollback happen on the connection, under the session's feet).
+  row. The session's `Commit` retires those eviction records, and its
+  `RunInTransaction` follows the outcome of its scope the same way (a
+  scope that rolled back restores the rows it deleted). Committing or
+  rolling back through the connection directly leaves the records
+  alone.
 - Do not free an entity that is still queued: the entries reference the
   instances until `Flush`/`Rollback`/the end of the session.
 - Freeing a session OPF early drops its queued work with it — the queued

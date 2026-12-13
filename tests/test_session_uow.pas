@@ -74,6 +74,7 @@ type
     FQueries: TStringList; // every logged statement, in order
     FQueryCount: Integer;
     FCallbackCalls: Integer; // calls of RaiseOnce so far
+    FTracked: TPersonUowOpf.TEntities; // the loaded rows of the scope tests
     function PersonOpf: TPersonUowOpf;
     procedure CountQuery(const AType: TdLogType; const AMsg: string);
     // Counts every statement from here on and keeps its text (FQueries)
@@ -91,6 +92,11 @@ type
     // The OnUpdating/OnUpdated handler of the callback tests: raises
     // EUowCallback on its first call only, so a retry gets through
     procedure RaiseOnce(Sender: TObject);
+    // The RunInTransaction bodies of the eviction tests and their
+    // lookup in FTracked
+    procedure RemoveTrackedAndRaise;
+    procedure RemoveFirstTracked;
+    function FindTracked(const AName: string): TUowPerson;
   public
     procedure SetUp; override;
     procedure TearDown; override;
@@ -123,6 +129,8 @@ type
     procedure TestCallbackErrorAfterUpdateDoesNotReplay;
     procedure TestCallbackErrorAfterDeleteDoesNotReplay;
     procedure TestCallbackErrorBeforeInsertKeepsItQueued;
+    procedure TestRunInTransactionRestoresEvictedRow;
+    procedure TestRunInTransactionRetiresEvictionsOnCommit;
   end;
 
 implementation
@@ -281,6 +289,31 @@ begin
   Inc(FCallbackCalls);
   if FCallbackCalls = 1 then
     raise EUowCallback.Create('the write event handler refuses');
+end;
+
+procedure TTestSessionUow.RemoveTrackedAndRaise;
+begin
+  PersonOpf.Remove(FindTracked('Waldir'));
+  // the eviction happened inside the scope (an assertion failing here
+  // is not the scope's EUowCallback: the test reports an error)
+  AssertEquals('the delete evicted the row inside the scope', 0,
+    TrackedPersons);
+  raise EUowCallback.Create('abort the scope');
+end;
+
+procedure TTestSessionUow.RemoveFirstTracked;
+begin
+  PersonOpf.Remove(FindTracked('Waldir'));
+end;
+
+function TTestSessionUow.FindTracked(const AName: string): TUowPerson;
+var
+  I: Integer;
+begin
+  Result := nil;
+  for I := 0 to Pred(FTracked.Count) do
+    if FTracked[I].Name = AName then
+      Exit(FTracked[I]);
 end;
 
 procedure TTestSessionUow.TestDeferredAddWritesNothingUntilFlush;
@@ -1027,6 +1060,74 @@ begin
   FSess.Flush;
   AssertEquals('the retry ran the insert', 1, SqlCount('INSERT'));
   AssertPersonCount(1, 'the row is in the database');
+end;
+
+procedure TTestSessionUow.TestRunInTransactionRestoresEvictedRow;
+begin
+  // codex review round 7: a delete inside RunInTransaction whose body
+  // fails rolls back with its transaction - the evicted lookup entry
+  // must come back with the row, like after the session's Rollback
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Commit;
+  FTracked := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(FTracked));
+    AssertEquals('the row is tracked', 1, TrackedPersons);
+    try
+      FSess.RunInTransaction(@RemoveTrackedAndRaise);
+      Fail('the scope must re-raise the body''s error');
+    except
+      on E: EUowCallback do
+        ; // the scope rolled back and re-raised: checked below
+    end;
+    AssertEquals('the rollback restored the entry', 1, TrackedPersons);
+    AssertPersonCount(1, 'the row is back');
+  finally
+    FreeAndNil(FTracked);
+  end;
+end;
+
+procedure TTestSessionUow.TestRunInTransactionRetiresEvictionsOnCommit;
+var
+  L: TPersonUowOpf.TEntities;
+begin
+  // a scope with a transaction of its own commits it - its evictions
+  // are final, a later rollback restores only its own delete
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  PersonOpf.Entity.Name := 'Renat';
+  PersonOpf.Add;
+  FSess.Commit;
+  FTracked := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(FTracked));
+    AssertEquals('both rows are tracked', 2, TrackedPersons);
+    // close the SELECT's transaction: the scope runs one of its own
+    FSess.Commit;
+    AssertFalse(FSess.InTransaction);
+    FSess.RunInTransaction(@RemoveFirstTracked);
+    AssertFalse('the scope committed its transaction', FSess.InTransaction);
+    AssertEquals('the deleted row is not tracked anymore', 1,
+      TrackedPersons);
+    AssertPersonCount(1, 'one row is left');
+    FSess.StartTransaction;
+    PersonOpf.Remove(FindTracked('Renat'));
+    AssertEquals(0, TrackedPersons);
+    FSess.Rollback;
+    AssertEquals('the rolled-back delete is restored', 1, TrackedPersons);
+    L := TPersonUowOpf.TEntities.Create;
+    try
+      AssertTrue(PersonOpf.List(L));
+      AssertEquals('one row loads', 1, L.Count);
+      AssertTrue('the restored row resolves to its original instance',
+        L[0] = FindTracked('Renat'));
+    finally
+      L.Free;
+    end;
+  finally
+    FreeAndNil(FTracked);
+  end;
 end;
 
 initialization

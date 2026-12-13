@@ -72,9 +72,12 @@ type
     // The eviction journal of the surrounding transaction: the session's
     // Commit retires it (the deletes are permanent), the session's
     // Rollback re-tracks the evicted entries (the deleted rows come
-    // back with the rollback)
+    // back with the rollback). AFrom restores the entries journaled
+    // from that journal index on only: a scope that rolled back a
+    // transaction of its own must not touch what an earlier one left
+    function EvictionCount: Integer;
     procedure CommitEvictions;
-    procedure RollbackEvictions;
+    procedure RollbackEvictions(AFrom: Integer = 0);
     function TrackedCount(AClass: TClass): Integer;
   end;
 
@@ -314,6 +317,10 @@ type
     procedure Commit;
     procedure Rollback;
     function InTransaction: Boolean;
+    // The connection's scope (join an active transaction, otherwise run
+    // and commit one of its own; a failure rolls back) with the eviction
+    // journal following the outcome: rows deleted inside a scope that
+    // rolled back are tracked again
     procedure RunInTransaction(AProc: TdTransactionProc);
     // The deferred writes: an entity registered here is written at Flush,
     // not at call time. Track turns the dirty check on for it (a snapshot
@@ -482,23 +489,33 @@ begin
   end;
 end;
 
+function TdIdentityMap.EvictionCount: Integer;
+begin
+  Result := FEvicted.Count;
+end;
+
 procedure TdIdentityMap.CommitEvictions;
 begin
   // the deletes are permanent now: their evictions are final
   FEvicted.Clear;
 end;
 
-procedure TdIdentityMap.RollbackEvictions;
+procedure TdIdentityMap.RollbackEvictions(AFrom: Integer);
 var
   I: Integer;
 begin
-  for I := 0 to Pred(FEvicted.Count) do
+  if AFrom < 0 then
+    AFrom := 0;
+  for I := AFrom to Pred(FEvicted.Count) do
     // already-tracked entries are skipped: a reload between the eviction
     // and the rollback may have tracked a fresh instance for the row
     if FindInstance(FEvicted[I].EntityClass, FEvicted[I].Key) = nil then
       TrackInstance(FEvicted[I].EntityClass, FEvicted[I].Key,
         FEvicted[I].Instance);
-  FEvicted.Clear;
+  // what was journaled before AFrom belongs to an earlier transaction
+  // and waits for its own outcome
+  while FEvicted.Count > AFrom do
+    FEvicted.Delete(FEvicted.Count - 1);
 end;
 
 function TdIdentityMap.TrackedCount(AClass: TClass): Integer;
@@ -1100,9 +1117,40 @@ begin
 end;
 
 procedure TdGSession.RunInTransaction(AProc: TdTransactionProc);
+var
+  Joined: Boolean;
+  Mark: Integer;
 begin
   RequireConnection;
-  FConnection.RunInTransaction(AProc);
+  // the scope either joins an active transaction (its owner commits or
+  // rolls it back later - through this session, which reconciles the
+  // journal itself) or runs one of its own: success commits it, a
+  // failure rolls it back. The journal follows that outcome
+  Joined := FConnection.InTransaction;
+  Mark := FIdentityMap.EvictionCount;
+  try
+    FConnection.RunInTransaction(AProc);
+  except
+    on E: Exception do
+    begin
+      // the scope rolled its transaction back: the deleted rows come
+      // back, their lookup entries with them - all of them when it
+      // joined (the ambient transaction went as a whole), its own ones
+      // otherwise (what was journaled before belongs to someone else).
+      // A transaction still active means the rollback itself failed:
+      // the journal stays for the retry
+      if (AProc <> nil) and not FConnection.InTransaction then
+        if Joined then
+          FIdentityMap.RollbackEvictions
+        else
+          FIdentityMap.RollbackEvictions(Mark);
+      raise;
+    end;
+  end;
+  // the scope's own transaction committed: its evictions are final. A
+  // joined scope committed nothing - the owner's Commit decides
+  if not Joined then
+    FIdentityMap.CommitEvictions;
 end;
 
 end.
