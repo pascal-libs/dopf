@@ -2928,6 +2928,9 @@ procedure TdGOpf.WriteInsert(AEntity: T3;
 var
   FS, PS: string;
   NewId: Int64;
+  // whether the key of the new row is known: the identity map can only
+  // track the row under it
+  KeyKnown: Boolean;
 begin
   CheckEntity(AEntity);
   FUpdateKind := ukAdd;
@@ -2955,23 +2958,31 @@ begin
   // the statement ran: whatever fails below (the key read-back, the
   // OnUpdated event, the identity maintenance) leaves the row written
   FWriteApplied := True;
-  // The row is in: when the insert omitted the primary key, read the
-  // DB-generated key back into the entity. 0 means the broker cannot
-  // report it (unsupported driver or custom broker) - value untouched.
+  // The row is in. Its key is known when the INSERT carried it. When
+  // the insert omitted the primary key, the DB-generated key is read
+  // back into the entity; 0 means the broker cannot report it
+  // (unsupported driver or custom broker) - the value stays untouched,
+  // and so the key of the row stays unknown here
+  KeyKnown := not AIgnorePrimaryKeys;
   if AIgnorePrimaryKeys and (FTable.PrimaryKeys.Count > 0) then
   begin
     NewId := FQuery.GetLastInsertId;
-    if NewId <> 0 then
+    KeyKnown := NewId <> 0;
+    if KeyKnown then
       SetKeyPropValue(AEntity, FTable.PrimaryKeys[0], NewId);
   end;
   // the values as the statement wrote them (the generated key included):
   // whatever an OnUpdated handler changes below is not in the row yet
   FWritten := dSnapshotValues(AEntity);
-  // the row is in and its key is known: track it (as a stub twin - the
-  // first load refills it), so the session keeps one instance per row.
-  // Before the event, not after it: a raising OnUpdated handler must
-  // not leave the session's bookkeeping half done
-  IdentityTrackAdded(AEntity);
+  // The row is in: track it (as a stub twin - the first load refills
+  // it), so the session keeps one instance per row - under its key, so
+  // only when that is known. A stub under a stale key (the unset 0, as
+  // a rule) is never found by a load of the row, and a row that really
+  // carries that key would resolve to it. Before the event, not after
+  // it: a raising OnUpdated handler must not leave the session's
+  // bookkeeping half done
+  if KeyKnown then
+    IdentityTrackAdded(AEntity);
   DoUpdated(AEntity);
 end;
 

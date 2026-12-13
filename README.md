@@ -48,7 +48,9 @@ Call `Add(False)` to insert an explicitly chosen key — dOPF then leaves the
 entity's key untouched. Only integer keys (`Integer`/`Int64`) are filled
 automatically; string keys (UUIDs and the like) remain the caller's
 responsibility. When the broker cannot report a key (an unsupported driver
-or a custom broker), nothing is written either.
+or a custom broker), nothing is written either — and a session cannot
+track the row yet, its key being unknown: the first load creates the
+row's instance.
 
 Driver support (SQLdb broker, classified by `ConnectorType`):
 
@@ -462,7 +464,10 @@ session dies:
   frees the instances, the session does. Never free a session-tracked
   instance yourself, and do not keep references past the session;
 - `Add` tracks the inserted row right away (as a stub instance the first
-  load refills), so subsequent loads resolve to one instance;
+  load refills), so subsequent loads resolve to one instance — unless the
+  row's key is unknown (an insert that omitted the primary key, which the
+  broker cannot report): nothing is tracked then, and the first load
+  creates the row's instance;
 - `Remove` evicts the row's lookup entry — a later load creates a fresh
   instance, while the removed one stays alive until the session ends
   (references handed out before remain valid);

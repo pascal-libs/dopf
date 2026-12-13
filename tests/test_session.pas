@@ -40,6 +40,26 @@ type
   // a standalone (session-less) person OPF for the assertions
   TPlainPersonOpf = specialize TdGSQLdbEntityOpf<TSessionPerson>;
 
+  { TNoKeyBroker - the SQLdb query broker with the generated-key
+    read-back of a broker that cannot report it (an unsupported driver,
+    a custom broker): 0. The query forwards the read-back to its broker }
+  TNoKeyBroker = class(TdSQLdbQueryBroker)
+  public
+    function GetLastInsertId: Int64; override;
+  end;
+
+  TNoKeyQuery = class(specialize TdGQuery<TNoKeyBroker, TdSQLdbConnector>)
+  end;
+
+  { TNoKeyPersonOpf - the person's session OPF over TNoKeyQuery: what
+    TdGSQLdbSessionOpf sets up, built by hand - the session OPF classes
+    of the broker are fixed specializations }
+  TNoKeyPersonOpf = class(specialize TdGEntityOpf<TdSQLdbConnector, TNoKeyQuery,
+    TSessionPerson>)
+  public
+    constructor Create(ASession: TdSQLdbSession); reintroduce;
+  end;
+
   TTestSession = class(TTestCase)
   private
     FCon: TdSQLdbConnector;
@@ -77,6 +97,7 @@ type
     procedure TestFindListOverloadReturnsSameInstance;
     procedure TestSingleEntityFindKeepsOneTrackedInstance;
     procedure TestAddRegistersTrackedInstance;
+    procedure TestAddWithUnknownKeyDoesNotTrack;
     procedure TestRemoveEvictsTrackedInstance;
     procedure TestSessionListDoesNotOwnItsEntities;
     procedure TestPlainOpfStaysUntracked;
@@ -586,6 +607,48 @@ begin
   finally
     L.Free;
   end;
+end;
+
+{ TNoKeyBroker }
+
+function TNoKeyBroker.GetLastInsertId: Int64;
+begin
+  Result := 0;
+end;
+
+{ TNoKeyPersonOpf }
+
+constructor TNoKeyPersonOpf.Create(ASession: TdSQLdbSession);
+begin
+  ASession.RequireConnection;
+  inherited Create(nil, ASession.Connection, 'sessionperson');
+  IdentityMap := ASession.IdentityMap;
+  WorkQueue := ASession.WorkQueue;
+  ASession.AddOpf(TSessionPerson, Self);
+end;
+
+{ TTestSession }
+
+procedure TTestSession.TestAddWithUnknownKeyDoesNotTrack;
+var
+  Opf: TNoKeyPersonOpf;
+begin
+  // codex review round 11: the insert omitted the primary key and the
+  // broker cannot report the generated one. The entity keeps its stale
+  // key (0) - a stub tracked under it is never found by a load of the
+  // row, and a row that really carries that key would resolve to it
+  Opf := TNoKeyPersonOpf.Create(FSess);
+  Opf.Entity.Name := 'Waldir';
+  Opf.Add;
+  AssertPersonCount(1);
+  AssertEquals('no key was reported: the entity keeps its own', 0,
+    Opf.Entity.Id);
+  AssertEquals('a row of unknown key is not tracked', 0, TrackedPersons);
+  // a row whose key the insert carried is tracked as usual - even one
+  // that carries the key the other entity is left with
+  Opf.Entity.Name := 'Manual';
+  Opf.Add(False);
+  AssertEquals('the row with a known key is tracked', 1, TrackedPersons);
 end;
 
 procedure TTestSession.TestRemoveEvictsTrackedInstance;
