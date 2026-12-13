@@ -669,16 +669,6 @@ type
     procedure GetFields(AEntity: TObject); virtual;
     function Get(AEntity: T3;
       const AFillingObjectFilter: Boolean = True): Boolean; virtual;
-    // The string-condition Find is superseded by the typed criteria
-    // overloads (the values travel as bound parameters, ORDER BY and
-    // LIMIT/OFFSET come from the criteria object); raw SQL keeps its
-    // explicit Search entry point. Both removed in dOPF 4.0
-    function Find(AEntity: T3; const ACondition: string;
-      const AFillingObjectFilter: Boolean = True): Boolean; overload; virtual;
-      deprecated 'Use the typed criteria overload (pass a TdCriteria); raw SQL stays on Search. The string condition is removed in dOPF 4.0.';
-    function Find(AEntity: T3; AEntities: TEntities; const ACondition: string;
-      const AFillingObjectFilter: Boolean = True): Boolean; overload; virtual;
-      deprecated 'Use the typed criteria overload (pass a TdCriteria); raw SQL stays on Search. The string condition is removed in dOPF 4.0.';
     function Find(AEntity: T3; ACriteria: TdCriteria;
       const AFillingObjectFilter: Boolean = True): Boolean; overload; virtual;
     function Find(AEntity: T3; AEntities: TEntities;
@@ -763,12 +753,6 @@ type
       const ATableName: string); reintroduce; overload; override;
     destructor Destroy; override;
     function Get(const AFillingObjectFilter: Boolean = True): Boolean; overload;
-    function Find(const ACondition: string;
-      const AFillingObjectFilter: Boolean = True): Boolean; overload;
-      deprecated 'Use the typed criteria overload (pass a TdCriteria); raw SQL stays on Search. The string condition is removed in dOPF 4.0.';
-    function Find(AEntities: TEntities; const ACondition: string;
-      const AFillingObjectFilter: Boolean = True): Boolean; overload;
-      deprecated 'Use the typed criteria overload (pass a TdCriteria); raw SQL stays on Search. The string condition is removed in dOPF 4.0.';
     function Find(ACriteria: TdCriteria;
       const AFillingObjectFilter: Boolean = True): Boolean; overload;
     function Find(AEntities: TEntities; ACriteria: TdCriteria;
@@ -2860,23 +2844,6 @@ begin
   Result := InternalFind(AEntity, PS, AFillingObjectFilter);
 end;
 
-function TdGOpf.Find(AEntity: T3; const ACondition: string;
-  const AFillingObjectFilter: Boolean): Boolean;
-begin
-  CheckEntity(AEntity);
-  Result := InternalFind(AEntity, ACondition, AFillingObjectFilter);
-end;
-
-function TdGOpf.Find(AEntity: T3; AEntities: TEntities;
-  const ACondition: string; const AFillingObjectFilter: Boolean): Boolean;
-begin
-  CheckEntity(AEntity);
-  CheckEntities(AEntities);
-  Result := InternalFind(AEntity, ACondition, AFillingObjectFilter);
-  if Result then
-    PopulateEntities(AEntities);
-end;
-
 function TdGOpf.Find(AEntity: T3; ACriteria: TdCriteria;
   const AFillingObjectFilter: Boolean): Boolean;
 begin
@@ -3304,25 +3271,6 @@ end;
 function TdGEntityOpf.Get(const AFillingObjectFilter: Boolean): Boolean;
 begin
   Result := inherited Get(FEntity, AFillingObjectFilter);
-end;
-
-function TdGEntityOpf.Find(const ACondition: string;
-  const AFillingObjectFilter: Boolean): Boolean;
-begin
-  // the deprecated string path: InternalFind directly (inherited Find is
-  // marked deprecated and would warn on every package build)
-  CheckEntity(FEntity);
-  Result := InternalFind(FEntity, ACondition, AFillingObjectFilter);
-end;
-
-function TdGEntityOpf.Find(AEntities: TEntities; const ACondition: string;
-  const AFillingObjectFilter: Boolean): Boolean;
-begin
-  CheckEntity(FEntity);
-  CheckEntities(AEntities);
-  Result := InternalFind(FEntity, ACondition, AFillingObjectFilter);
-  if Result then
-    PopulateEntities(AEntities);
 end;
 
 function TdGEntityOpf.Find(ACriteria: TdCriteria;
