@@ -167,6 +167,10 @@ type
     procedure TestEditAfterFlushedInsertUpdates;
     procedure TestRunInTransactionRestoresEvictedRow;
     procedure TestRunInTransactionRetiresEvictionsOnCommit;
+    procedure TestSaveWithRelationsFollowsDeferred;
+    procedure TestSaveWithRelationsUpdateFollowsDeferred;
+    procedure TestSaveWithRelationsImmediateByDefault;
+    procedure TestFreeingRelationalOpfDropsItsQueuedWork;
   end;
 
 implementation
@@ -1558,6 +1562,102 @@ begin
   finally
     FreeAndNil(FTracked);
   end;
+end;
+
+procedure TTestSessionUow.TestSaveWithRelationsFollowsDeferred;
+var
+  RelOpf: TUowPersonRelOpf;
+begin
+  // codex review round 9: the relation engine behind a session's
+  // relational OPF is an OPF of its own. It received the identity map but
+  // not the work queue, so SaveWithRelations - an Add/Modify on the
+  // engine - wrote at once while the session was deferred
+  FSess.Deferred := True;
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Name := 'Waldir';
+  StartCounting;
+  RelOpf.SaveWithRelations;
+  AssertEquals('no SQL ran yet', 0, ExecutedCount);
+  AssertEquals('the work is queued', 1, FSess.PendingCount);
+  AssertPersonCount(0, 'the row is not in the database');
+  FSess.Flush;
+  AssertEquals('one INSERT on flush', 1, SqlCount('INSERT'));
+  AssertTrue('the DB key lands in the queued entity', RelOpf.Entity.Id > 0);
+  AssertEquals('the inserted row is tracked in the identity map', 1,
+    TrackedPersons);
+  AssertPersonCount(1, 'the row is in the database');
+end;
+
+procedure TTestSessionUow.TestSaveWithRelationsUpdateFollowsDeferred;
+var
+  Q: TdSQLdbQuery;
+  RelOpf: TUowPersonRelOpf;
+  DbName: string;
+  DbAmount: Double;
+begin
+  // the update branch of SaveWithRelations (a set key) queues the same
+  // way and lives by the rule of a queued Update: the registration takes
+  // the snapshot, what changes after it is the dirt the flush writes
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text := 'insert into uowperson (id, name) values (1, ''Waldir'')';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Id := 1;
+  StartCounting;
+  RelOpf.SaveWithRelations;
+  AssertEquals('no SQL ran yet', 0, ExecutedCount);
+  AssertEquals('the work is queued', 1, FSess.PendingCount);
+  RelOpf.Entity.Name := 'Later';
+  FSess.Flush;
+  AssertEquals('one UPDATE on flush', 1, SqlCount('UPDATE'));
+  AssertEquals('no INSERT ran', 0, SqlCount('INSERT'));
+  LoadPersonFromDb(1, DbName, DbAmount);
+  AssertEquals('Later', DbName);
+  AssertPersonCount(1, 'still one row');
+end;
+
+procedure TTestSessionUow.TestSaveWithRelationsImmediateByDefault;
+var
+  RelOpf: TUowPersonRelOpf;
+begin
+  // the queue reaches the engine, but outside the deferred mode nothing
+  // changes for it: the write runs at once and nothing is queued
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Name := 'Waldir';
+  StartCounting;
+  RelOpf.SaveWithRelations;
+  AssertEquals('the INSERT ran at once', 1, SqlCount('INSERT'));
+  AssertEquals('nothing is queued', 0, FSess.PendingCount);
+  AssertTrue('the DB key is in the entity', RelOpf.Entity.Id > 0);
+  AssertPersonCount(1);
+end;
+
+procedure TTestSessionUow.TestFreeingRelationalOpfDropsItsQueuedWork;
+var
+  RelOpf: TUowPersonRelOpf;
+begin
+  // the entry SaveWithRelations queued is owned by the relation engine,
+  // and the engine dies with its facade: freeing the OPF early drops the
+  // write with it, like it does for any session OPF
+  FSess.Deferred := True;
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Name := 'Doomed';
+  RelOpf.SaveWithRelations;
+  AssertEquals('the work is queued', 1, FSess.PendingCount);
+  RelOpf.Free;
+  AssertEquals('the dying OPF dropped its queued entry', 0,
+    FSess.PendingCount);
+  StartCounting;
+  FSess.Flush;
+  AssertEquals('nothing is left to write', 0, ExecutedCount);
+  AssertPersonCount(0, 'the row never reached the database');
 end;
 
 initialization

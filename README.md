@@ -574,8 +574,11 @@ The rules, in detail:
   entries call the OPF's own write methods and must not outlive it (the
   entity instances themselves stay with the session). Work queued through
   other session OPFs survives.
-- `SaveWithRelations` and `DeleteWithCascade` stay immediate even in
-  deferred mode — queue the entity-level operations instead.
+- `SaveWithRelations` follows `Deferred` like `Add`/`Modify`: under a
+  deferred session it registers the main entity's write — an insert, or
+  an update that the dirty check measures like a queued `Update` (so
+  register first, then edit) — and `Flush` runs it. `DeleteWithCascade`
+  belongs to the plain relational OPFs; a session does not offer it.
 
 ### The ownership contract
 

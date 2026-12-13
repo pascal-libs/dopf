@@ -305,7 +305,10 @@ type
     function GetRelatedObject(AEntity: T3; const ARelationName: string): TObject;
     function GetRelatedObjectList(AEntity: T3; const ARelationName: string): TObjectList;
 
-    // Saving with relations
+    // Saving with relations: writes the main entity - an insert for an
+    // unset key, an update otherwise; related entities are not saved. A
+    // session in deferred mode queues the write like Add/Modify, and its
+    // Flush runs it
     procedure SaveWithRelations(AEntity: T3);
 
     // Cascade deletion
@@ -2030,6 +2033,11 @@ begin
   // call goes through this engine - without the hand-down the session's
   // one-instance-per-row promise would stop at the facade
   FRelEngine.IdentityMap := IdentityMap;
+  // The work queue rides along for the engine's writes: SaveWithRelations
+  // is an Add/Modify on the engine, and under a deferred session it has to
+  // queue there like the facade's own writes. The entries name the engine
+  // as their owner, and the engine dies with the facade
+  FRelEngine.WorkQueue := WorkQueue;
   Result := FRelEngine;
 end;
 
