@@ -16,9 +16,12 @@ Lazarus IDE / Freepascal
 
 ## Simple example
 
-### `TdGSQLdbOpf`
+### `TdGSQLdbEntityOpf`
 This is a generic ORM (Object-Relational Mapping) operator that simplifies database operations.
 By specializing it with `TPerson`, it manages CRUD operations for the Person table directly, reducing boilerplate SQL code.
+The flavor below owns an `Entity` object the calls work on; the lower-level
+`TdGSQLdbOpf` passes the entity to every call instead (`Add(APerson)`, `Get(APerson)`,
+...). `demos/opf/entity` runs the first, `demos/opf/normal` the second.
 
 ### Apply:
 Apply flushes the query's cached updates (if any) and commits the active transaction.
@@ -176,6 +179,85 @@ begin
 end.
  
 ```
+
+The demos of the repository run the same API against SQLite: `demos/opf/entity` (the
+scenario above), `demos/opf/normal` (the call-parameter flavor), `demos/opf/validate`
+(the `OnUpdating` validation hook), `demos/entity` (the query-level
+`TdGSQLdbEntityQuery`), `demos/query` (the criteria API with no SQL strings),
+`demos/relations` (relations and typed collections), `demos/session` (a session unit of
+work, committed and rolled back) and `demos/sqlbuilder` (the statements the builders
+generate).
+
+## Relations
+
+An entity class that inherits `TdRelationalEntity` (unit `dOpfRelations`) declares its
+relations once in the overridden `ConfigureRelations`; the declaration becomes the
+class' shared metadata on the first access and every instance of the class reuses it.
+The load of one relation runs
+`SELECT * FROM <target> WHERE <ForeignKey> = <LocalKey value>`:
+
+```pascal
+type
+  TPerson = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  end;
+
+procedure TPerson.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // HasOne/HasMany: the foreign key names the column of the TARGET table
+  // that holds the owner key (orders.person_id), the local key names the
+  // key property of THIS entity (id)
+  HasMany('Orders', TOrder, 'orders', 'person_id', 'id');
+  HasOne('Profile', TProfile, 'profiles', 'person_id', 'id');
+
+  // BelongsTo reverses the sides: the foreign key names the TARGET column
+  // the query matches (person.id), the local key names THIS entity's
+  // reference property (orders.person_id)
+  BelongsTo('Person', TPerson, 'person', 'id', 'person_id');
+
+  // BelongsToMany goes through a mapping table; its local column follows
+  // the <LocalKey>_id convention, so ALocalKey='id' means a column id_id
+  BelongsToMany('Tags', TTag, 'tags', 'person_tags', 'tag_id', 'id');
+end;
+```
+
+A relation name is unique per class and the metadata is final once built: a
+`ConfigureRelations` recipe may re-declare the same relation (an entity declaring its
+relations in its constructor does so on every instance), but a new name, or a different
+relation under a known one, raises `EdOpf`.
+
+Loading:
+
+- `LoadRelation('Orders')` fills one entity's relation lazily (on the entity-level OPF;
+  the plain relational OPF takes the entity as its first argument). `LoadAllRelations`
+  loads every declared relation. The loaded value belongs to the entity: reloading
+  replaces it and `UnloadRelation('Orders')` frees it early — references taken before
+  become invalid and the next load queries again.
+- `LoadRelationForList(List, 'Orders')` loads a relation for a whole list with one
+  `SELECT ... WHERE <fk> IN (...)` per chunk of at most 500 keys and distributes the
+  rows to their owners in memory — the N+1 remedy. The engine-level overload takes
+  `AMaxInParams` and `AKeyCaseInsensitive`: declare the latter for the
+  case-insensitive collations (MySQL `*_ci`, SQLite `COLLATE NOCASE`), so
+  collation-equivalent keys share the fetched rows.
+- `GetRelatedObject('Profile')` returns the loaded to-one value,
+  `GetRelatedObjectList('Orders')` a non-owning copy of the loaded to-many list —
+  free the returned list object freely, never its items. The values stay owned by the
+  entity. `specialize TdGRelatedObjectHelper<T>.SafeCast` casts the to-one value to the
+  target class (nil for a foreign object), `SafeCastList` returns a typed, non-owning
+  `TFPGObjectList<T>` view of the list that is the caller's to free.
+  `demos/relations` builds typed `TFPGObjectList<T>` accessors on them.
+- `SaveWithRelations` writes the main entity only — an insert for an unset key, an
+  update for any other value — and does not save the related entities (a TODO in the
+  source). Under a deferred session it queues like `Add`/`Modify` (see
+  *Deferred writes*).
+- `DeleteWithCascade` removes the main row; the cascade over the relations is not
+  implemented yet (a TODO in the source) — delete the children yourself or let the
+  database's `ON DELETE CASCADE` do it.
+
+The section below covers `LoadWith`, the one-query eager JOIN of the HasMany/HasOne
+relations; `BelongsTo` and `BelongsToMany` load through the lazy and the batch loaders
+only.
 
 ## Eager loading (JOIN)
 
@@ -382,6 +464,24 @@ Notes:
   when the instance does not exist yet): writes send no value for it
   (the column keeps its default, a fresh parameter travels as NULL) and
   reads never touch the wrapper.
+
+## UseUtf8
+
+`UseUtf8` is a switch of the OPF and of the query (`Opf.UseUtf8 := True;` — the query
+forwards it to its broker). It decides how string values travel between the entity and
+the dataset in every mapping path (`dGetFields`/`dSetFields` and the param twins of
+unit `dUtils`):
+
+- The default `False` copies the string as it is.
+- `True` converts at the boundary: a read maps the field's (or parameter's) string
+  through `UTF8Encode` into the property, a write maps the property through
+  `UTF8Decode` into the field/parameter — the entity's string properties carry UTF-8
+  bytes, whatever charset the driver layer works in. Nullable string wrappers take the
+  same path.
+
+```pascal
+opf.UseUtf8 := True; // the entity's string properties now carry UTF-8 bytes
+```
 
 ## Sessions and ownership
 
@@ -730,3 +830,44 @@ con.StrictTransactions := False;
 
 to restore the historical behavior: writes run inside the implicit
 transaction whether you opened one or not.
+
+## Custom brokers
+
+dOPF reaches the database through two broker objects, so any layer that can drive a
+`TDataSet` can drive the core — the core itself (`dOpf`) knows no SQLdb:
+
+- `TdConnectionBroker` is the connection adapter: `Connect`/`Disconnect`,
+  `StartTransaction`/`Commit`/`Rollback`/`InTransaction` and the published
+  `Driver`/`Database`/`User`/... properties that the `TdGConnection` descendant
+  forwards. The strict-transaction guard and the `TransactionsEnded` counter live in
+  `TdGConnection`, outside the broker.
+- `TdQueryBroker` is the dataset adapter: `SQL`/`Params`/`Fields`, the navigation,
+  `Open`/`Execute`/`Post`/`Apply` and friends. Most members are virtual with usable
+  defaults; two are per-driver by nature — `GetLastInsertId` (the default reports no
+  generated key) and `LimitClause` (the default renders the standard
+  `LIMIT n OFFSET m`).
+
+`brokers/dsqldbbroker.pas` is the worked example over fcl-db's SQLdb:
+`TdSQLdbConnectionBroker` and `TdSQLdbQueryBroker` subclass the two brokers,
+`TdSQLdbConnector = specialize TdGConnection<TdSQLdbConnectionBroker, TdLogger>` and
+`TdSQLdbQuery = specialize TdGQuery<TdSQLdbQueryBroker, TdSQLdbConnector>` wire them
+into the generic core, and the `TdGSQLdbOpf` / `TdGSQLdbEntityOpf` /
+`TdGSQLdbSessionOpf` aliases specialize the core OPF generics with this pair. A custom
+broker follows the same recipe; take the SQLdb broker as the reference for everything a
+full adapter overrides, from the `UseUtf8` switch through `LastInsertIdSql` to the
+criteria-pagination refusal.
+
+## FAQ
+
+- **A column named like a reserved word breaks the generated SQL.** The generated
+  statements quote every field name with `FieldQuote` (empty by default). Set
+  `Opf.FieldQuote := '"'` (or `` ` `` for MySQL) — the insert/update/delete builders
+  and the criteria renderer quote with it, and changing it rebuilds the cached
+  statements of the OPF.
+- **A write raises `EdQuery` about a missing transaction.** Strict transactions is the
+  default since 4.0 — open an explicit one with `StartTransaction` or
+  `RunInTransaction` (see Transactions).
+- **`Apply` says "nothing to commit".** `Apply` is flush + commit; with nothing
+  flushed and no transaction active it refuses instead of silently doing nothing.
+- **A search the criteria API cannot express.** Keep the explicit SQL in the
+  `Search`/`List` overloads that take it — `Find` takes criteria only.
