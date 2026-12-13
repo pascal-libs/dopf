@@ -45,19 +45,26 @@ type
     TClassEntries = specialize TFPGObjectList<TClassEntry>;
     TInstances = specialize TFPGObjectList<TObject>;
     // One evicted lookup entry: the delete is not committed yet, so a
-    // rollback of the surrounding transaction brings the row back and
-    // its lookup entry must come back with it (CommitEvictions retires
-    // the journal, RollbackEvictions re-tracks the entries)
+    // rollback of the transaction it ran in brings the row back and
+    // its lookup entry must come back with it (RollbackEvictions
+    // re-tracks the entries, the session's Commit retires the journal
+    // with CommitEvictions)
     TEvicted = class
       EntityClass: TClass;
       Key: string;
       Instance: TObject;
+      // the transaction the delete ran in (the connection's count of
+      // the transactions that ended before it): the records of the
+      // transaction a rollback ends come back, those of transactions
+      // that ended before it do not - they were committed, or rolled
+      // back without the session
+      Epoch: Integer;
     end;
     TEvictedList = specialize TFPGObjectList<TEvicted>;
   private
     FEntries: TClassEntries;  // one lookup per entity class, owns the lists
     FStorage: TInstances;     // owns every tracked instance until session end
-    FEvicted: TEvictedList;   // evictions since the last session commit
+    FEvicted: TEvictedList;   // evictions not retired yet
     // The lookup of AClass or nil; with ACreate it is created on first
     // use (sorted, case-sensitive, duplicates refused at the list level)
     function EntryOf(AClass: TClass; ACreate: Boolean): TClassEntry;
@@ -68,20 +75,28 @@ type
     procedure TrackInstance(AClass: TClass; const AKey: string;
       AInstance: TObject);
     procedure TrackUnidentified(AInstance: TObject);
-    procedure EvictInstance(AClass: TClass; const AKey: string);
-    // The eviction journal of the surrounding transaction: the session's
-    // Commit retires it (the deletes are permanent), the session's
-    // Rollback re-tracks the evicted entries (the deleted rows come
-    // back with the rollback) - and the instance tracked before a
-    // delete is the instance of its key again: an entry tracked under
-    // that key after the eviction (the stub of an insert of another row
-    // with the same key) gives way, its row being undone with the
-    // transaction. AFrom restores the entries journaled from that
-    // journal index on only: a scope that rolled back a transaction of
-    // its own must not touch what an earlier one left
-    function EvictionCount: Integer;
+    procedure EvictInstance(AClass: TClass; const AKey: string;
+      AEpoch: Integer);
+    // The eviction journal, stamped with the transaction each delete
+    // ran in (see TEvicted.Epoch):
+    // - CommitEvictions: the session's Commit - the deletes are
+    // permanent, the journal empties;
+    // - RollbackEvictions: the transaction being rolled back brings
+    // its rows back, their lookup entries with them - and the instance
+    // tracked before a delete is the instance of its key again: an
+    // entry tracked under that key after the eviction (the stub of an
+    // insert of another row with the same key) gives way, its row
+    // being undone with the transaction. The records of AFromEpoch on
+    // come back, the rest goes with them: a transaction that ended
+    // before is not restorable;
+    // - RetireEndedEvictions: drops the records of the transactions
+    // that are over (stamped before ABeforeEpoch). The session calls it
+    // wherever it looks at the transaction, so the journal of a
+    // transaction committed through the connection directly - which
+    // does not tell the session - never outlives the next session call
     procedure CommitEvictions;
-    procedure RollbackEvictions(AFrom: Integer = 0);
+    procedure RollbackEvictions(AFromEpoch: Integer = 0);
+    procedure RetireEndedEvictions(ABeforeEpoch: Integer);
     function TrackedCount(AClass: TClass): Integer;
   end;
 
@@ -155,6 +170,10 @@ type
     // wrote them (the executor's report; '' without a reporting target
     // or after a delete) - the baseline of the membership to come
     function WrittenSnapshot: string;
+    // The transaction the statement that just ran ran in (the
+    // executor's report, see IdOpfWorkTarget.StatementEpoch; 0 without
+    // a reporting target) - the stamp of the journal record
+    function StatementEpoch: Integer;
     // The registration as it stands, and its restoration: the journal
     // of the open transaction (TdUnitOfWork.RollbackExecuted) puts a
     // registration back when the database undoes the statement that
@@ -178,6 +197,11 @@ type
     // before the executor is called, a write event may replace the
     // operation while it runs
     Prev: TdWorkState;
+    // the transaction the statement ran in (the executor's report,
+    // TdWorkEntry.StatementEpoch): a rollback puts back the records of
+    // the transaction it ends, the session retires the records of the
+    // transactions that are over
+    Epoch: Integer;
     // the entry left the queue at its statement (a delete): the record
     // owns it from then on
     Parked: Boolean;
@@ -214,10 +238,12 @@ type
     // what they report and the session raises it from its own frame
     FFailureClass: TClass;
     FFailureMsg: string;
-    // The journal of the open transaction: every statement its flushes
-    // ran, in order (TdWorkOp) - the session's Commit retires it, a
-    // rollback of the transaction puts the registrations back. The list
-    // owns the records, and through them the entries they parked
+    // The journal: every statement its flushes ran, in order (TdWorkOp),
+    // each record stamped with its transaction - the session's Commit
+    // retires it, a rollback of the transaction puts its registrations
+    // back, and the records of transactions that are over are retired
+    // (RetireEnded). The list owns the records, and through them the
+    // entries they parked
     FOps: specialize TFPGObjectList<TdWorkOp>;
     // The entry of AEntity or nil; with ACreate the (tracked, empty
     // snapshot) entry is added when no operation is queued for it yet
@@ -302,9 +328,15 @@ type
     // The transaction the flushes wrote in ended with a commit: the
     // statements are permanent, nothing is left to put back at a
     // rollback (the session's Commit, a scope of its own that
-    // committed - and the moment the session finds no transaction
-    // active, see TdGSession.RetireEndedWork)
+    // committed). Each record carries the transaction its statement
+    // ran in (TdWorkOp.Epoch), and the session retires the records of
+    // the transactions that are over as soon as it looks at one:
+    // RetireEnded drops the records stamped before ABeforeEpoch, with
+    // the executed deletes they hold. So the journal of a transaction
+    // committed through the connection directly - which does not tell
+    // the session - never outlives the next session call
     procedure CommitExecuted;
+    procedure RetireEnded(ABeforeEpoch: Integer);
     // The transaction the flushes wrote in was rolled back: the rows are
     // what they were before it, and so are the operations - last
     // statement first, so an entry several statements ran for ends in
@@ -313,8 +345,10 @@ type
     // unless a Delete was registered after its statement: that one
     // stands, a rolled-back insert leaves it nothing to delete. An
     // executed delete is queued again, unless the entity was registered
-    // again meanwhile - that later registration stands
-    procedure RollbackExecuted;
+    // again meanwhile - that later registration stands. The records of
+    // AFromEpoch on come back; the rest goes with them - a transaction
+    // that ended before is not restorable
+    procedure RollbackExecuted(AFromEpoch: Integer = 0);
     // True while an executor of a Flush runs: the write events may
     // refuse what would pull the ground from under the statement
     property Executing: Boolean read GetExecuting;
@@ -394,6 +428,10 @@ type
     // Unflushed work is discarded when the session dies, like the writes
     // of an uncommitted transaction
     FWork: TdUnitOfWork;
+    // the body of the scope that runs right now (RunScopeBody), and
+    // whether its transaction was still open when the body failed
+    FScopeProc: TdTransactionProc;
+    FScopeTransactionOpen: Boolean;
     function IndexOfOpf(AClass: TClass): Integer;
     function GetConnection: TConnection;
     // FPC converts object->interface in an assignment only, not in a
@@ -414,11 +452,27 @@ type
     // out before the object dies, so the opRemove notification the dying
     // OPF sends finds an empty slot instead of a live entry to free again
     procedure DropOpf(AIndex: Integer);
-    // The transaction the flushes wrote in may end without the session
-    // (a commit through the connection directly): its journal records
-    // are not restorable anymore. Called where the session can tell - no
-    // transaction is active, so the one they ran in has ended
-    procedure RetireEndedWork;
+    // A transaction may end without the session (a commit through the
+    // connection directly): what the journals still hold of it is not
+    // restorable anymore. Every journal record carries the transaction
+    // it was made in (the connection's count of the transactions that
+    // ended), so this drops the records of the transactions that are
+    // over - after letting the connection take note of the transaction
+    // state, so an end nobody asked about yet counts here
+    procedure RetireEndedTransaction;
+    // Puts back what the journals hold from AFromEpoch on - the records
+    // of the transaction a rollback just ended, their rows are back,
+    // their lookup entries and their queued operations with them - and
+    // drops every record before it: those transactions are over
+    procedure RestoreJournals(AFromEpoch: Integer);
+    // Runs the body of the scope that runs right now (FScopeProc) and
+    // records, when it fails, whether its transaction was still open
+    // then: from outside, the session cannot tell the scope's rollback
+    // - it ended the transaction that was open - from a transaction the
+    // body ended itself, by committing through the connection
+    // directly. The open one is what the connection's scope rolls back
+    // next, and the only one a failing scope puts back
+    procedure RunScopeBody;
   public
     // The session owns itself (the component owner is nil): free it when
     // the unit of work ends, the connection may live on for the next one
@@ -447,7 +501,10 @@ type
     // journals following the outcome: rows deleted inside a scope that
     // rolled back are tracked again, and the statements its flushes ran
     // are pending again (the whole ambient transaction when the scope
-    // joined). Refused with EdOpf from inside a write event of a flush
+    // joined) - those of the transaction the rollback ends alone: what
+    // a transaction committed before it left behind, or the body
+    // committed itself, stays gone. Refused with EdOpf from inside a
+    // write event of a flush, and with EdConnection without a body
     procedure RunInTransaction(AProc: TdTransactionProc);
     // The deferred writes: an entity registered here is written at Flush,
     // not at call time. Track turns the dirty check on for it (a snapshot
@@ -592,7 +649,8 @@ begin
   FStorage.Add(AInstance);
 end;
 
-procedure TdIdentityMap.EvictInstance(AClass: TClass; const AKey: string);
+procedure TdIdentityMap.EvictInstance(AClass: TClass; const AKey: string;
+  AEpoch: Integer);
 var
   Entry: TClassEntry;
   Idx: Integer;
@@ -601,24 +659,20 @@ begin
   Entry := EntryOf(AClass, False);
   if (Entry <> nil) and Entry.Keys.Find(AKey, Idx) then
   begin
-    // journaled: a rollback of the surrounding transaction brings the
-    // row back, and its lookup entry must come back with it (a load
-    // after the rollback would otherwise create a second instance for
-    // the restored row)
+    // journaled: a rollback of the transaction the delete ran in
+    // brings the row back, and its lookup entry must come back with it
+    // (a load after the rollback would otherwise create a second
+    // instance for the restored row)
     E := TEvicted.Create;
     E.EntityClass := AClass;
     E.Key := AKey;
     E.Instance := Entry.Keys.Objects[Idx];
+    E.Epoch := AEpoch;
     FEvicted.Add(E);
     // only the lookup entry goes: the instance stays in the storage
     // until the session dies, references handed out keep pointing at it
     Entry.Keys.Delete(Idx);
   end;
-end;
-
-function TdIdentityMap.EvictionCount: Integer;
-begin
-  Result := FEvicted.Count;
 end;
 
 procedure TdIdentityMap.CommitEvictions;
@@ -627,25 +681,32 @@ begin
   FEvicted.Clear;
 end;
 
-procedure TdIdentityMap.RollbackEvictions(AFrom: Integer);
+procedure TdIdentityMap.RollbackEvictions(AFromEpoch: Integer);
 var
   I, J, At: Integer;
   Evicted: TEvicted;
   Entry: TClassEntry;
   FirstOfKey: Boolean;
 begin
-  if AFrom < 0 then
-    AFrom := 0;
-  for I := AFrom to Pred(FEvicted.Count) do
+  if AFromEpoch < 0 then
+    AFromEpoch := 0;
+  for I := 0 to Pred(FEvicted.Count) do
   begin
     Evicted := FEvicted[I];
+    // only what the transaction being rolled back evicted comes back:
+    // a record of a transaction that ended before it is the history
+    // of a delete that is final, or that a rollback without the
+    // session already undid
+    if Evicted.Epoch < AFromEpoch then
+      Continue;
     // the first eviction of a key is the one that holds the instance the
     // transaction started with (the row may have been deleted,
     // re-inserted and deleted again since): the later ones restore
     // nothing
     FirstOfKey := True;
-    for J := AFrom to I - 1 do
-      if (FEvicted[J].EntityClass = Evicted.EntityClass) and
+    for J := 0 to I - 1 do
+      if (FEvicted[J].Epoch >= AFromEpoch) and
+        (FEvicted[J].EntityClass = Evicted.EntityClass) and
         (FEvicted[J].Key = Evicted.Key) then
         FirstOfKey := False;
     if not FirstOfKey then
@@ -666,10 +727,18 @@ begin
     if FindInstance(Evicted.EntityClass, Evicted.Key) = nil then
       TrackInstance(Evicted.EntityClass, Evicted.Key, Evicted.Instance);
   end;
-  // what was journaled before AFrom belongs to an earlier transaction
-  // and waits for its own outcome
-  while FEvicted.Count > AFrom do
-    FEvicted.Delete(FEvicted.Count - 1);
+  // the journal empties: what it held of earlier transactions is not
+  // restorable, and is retired here rather than left behind
+  FEvicted.Clear;
+end;
+
+procedure TdIdentityMap.RetireEndedEvictions(ABeforeEpoch: Integer);
+var
+  I: Integer;
+begin
+  for I := FEvicted.Count - 1 downto 0 do
+    if FEvicted[I].Epoch < ABeforeEpoch then
+      FEvicted.Delete(I);
 end;
 
 function TdIdentityMap.TrackedCount(AClass: TClass): Integer;
@@ -749,6 +818,13 @@ begin
   Result := '';
   if Target <> nil then
     Result := Target.WrittenSnapshot;
+end;
+
+function TdWorkEntry.StatementEpoch: Integer;
+begin
+  Result := 0;
+  if Target <> nil then
+    Result := Target.StatementEpoch;
 end;
 
 function TdWorkEntry.Registration: TdWorkState;
@@ -915,6 +991,8 @@ begin
   // the row is written: from here on only a rollback of the transaction
   // undoes it, and the journal is what carries that undo into the queue
   Op := TdWorkOp.Create(AEntry, AKind, Prev);
+  // the transaction the statement ran in, as the executor reported it
+  Op.Epoch := AEntry.StatementEpoch;
   FOps.Add(Op);
   if Failed then
     // a failure after the statement ran (the OnUpdated event, the key
@@ -1136,18 +1214,37 @@ begin
   FOps.Clear;
 end;
 
-procedure TdUnitOfWork.RollbackExecuted;
+procedure TdUnitOfWork.RetireEnded(ABeforeEpoch: Integer);
+var
+  I: Integer;
+begin
+  // downwards, so the removals cannot shift the indexes still to
+  // visit; each removal frees the record and the entry it parked
+  for I := FOps.Count - 1 downto 0 do
+    if FOps[I].Epoch < ABeforeEpoch then
+      FOps.Delete(I);
+end;
+
+procedure TdUnitOfWork.RollbackExecuted(AFromEpoch: Integer);
 var
   I, At: Integer;
   Op: TdWorkOp;
   E: TdWorkEntry;
 begin
+  if AFromEpoch < 0 then
+    AFromEpoch := 0;
   // last statement first: an entry several statements ran for (an
   // insert, then its dirty update) passes back through the
   // registrations it had and ends in the one before the first
   for I := FOps.Count - 1 downto 0 do
   begin
     Op := FOps[I];
+    // only what the transaction being rolled back ran comes back: a
+    // record of a transaction that ended before it belongs to
+    // statements that are permanent, or that a rollback without the
+    // session already undid
+    if Op.Epoch < AFromEpoch then
+      Continue;
     E := Op.Entry;
     if Op.Kind = wkDelete then
     begin
@@ -1174,7 +1271,8 @@ begin
     else if E.Kind <> wkDelete then
       E.Restore(Op.Prev);
   end;
-  // the records go, each taking the entry it still holds
+  // the records go, each taking the entry it still holds - the skipped
+  // ones included: their transaction is over
   FOps.Clear;
 end;
 
@@ -1371,6 +1469,11 @@ end;
 procedure TdGSession.Rollback;
 begin
   RequireConnection;
+  // what the journals hold of transactions that are over is not
+  // restorable (see RetireEndedTransaction). It goes before the
+  // rollback, while the records of the transaction being rolled back
+  // still count as the current ones
+  RetireEndedTransaction;
   // the queued work must not replay after the database rolled back:
   // the queue clears even when the rollback itself fails below
   FWork.Clear;
@@ -1378,19 +1481,33 @@ begin
   // the rolled-back deletes bring their rows back: the evicted lookup
   // entries come back with them, so a later load still resolves to one
   // instance per row (only on a successful rollback - a failed one
-  // leaves the transaction open and the journal restorable)
+  // leaves the transaction open and the journal restorable). What the
+  // journal holds now was journaled in the transaction just ended
   FIdentityMap.RollbackEvictions;
 end;
 
-procedure TdGSession.RetireEndedWork;
+procedure TdGSession.RetireEndedTransaction;
+var
+  Epoch: Integer;
 begin
-  // with no transaction active, the one the journal's statements ran in
-  // has ended - without the session: a commit through the connection
-  // directly leaves it untold. What that transaction wrote is not
-  // restorable anymore, and the next statement opens a transaction the
-  // journal knows nothing about yet
-  if not FConnection.InTransaction then
-    FWork.CommitExecuted;
+  // the connection takes note first: a transaction that ended since
+  // its last look - committed or rolled back without the session -
+  // counts as ended, and the records made in it fall behind the count
+  FConnection.NoteTransactionState;
+  Epoch := FConnection.TransactionsEnded;
+  // the records of transactions that are over are not restorable: their
+  // statements are permanent (a commit through the connection directly
+  // does not tell the session), or a rollback without the session
+  // already undid them. The records of the transaction running now
+  // carry the count itself and stay
+  FIdentityMap.RetireEndedEvictions(Epoch);
+  FWork.RetireEnded(Epoch);
+end;
+
+procedure TdGSession.RestoreJournals(AFromEpoch: Integer);
+begin
+  FIdentityMap.RollbackEvictions(AFromEpoch);
+  FWork.RollbackExecuted(AFromEpoch);
 end;
 
 function TdGSession.GetWorkQueue: IdOpfWorkQueue;
@@ -1429,7 +1546,9 @@ end;
 procedure TdGSession.Flush;
 begin
   RequireConnection;
-  RetireEndedWork;
+  // what the journals hold of transactions that are over is not
+  // restorable anymore (see RetireEndedTransaction)
+  RetireEndedTransaction;
   FWork.Flush;
   // the statement failure of the flush surfaces from this frame, not
   // from inside the queue: same class, same message as the failed
@@ -1522,10 +1641,24 @@ begin
   Result := FConnection.InTransaction;
 end;
 
+procedure TdGSession.RunScopeBody;
+begin
+  try
+    FScopeProc();
+  except
+    // the body failed while its transaction was still open: the
+    // connection's scope rolls that one back next, and what the
+    // journals hold of it has to come back. A transaction the body
+    // ended itself - committed through the connection directly - is
+    // over for good, whatever it held
+    FScopeTransactionOpen := FConnection.InTransaction;
+    raise;
+  end;
+end;
+
 procedure TdGSession.RunInTransaction(AProc: TdTransactionProc);
 var
   Joined: Boolean;
-  Mark: Integer;
 begin
   RequireConnection;
   // a scope started from a write event of a flush joins the transaction
@@ -1537,38 +1670,40 @@ begin
     raise EdOpf.Create(
       'The session cannot run a transaction scope from inside a write ' +
       'event of its own flush.');
+  // the connection's scope would miss the absent body: it gets the
+  // session's wrapper, which is always there. Refused here, with the
+  // error the connection raises
+  if AProc = nil then
+    raise EdConnection.Create(
+      'RunInTransaction: the procedure is not assigned.');
+  // what the journals hold of transactions that are over is not this
+  // scope's to put back should it fail (see RetireEndedTransaction)
+  RetireEndedTransaction;
   // the scope either joins an active transaction (its owner commits or
   // rolls it back later - through this session, which reconciles the
   // journals itself) or runs one of its own: success commits it, a
   // failure rolls it back. Both journals follow that outcome
   Joined := FConnection.InTransaction;
-  // a scope that starts a transaction of its own finds none active:
-  // what the work journal still holds ran in one that ended (see
-  // RetireEndedWork) and is not this scope's to put back
-  if not Joined then
-    FWork.CommitExecuted;
-  Mark := FIdentityMap.EvictionCount;
+  FScopeProc := AProc;
+  FScopeTransactionOpen := False; // until the body fails inside one
   try
-    FConnection.RunInTransaction(AProc);
+    FConnection.RunInTransaction(@RunScopeBody);
   except
     on E: Exception do
     begin
-      // the scope rolled its transaction back: the deleted rows come
-      // back, their lookup entries with them - all of them when it
-      // joined (the ambient transaction went as a whole), its own ones
-      // otherwise (what was journaled before belongs to someone else).
-      // The statements the flushes ran are undone with the transaction
-      // too: their operations are pending again. A transaction still
-      // active means the rollback itself failed: the journals stay for
-      // the retry
-      if (AProc <> nil) and not FConnection.InTransaction then
-      begin
-        if Joined then
-          FIdentityMap.RollbackEvictions
-        else
-          FIdentityMap.RollbackEvictions(Mark);
-        FWork.RollbackExecuted;
-      end;
+      // the scope rolled back the transaction that was open when its
+      // body failed: the deleted rows come back, their lookup entries
+      // with them, and the statements the flushes ran are pending
+      // again. The transaction just ended is the newest one the
+      // connection saw end, so its count is the stamp of its records.
+      // Older records stay gone: what a transaction committed before
+      // left behind - through the connection directly, from a write
+      // event, by the body itself. A transaction still active means the
+      // rollback itself failed: the journals stay for the retry. None
+      // was open when the body failed: the body ended its transaction
+      // itself, nothing of it comes back
+      if FScopeTransactionOpen and not FConnection.InTransaction then
+        RestoreJournals(FConnection.TransactionsEnded - 1);
       raise;
     end;
   end;

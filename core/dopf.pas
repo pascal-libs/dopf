@@ -123,6 +123,13 @@ type
     FLogger: T2;
     FStrictTransactions: Boolean;
     FExplicitTransaction: Boolean;
+    // The count behind TransactionsEnded - how many transactions ended
+    // as far as this connection saw - and whether one was active at its
+    // last look (NoteTransactionState). False once the broker turned
+    // out not to implement InTransaction: nothing is known then
+    FTransactionsEnded: Integer;
+    FTransactionSeen: Boolean;
+    FTransactionStateKnown: Boolean;
     function GetConnected: Boolean;
     function GetDatabase: string;
     function GetDriver: string;
@@ -156,6 +163,24 @@ type
     procedure Rollback;
     procedure RollbackRetaining;
     function InTransaction: Boolean;
+    // Takes note of the transaction state: a transaction that was
+    // active at the previous look and is not anymore ended meanwhile -
+    // without this connection being told, by the transaction object
+    // itself - and counts as ended. The queries look before and after
+    // their statements and after their transaction calls, the connection
+    // looks in its own: every transaction that starts or ends through
+    // them is seen. A statement that bypasses the queries between two
+    // looks can end one transaction and start the next unseen. The
+    // look is passive: a broker that does not implement InTransaction
+    // (the base class raises for it) keeps working, nothing is counted
+    // for it
+    procedure NoteTransactionState;
+    // How many transactions ended as far as the connection saw: the
+    // number of the transaction running now (the first one is number
+    // 0). A session stamps what its journals record with it, so a
+    // rollback tells the records of the transaction it ends from those
+    // of one that ended before
+    function TransactionsEnded: Integer;
     procedure RunInTransaction(AProc: TdTransactionProc);
     property Broker: T1 read FBroker write FBroker;
     property Logger: T2 read FLogger write FLogger;
@@ -285,6 +310,11 @@ type
     procedure SetNulls(const AValue: Boolean);
     procedure SetPosition(const AValue: Int64);
     procedure SetUseUtf8(const AValue: Boolean);
+    // Lets the connection take note of the transaction state (see
+    // TdGConnection.NoteTransactionState): the guards before a
+    // statement call it, and so does the look after one. Without a
+    // connection there is nobody to tell
+    procedure NoteTransactionState;
   protected
     procedure CheckConnection; virtual;
     procedure CheckBrokerClass; virtual;
@@ -418,8 +448,12 @@ type
     procedure TrackUnidentified(AInstance: TObject);
     // Drops the lookup entry; the instance itself stays alive in the
     // map's storage until the session dies, so references handed out
-    // before keep pointing at a live object
-    procedure EvictInstance(AClass: TClass; const AKey: string);
+    // before keep pointing at a live object. AEpoch is the transaction
+    // the delete of the row ran in (TdGConnection.TransactionsEnded,
+    // read right after its statement): the map journals it, so a
+    // rollback restores the entries of the transaction it ends alone
+    procedure EvictInstance(AClass: TClass; const AKey: string;
+      AEpoch: Integer);
     // How many rows of AClass are currently tracked (tests, diagnostics)
     function TrackedCount(AClass: TClass): Integer;
   end;
@@ -490,6 +524,13 @@ type
     // dirt for the next Flush (it was not written). '' for a delete
     // and when the statement did not run
     function WrittenSnapshot: string;
+    // The transaction the last executor's statement ran in, as the
+    // connection counts them (TdGConnection.TransactionsEnded), read
+    // right after the statement like WrittenSnapshot - a handler of the
+    // OnUpdated event that ends the transaction does not move the
+    // statement into the next one. The queue journals it, so a rollback
+    // restores the statements of the transaction it ends alone
+    function StatementEpoch: Integer;
   end;
 
   { TdGOpf }
@@ -537,6 +578,11 @@ type
     // statement - before OnUpdated): what a handler changes after that
     // was not written, the queue's dirty check measures against this
     FWritten: string;
+    // The transaction the statement of the running Write* call ran in
+    // (FConnection.TransactionsEnded, read right after the statement -
+    // before OnUpdated, like FWritten): the identity map journals an
+    // eviction under it and the work queue its statement
+    FStatementEpoch: Integer;
     // cached write statements: SQL of a stable table configuration does not
     // change between calls, so Add/Modify/Remove reuse it instead of
     // rebuilding it (and a builder instance) on every call
@@ -683,6 +729,9 @@ type
     // The IdOpfWorkTarget baseline report: the published values as the
     // last executor's statement wrote them (see the interface)
     function WrittenSnapshot: string;
+    // The IdOpfWorkTarget stamp: the transaction the last executor's
+    // statement ran in (see the interface)
+    function StatementEpoch: Integer;
     procedure Empty; virtual;
     procedure Commit; virtual;
     procedure Rollback; virtual;
@@ -1057,6 +1106,7 @@ begin
   CheckLoggerClass;
   FBroker := T1.Create;
   FLogger := T2.Create('');
+  FTransactionStateKnown := True;
 end;
 
 destructor TdGConnection.Destroy;
@@ -1235,6 +1285,10 @@ begin
       end;
     end;
   end;
+  // the transaction stands from here, started or adopted: the
+  // connection sees it, so its end counts even without a statement
+  // in between
+  NoteTransactionState;
   FExplicitTransaction := True;
 end;
 
@@ -1251,6 +1305,10 @@ begin
       raise;
     end;
   end;
+  // the transaction is over: noted at once, so the next one counts as
+  // another one even when a statement that bypasses the queries
+  // starts it
+  NoteTransactionState;
   FExplicitTransaction := False;
 end;
 
@@ -1289,6 +1347,8 @@ begin
       raise;
     end;
   end;
+  // the transaction is over: noted at once, see Commit
+  NoteTransactionState;
   FExplicitTransaction := False;
 end;
 
@@ -1310,7 +1370,35 @@ end;
 function TdGConnection.InTransaction: Boolean;
 begin
   CheckBroker;
+  // this one is asked for, not just looked at (NoteTransactionState): a
+  // broker without InTransaction answers with the error it always did
   Result := FBroker.InTransaction;
+  // a transaction that was active at the previous look ended since
+  if FTransactionSeen and not Result then
+    Inc(FTransactionsEnded);
+  FTransactionSeen := Result;
+end;
+
+procedure TdGConnection.NoteTransactionState;
+begin
+  // the look is passive: InTransaction is the broker's to implement
+  // like every broker method, and a broker used for its statements
+  // alone may leave it out - that must not be what makes a statement
+  // fail. Nothing is known about the transaction for it then, and
+  // nothing is counted: asked once, never again
+  if not FTransactionStateKnown then
+    Exit;
+  try
+    InTransaction;
+  except
+    on EdNotImplemented do
+      FTransactionStateKnown := False;
+  end;
+end;
+
+function TdGConnection.TransactionsEnded: Integer;
+begin
+  Result := FTransactionsEnded;
 end;
 
 function TdGConnection.GetExplicitTransaction: Boolean;
@@ -1780,8 +1868,18 @@ begin
     raise EdQuery.Create('Connection not assigned.');
 end;
 
+procedure TdGQuery.NoteTransactionState;
+begin
+  if Connection <> nil then
+    Connection.NoteTransactionState;
+end;
+
 procedure TdGQuery.CheckExplicitTransaction(const AMethod: string);
 begin
+  // before the statement: the connection sees whether the transaction
+  // it saw active ended meanwhile, and counts that end before this
+  // statement opens the next one
+  NoteTransactionState;
   // a query without an owner has no strict mode to enforce
   if (Connection = nil) or not Connection.StrictTransactions or
     Connection.ExplicitTransaction then
@@ -1801,6 +1899,8 @@ var
   S, V: string;
   Depth, I: Integer;
 begin
+  // before the statement: see CheckExplicitTransaction
+  NoteTransactionState;
   if (Connection = nil) or not Connection.StrictTransactions or
     Connection.ExplicitTransaction then
     Exit;
@@ -1861,6 +1961,7 @@ end;
 function TdGQuery.CheckTransaction(const AMethod: string;
   ARequireExplicit: Boolean): Boolean;
 begin
+  // the look before the transaction call: InTransaction takes note
   if Connection.InTransaction then
   begin
     // A read leaves the implicit transaction active; in strict mode the
@@ -1970,6 +2071,9 @@ begin
   if AValue then
     CheckReadonlyStatement('Query.Active');
   FBroker.Active := AValue;
+  // opening ran a statement: the connection sees the transaction stand
+  if AValue then
+    NoteTransactionState;
 end;
 
 procedure TdGQuery.SetDataSource(AValue: TDataSource);
@@ -2045,6 +2149,7 @@ begin
       raise;
     end;
   end;
+  NoteTransactionState; // the call may have ended the transaction
 end;
 
 procedure TdGQuery.ApplyRetaining;
@@ -2081,6 +2186,7 @@ begin
       raise;
     end;
   end;
+  NoteTransactionState; // the call may have ended the transaction
 end;
 
 procedure TdGQuery.UndoRetaining;
@@ -2117,6 +2223,7 @@ begin
       raise;
     end;
   end;
+  NoteTransactionState; // the call may have ended the transaction
 end;
 
 procedure TdGQuery.Rollback;
@@ -2135,6 +2242,7 @@ begin
       raise;
     end;
   end;
+  NoteTransactionState; // the call may have ended the transaction
 end;
 
 procedure TdGQuery.Append;
@@ -2188,6 +2296,9 @@ begin
       raise;
     end;
   end;
+  // the statement may have opened a transaction: the connection sees
+  // it stand
+  NoteTransactionState;
 end;
 
 procedure TdGQuery.Close;
@@ -2259,6 +2370,9 @@ begin
       raise;
     end;
   end;
+  // the statement may have opened a transaction: the connection sees
+  // it stand
+  NoteTransactionState;
 end;
 
 function TdGQuery.RowsAffected: Int64;
@@ -2598,7 +2712,7 @@ begin
     // only the lookup entry goes; the instance itself stays in the map's
     // storage until the session dies, so references taken before keep
     // pointing at a live object
-    FIdentityMap.EvictInstance(T3, Key);
+    FIdentityMap.EvictInstance(T3, Key, FStatementEpoch);
 end;
 
 procedure TdGOpf.CheckEntity(AEntity: T3);
@@ -2957,6 +3071,9 @@ begin
   SetSql(FInsertSql);
   SetParams(AEntity);
   FQuery.Execute;
+  // the transaction the statement ran in, noted before anything a
+  // handler does can end it
+  FStatementEpoch := FConnection.TransactionsEnded;
   // the statement ran: whatever fails below (the key read-back, the
   // OnUpdated event, the identity maintenance) leaves the row written
   FWriteApplied := True;
@@ -3018,6 +3135,7 @@ begin
   SetSql(FUpdateSql);
   SetParams(AEntity);
   FQuery.Execute;
+  FStatementEpoch := FConnection.TransactionsEnded; // see WriteInsert
   FWriteApplied := True; // the statement ran, see WriteInsert
   // the values as the statement wrote them - before OnUpdated
   FWritten := dSnapshotValues(AEntity);
@@ -3050,6 +3168,7 @@ begin
   SetSql(FDeleteSql);
   SetParams(AEntity);
   FQuery.Execute;
+  FStatementEpoch := FConnection.TransactionsEnded; // see WriteInsert
   FWriteApplied := True; // the statement ran, see WriteInsert
   FWritten := ''; // a delete writes no values
   // the row is gone: drop its lookup entry, so a later load creates a
@@ -3153,6 +3272,11 @@ end;
 function TdGOpf.WrittenSnapshot: string;
 begin
   Result := FWritten;
+end;
+
+function TdGOpf.StatementEpoch: Integer;
+begin
+  Result := FStatementEpoch;
 end;
 
 function TdGOpf.InsertExecutor: TdWorkExec;

@@ -94,6 +94,8 @@ type
     FCon: TdSQLdbConnector;
     FSess: TdSQLdbSession;
     FPersonOpf: TPersonSessionOpf;
+    // the rows RemoveTwoWithDirectCommitBetween deletes
+    FDeletedFirst, FDeletedSecond: TSessionPerson;
     function PersonOpf: TPersonSessionOpf;
     procedure AddPersonProc;
     procedure AddPersonAndRaiseProc;
@@ -111,6 +113,16 @@ type
     procedure CreateCompTable;
     function TrackedComps: Integer;
     procedure AssertCompCount(AExpected: Integer);
+    // The tracked instance of the person row with the id, nil when the
+    // row is not tracked
+    function TrackedPerson(AId: Int64): TSessionPerson;
+    // The RunInTransaction body of the transaction-stamp test of a
+    // failing scope: deletes FDeletedFirst, commits through the
+    // connection directly, deletes FDeletedSecond, then fails
+    procedure RemoveTwoWithDirectCommitBetween;
+    // deletes FDeletedFirst, commits through the connection directly,
+    // then fails with no transaction open
+    procedure RemoveCommitDirectlyAndRaise;
   public
     procedure SetUp; override;
     procedure TearDown; override;
@@ -123,6 +135,7 @@ type
     procedure TestOpfFreedEarlyDropsFromCache;
     procedure TestConnectionDeathInvalidatesSession;
     procedure TestConnectionPropertyRaisesAfterDeath;
+    procedure TestRollbackRaisesAfterConnectionDeath;
     procedure TestTransactionCommitAndRollback;
     procedure TestRunInTransactionCommitAndRollback;
     procedure TestConnectionDestroyedBeforeStandaloneOpf;
@@ -140,6 +153,11 @@ type
     procedure TestCompositeInsertWithoutKeysIsNotTracked;
     procedure TestEmptyStringKeyIsAnIdentity;
     procedure TestRollbackRestoresReplacedRowInstance;
+    procedure TestRollbackDoesNotRestoreCommittedEviction;
+    procedure TestRollbackRestoresOnlyItsOwnTransaction;
+    procedure TestFlushSeesTransactionEndedAtTransactionObject;
+    procedure TestFailingScopeRestoresOnlyItsLastTransaction;
+    procedure TestScopeRollbackLeavesWhatItsBodyCommitted;
     procedure TestRemoveEvictsTrackedInstance;
     procedure TestSessionListDoesNotOwnItsEntities;
     procedure TestPlainOpfStaysUntracked;
@@ -149,6 +167,9 @@ type
   end;
 
 implementation
+
+uses
+  dUtils; // dFrameKeyComponent: the framed key of a row
 
 procedure TSessionPerson.ConfigureRelations(ARelations: TdRelationList);
 begin
@@ -389,6 +410,25 @@ begin
   AssertTrue('Connection must raise after the connection died', Raised);
 end;
 
+procedure TTestSession.TestRollbackRaisesAfterConnectionDeath;
+var
+  Raised: Boolean;
+begin
+  // Rollback reconciles the journals around the connection's rollback:
+  // it must refuse a dead session before it touches either, like every
+  // other session call
+  FCon.Free;
+  FCon := nil;
+  Raised := False;
+  try
+    FSess.Rollback;
+  except
+    on E: EdOpf do
+      Raised := Pos('destroyed', E.Message) > 0;
+  end;
+  AssertTrue('Rollback must raise after the connection died', Raised);
+end;
+
 procedure TTestSession.TestTransactionCommitAndRollback;
 begin
   FSess.StartTransaction;
@@ -550,6 +590,13 @@ var
 begin
   Map := FSess.IdentityMap;
   Result := Map.TrackedCount(TSessionPerson);
+end;
+
+function TTestSession.TrackedPerson(AId: Int64): TSessionPerson;
+begin
+  // the key of a row with one integer primary key: its value, framed
+  Result := TSessionPerson(FSess.IdentityMap.FindInstance(TSessionPerson,
+    dFrameKeyComponent(IntToStr(AId))));
 end;
 
 procedure TTestSession.TestListReturnsSameInstance;
@@ -875,6 +922,224 @@ begin
   finally
     Replacement.Free; // the caller's object, never the map's
     L2.Free;
+    L.Free;
+  end;
+end;
+
+procedure TTestSession.TestRollbackDoesNotRestoreCommittedEviction;
+var
+  Opf: TPersonSessionOpf;
+  L, L2: TPersonSessionOpf.TEntities;
+  X, Y: TSessionPerson;
+begin
+  // codex review round 14: a delete committed through the connection
+  // directly does not tell the session. The rollback of a LATER
+  // transaction, made through the session, must not bring that
+  // eviction back: the row is gone for good, and a row inserted under
+  // its key afterwards must not resolve to the instance of the
+  // removed one
+  Opf := TPersonSessionOpf.Create(FSess);
+  Opf.Entity.Name := 'Waldir';
+  Opf.Add;
+  FSess.Commit;
+  L := TPersonSessionOpf.TEntities.Create;
+  L2 := TPersonSessionOpf.TEntities.Create;
+  Y := TSessionPerson.Create;
+  try
+    AssertTrue(Opf.List(L));
+    X := L[0];
+    FSess.StartTransaction;
+    Opf.Remove(X);
+    AssertNull('the deleted row is evicted', TrackedPerson(X.Id));
+    FSess.Connection.Commit; // directly: the session is not told
+    // the next transaction opens by itself, and the session rolls it
+    // back
+    Opf.Entity.Name := 'Renat';
+    Opf.Add;
+    FSess.Rollback;
+    AssertPersonCount(0);
+    AssertNull('the eviction of the committed delete is not restored',
+      TrackedPerson(X.Id));
+    // the freed key gets a new row: an instance of its own
+    Y.Id := X.Id;
+    Y.Name := 'Renat';
+    Opf.Add(Y, False);
+    AssertTrue(Opf.List(L2));
+    AssertEquals(1, L2.Count);
+    AssertTrue('the new row under the key is not the removed row''s instance',
+      L2[0] <> X);
+    AssertEquals('Renat', L2[0].Name);
+  finally
+    Y.Free; // the caller's object, never the map's
+    L2.Free;
+    L.Free;
+  end;
+end;
+
+procedure TTestSession.TestRollbackRestoresOnlyItsOwnTransaction;
+var
+  Opf: TPersonSessionOpf;
+  L: TPersonSessionOpf.TEntities;
+  X, Z: TSessionPerson;
+begin
+  // the transaction the session rolls back is not the one the journal
+  // started with: the first delete was committed through the
+  // connection directly, and the second delete opened the NEXT
+  // transaction by its own statement - one is active when the session
+  // rolls back, so a look for "no transaction active" cannot tell the
+  // ended one apart. The journal records carry the transaction they
+  // were made in: the rollback brings back the row of its own
+  // transaction alone
+  Opf := TPersonSessionOpf.Create(FSess);
+  Opf.Entity.Name := 'Waldir';
+  Opf.Add;
+  Opf.Entity.Name := 'Renat';
+  Opf.Add;
+  FSess.Commit;
+  L := TPersonSessionOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.List(L));
+    AssertEquals(2, L.Count);
+    X := L[0];
+    Z := L[1];
+    FSess.StartTransaction;
+    Opf.Remove(X);
+    FSess.Connection.Commit; // directly
+    AssertFalse(FSess.InTransaction);
+    Opf.Remove(Z); // its DELETE opens the next transaction
+    AssertTrue(FSess.InTransaction);
+    FSess.Rollback;
+    AssertPersonCount(1);
+    AssertNotNull('the row of the rolled-back transaction is tracked again',
+      TrackedPerson(Z.Id));
+    AssertNull('the row of the committed one is not', TrackedPerson(X.Id));
+  finally
+    L.Free;
+  end;
+end;
+
+procedure TTestSession.TestFlushSeesTransactionEndedAtTransactionObject;
+var
+  Opf: TPersonSessionOpf;
+  L: TPersonSessionOpf.TEntities;
+  X: TSessionPerson;
+  Ended: Integer;
+begin
+  // a transaction ended at the transaction object itself tells the
+  // connection nothing either. The session looks before it acts - at
+  // Flush here, its first call since - so the end counts there, and
+  // the record of the committed delete is retired before any rollback
+  // can restore it
+  Opf := TPersonSessionOpf.Create(FSess);
+  Opf.Entity.Name := 'Waldir';
+  Opf.Add;
+  FSess.Commit;
+  L := TPersonSessionOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.List(L));
+    X := L[0];
+    FSess.StartTransaction;
+    Opf.Remove(X);
+    Ended := FCon.TransactionsEnded;
+    TSQLTransaction(FCon.Broker.Transaction).Commit;
+    AssertEquals('the connection has not looked since', Ended,
+      FCon.TransactionsEnded);
+    FSess.Flush;
+    AssertEquals('the session''s look counts the end', Ended + 1,
+      FCon.TransactionsEnded);
+    // the next transaction, rolled back through the session
+    Opf.Entity.Name := 'Renat';
+    Opf.Add;
+    FSess.Rollback;
+    AssertPersonCount(0);
+    AssertNull('the eviction of the committed delete is not restored',
+      TrackedPerson(X.Id));
+  finally
+    L.Free;
+  end;
+end;
+
+procedure TTestSession.RemoveTwoWithDirectCommitBetween;
+begin
+  PersonOpf.Remove(FDeletedFirst);
+  FSess.Connection.Commit; // directly: the first transaction is over
+  PersonOpf.Remove(FDeletedSecond);
+  raise Exception.Create('boom');
+end;
+
+procedure TTestSession.TestFailingScopeRestoresOnlyItsLastTransaction;
+var
+  L: TPersonSessionOpf.TEntities;
+begin
+  // a scope that commits through the connection directly and goes on
+  // leaves the journal records of that transaction behind - the scope
+  // is still running, no session call retires them. It fails in its
+  // NEXT transaction: that one is rolled back and its records come
+  // back. The records of the one committed before are older than the
+  // transaction just ended, and stay gone
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  PersonOpf.Entity.Name := 'Renat';
+  PersonOpf.Add;
+  FSess.Commit;
+  L := TPersonSessionOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(L));
+    FDeletedFirst := L[0];
+    FDeletedSecond := L[1];
+    try
+      FSess.RunInTransaction(@RemoveTwoWithDirectCommitBetween);
+      Fail('the callback error must leave RunInTransaction');
+    except
+      on E: Exception do
+        AssertEquals('boom', E.Message);
+    end;
+    AssertPersonCount(1);
+    AssertNotNull('the row of the rolled-back transaction is tracked again',
+      TrackedPerson(FDeletedSecond.Id));
+    AssertNull('the row of the committed one is not',
+      TrackedPerson(FDeletedFirst.Id));
+  finally
+    L.Free;
+  end;
+end;
+
+procedure TTestSession.RemoveCommitDirectlyAndRaise;
+begin
+  PersonOpf.Remove(FDeletedFirst);
+  FSess.Connection.Commit; // directly: the transaction is over
+  raise Exception.Create('boom');
+end;
+
+procedure TTestSession.TestScopeRollbackLeavesWhatItsBodyCommitted;
+var
+  L: TPersonSessionOpf.TEntities;
+begin
+  // the body of the failing scope committed its transaction itself,
+  // through the connection directly, and failed with none open: the
+  // scope rolls nothing back then, and nothing of that transaction may
+  // come back - a failing scope puts back the transaction it ends
+  // alone. The body's own commit is invisible from outside the scope,
+  // so the session watches whether a transaction was still open when
+  // the body failed
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Commit;
+  L := TPersonSessionOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(L));
+    FDeletedFirst := L[0];
+    try
+      FSess.RunInTransaction(@RemoveCommitDirectlyAndRaise);
+      Fail('the callback error must leave RunInTransaction');
+    except
+      on E: Exception do
+        AssertEquals('boom', E.Message);
+    end;
+    AssertPersonCount(0);
+    AssertNull('the eviction of the committed delete is not restored',
+      TrackedPerson(FDeletedFirst.Id));
+  finally
     L.Free;
   end;
 end;

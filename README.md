@@ -589,13 +589,25 @@ The rules, in detail:
   to the queue as well.
 - The session's `Commit` retires these records together with the
   eviction records (a scope of its own does so at its commit).
-  Committing through the connection directly tells the session nothing:
-  the queue's records are retired the next time the session finds no
-  transaction active — at `Flush`, or when a scope starts a transaction
-  of its own — so a later rollback does not put committed writes back;
-  the eviction records stay until the session's next `Commit`. Rolling
-  back through the connection directly is not reconciled at all: use
-  the session's `Rollback` or its scopes.
+- A transaction can end without the session — a commit through the
+  connection directly — and what it wrote is final all the same: none
+  of it may come back at a later rollback. Every record of both
+  journals carries the transaction it was made in. The connection knows
+  that transaction by counting the ones it saw end (it takes note
+  before and after each statement of its queries and in its own
+  transaction calls). The session retires the records of the
+  transactions that are over wherever it looks — at `Flush`, `Rollback`
+  and the start of a scope — and a rollback restores the records of the
+  transaction it ends alone: a row deleted in a committed transaction
+  stays evicted, a statement it flushed is never queued again. A
+  failing scope restores only what the rollback it performs ended: a
+  transaction its body committed itself stays committed, even though
+  the scope fails.
+  Not seen: a transaction ended and the next one started by statements
+  that bypass dOPF's queries in between — the session takes them for
+  one. Rolling back through the connection directly is not reconciled
+  either — the rows come back, their identity-map entries and queued
+  statements do not: use the session's `Rollback` or its scopes.
 - Do not free an entity that is still queued: the entries reference the
   instances until `Flush`/`Rollback`/the end of the session.
 - Freeing a session OPF early drops its work with it — the queued
@@ -674,6 +686,11 @@ dOPF makes the model explicit instead:
   none active they are ignored with a logged warning (compatibility mode).
 - `Connection.CommitIfActive` closes the implicit transaction a read may
   have started; it is a no-op when none is active.
+- `Connection.TransactionsEnded` counts the transactions the connection
+  saw end: it takes note of the transaction state before and after each
+  statement of its queries and in its own transaction calls. A session
+  stamps its journal records with that count, so its rollback restores
+  the records of the transaction it ends alone (see *Deferred writes*).
 
 An explicit unit of work:
 

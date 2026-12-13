@@ -79,6 +79,9 @@ type
     FPendingEntity: TObject; // the queued insert DeletePendingOnce deletes
     FFreeOpf: TObject; // the session OPF FreeOrderOpfOnce frees
     FTracked: TPersonUowOpf.TEntities; // the loaded rows of the scope tests
+    // the rows FlushCommitDirectFlushAndRaise flushes on either side
+    // of its direct commit
+    FScopeFirst, FScopeSecond: TUowPerson;
     function PersonOpf: TPersonUowOpf;
     procedure CountQuery(const AType: TdLogType; const AMsg: string);
     // Counts every statement from here on and keeps its text (FQueries)
@@ -131,6 +134,10 @@ type
     // what the scope does before it ends
     procedure JustFlush;
     procedure FlushAndRaise;
+    // flushes the queued insert of FScopeFirst, commits through the
+    // connection directly, queues and flushes the insert of
+    // FScopeSecond, then fails
+    procedure FlushCommitDirectFlushAndRaise;
     procedure RaiseOnly;
     // flushes, then queues a delete of the OPF's entity, then fails
     procedure FlushDeleteEntityAndRaise;
@@ -149,6 +156,12 @@ type
     // SECOND call only: the first statement gets through, the second
     // fails before it runs
     procedure RaiseOnSecondCall(Sender: TObject);
+    // the OnUpdated handler that commits through the connection
+    // directly on its first call
+    procedure CommitOnce(Sender: TObject);
+    // flushes the queued insert of FScopeFirst, commits through the
+    // connection directly, then fails
+    procedure FlushCommitDirectAndRaise;
   public
     procedure SetUp; override;
     procedure TearDown; override;
@@ -208,6 +221,10 @@ type
     procedure TestRunInTransactionInsideWriteEventIsRefused;
     procedure TestScopeRollbackLeavesDirectlyCommittedWork;
     procedure TestScopeRollbackLeavesWorkFlushedAfterDirectCommit;
+    procedure TestJoinedScopeRollbackLeavesDirectlyCommittedWork;
+    procedure TestFailingScopeRequeuesOnlyItsLastTransaction;
+    procedure TestScopeRollbackLeavesWorkCommittedFromWriteEvent;
+    procedure TestScopeRollbackLeavesWhatItsBodyCommitted;
     procedure TestScopeRollbackRestoresInsertBeforeItsUpdate;
     procedure TestFreeingOpfDropsItsExecutedWork;
   end;
@@ -1735,6 +1752,23 @@ begin
   raise EUowCallback.Create('abort the scope');
 end;
 
+procedure TTestSessionUow.FlushCommitDirectFlushAndRaise;
+begin
+  FSess.Flush; // the insert of FScopeFirst: the transaction the commit ends
+  FCon.Commit;  // directly
+  FScopeSecond.Name := 'Renat';
+  FSess.Insert(FScopeSecond);
+  FSess.Flush; // the transaction the failure rolls back
+  raise EUowCallback.Create('abort the scope');
+end;
+
+procedure TTestSessionUow.FlushCommitDirectAndRaise;
+begin
+  FSess.Flush; // the insert of FScopeFirst
+  FCon.Commit;  // directly: that transaction is over
+  raise EUowCallback.Create('abort the scope');
+end;
+
 procedure TTestSessionUow.RaiseOnly;
 begin
   raise EUowCallback.Create('abort the scope');
@@ -1785,6 +1819,13 @@ begin
   Inc(FCallbackCalls);
   if FCallbackCalls = 2 then
     raise EUowCallback.Create('the write event handler refuses');
+end;
+
+procedure TTestSessionUow.CommitOnce(Sender: TObject);
+begin
+  Inc(FCallbackCalls);
+  if FCallbackCalls = 1 then
+    FCon.Commit; // directly: the transaction of the statement is over
 end;
 
 { A scope that rolls back }
@@ -2091,6 +2132,132 @@ begin
   finally
     B.Free;
     A.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestJoinedScopeRollbackLeavesDirectlyCommittedWork;
+var
+  A: TUowPerson;
+  Q: TdSQLdbQuery;
+begin
+  // the next transaction is opened by a statement of the caller's own,
+  // not by a flush: no session call finds "no transaction active" in
+  // between, so nothing retires the records of the committed one. The
+  // scope joins that transaction and fails: only the records of the
+  // transaction it rolls back may become pending again
+  FSess.Deferred := True;
+  PersonOpf; // the class must have its session OPF by registration time
+  A := TUowPerson.Create;
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    A.Name := 'Waldir';
+    FSess.Insert(A);
+    FSess.Flush;
+    FCon.Commit; // directly
+    Q.SQL.Text := 'select count(*) from uowperson';
+    Q.Open; // opens the transaction the scope joins
+    AssertTrue('the transaction of the statement is open', FSess.InTransaction);
+    RunFailingScope(@RaiseOnly);
+    StartCounting;
+    FSess.RunInTransaction(@JustFlush);
+    AssertEquals('the committed row is not written again', 0,
+      SqlCount('INSERT'));
+    AssertPersonCount(1, 'only the committed row is left');
+  finally
+    Q.Free;
+    A.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestFailingScopeRequeuesOnlyItsLastTransaction;
+begin
+  // a scope that commits through the connection directly and goes on:
+  // the journal records of that transaction stay behind while the
+  // scope runs - no session call retires them. It fails in its next
+  // transaction, which is rolled back: that one's statements are
+  // pending again. The committed one's are older than the transaction
+  // just ended, and are not put back
+  FSess.Deferred := True;
+  PersonOpf; // the class must have its session OPF by registration time
+  FScopeFirst := TUowPerson.Create;
+  FScopeSecond := TUowPerson.Create;
+  try
+    FScopeFirst.Name := 'Waldir';
+    FSess.Insert(FScopeFirst);
+    RunFailingScope(@FlushCommitDirectFlushAndRaise);
+    AssertPersonCount(1, 'only the committed row is left');
+    StartCounting;
+    FSess.RunInTransaction(@JustFlush);
+    AssertEquals('the committed row is not written again', 1,
+      SqlCount('INSERT'));
+    AssertPersonCount(2, 'Waldir and Renat');
+  finally
+    FScopeSecond.Free;
+    FScopeFirst.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestScopeRollbackLeavesWorkCommittedFromWriteEvent;
+var
+  A, B: TUowPerson;
+begin
+  // a flush inside a scope, and an OnUpdated handler of it commits
+  // through the connection directly, in the middle: the statement that
+  // fired it ran in the transaction it committed, the ones after it -
+  // in the next, which the insert of the next queued row opens. The
+  // journal holds the records of both when the scope fails, and no
+  // session call came in between to retire the committed one's: the
+  // scope puts back the records of the transaction it rolls back
+  // alone. So each stamp is read right after its statement, before
+  // the event
+  FSess.Deferred := True;
+  PersonOpf; // the class must have its session OPF by registration time
+  A := TUowPerson.Create;
+  B := TUowPerson.Create;
+  try
+    PersonOpf.OnUpdated := @CommitOnce;
+    A.Name := 'Waldir';
+    FSess.Insert(A);
+    B.Name := 'Renat';
+    FSess.Insert(B);
+    RunFailingScope(@FlushAndRaise);
+    AssertPersonCount(1, 'the first row was committed, the second not');
+    StartCounting;
+    FSess.RunInTransaction(@JustFlush);
+    AssertEquals('the committed row is not written again', 1,
+      SqlCount('INSERT'));
+    AssertPersonCount(2, 'Waldir and Renat');
+  finally
+    PersonOpf.OnUpdated := nil;
+    B.Free;
+    A.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestScopeRollbackLeavesWhatItsBodyCommitted;
+begin
+  // the body of the failing scope committed its transaction itself,
+  // through the connection directly, and failed with none open: the
+  // scope rolls nothing back then, and nothing of that transaction may
+  // come back - a failing scope puts back the transaction it ends
+  // alone. The body's own commit is invisible from outside the scope,
+  // so the session watches whether a transaction was still open when
+  // the body failed
+  FSess.Deferred := True;
+  PersonOpf; // the class must have its session OPF by registration time
+  FScopeFirst := TUowPerson.Create;
+  try
+    FScopeFirst.Name := 'Waldir';
+    FSess.Insert(FScopeFirst);
+    RunFailingScope(@FlushCommitDirectAndRaise);
+    AssertPersonCount(1, 'the committed row is left');
+    StartCounting;
+    FSess.RunInTransaction(@JustFlush);
+    AssertEquals('the committed row is not written again', 0,
+      SqlCount('INSERT'));
+    AssertPersonCount(1, 'Waldir');
+  finally
+    FScopeFirst.Free;
   end;
 end;
 
