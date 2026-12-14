@@ -195,12 +195,16 @@ generate).
 An entity class that inherits `TdRelationalEntity` (unit `dOpfRelations`) declares its
 relations once in the overridden `ConfigureRelations`; the declaration becomes the
 class' shared metadata on the first access and every instance of the class reuses it.
-The load of one relation runs
-`SELECT * FROM <target> WHERE <ForeignKey> = <LocalKey value>`:
+Four kinds of relation exist, each with its own parameter sides:
 
 ```pascal
 type
   TPerson = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  end;
+
+  TOrder = class(TdRelationalEntity)
   public
     procedure ConfigureRelations(ARelations: TdRelationList); override;
   end;
@@ -213,41 +217,64 @@ begin
   HasMany('Orders', TOrder, 'orders', 'person_id', 'id');
   HasOne('Profile', TProfile, 'profiles', 'person_id', 'id');
 
-  // BelongsTo reverses the sides: the foreign key names the TARGET column
-  // the query matches (person.id), the local key names THIS entity's
-  // reference property (orders.person_id)
-  BelongsTo('Person', TPerson, 'person', 'id', 'person_id');
-
-  // BelongsToMany goes through a mapping table; its local column follows
-  // the <LocalKey>_id convention, so ALocalKey='id' means a column id_id
+  // BelongsToMany joins a mapping table; by the builder's convention its
+  // local column is named <ALocalKey>_id, so ALocalKey='id' means id_id
   BelongsToMany('Tags', TTag, 'tags', 'person_tags', 'tag_id', 'id');
+end;
+
+procedure TOrder.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // BelongsTo reverses the sides of HasMany: the foreign key names the
+  // TARGET column the query matches (person.id), the local key names THIS
+  // entity's reference property (orders.person_id)
+  BelongsTo('Person', TPerson, 'person', 'id', 'person_id');
 end;
 ```
 
-A relation name is unique per class and the metadata is final once built: a
-`ConfigureRelations` recipe may re-declare the same relation (an entity declaring its
-relations in its constructor does so on every instance), but a new name, or a different
-relation under a known one, raises `EdOpf`.
+A lazy load of a HasOne, HasMany or BelongsTo relation runs
+`SELECT * FROM <target> WHERE <ForeignKey> = :<ForeignKey>` — a HasMany appends
+`ORDER BY id` — and binds the value of the entity's local key property. A BelongsToMany
+load joins the mapping table; the declaration above reads
+
+```sql
+SELECT t.* FROM tags t INNER JOIN person_tags m ON t.id = m.tag_id
+WHERE m.id_id = :id_id ORDER BY t.id
+```
+
+the target joins on its `id` column, and the entity's local key value (`id`) is bound
+to the mapping table's `<ALocalKey>_id` column. Both statement shapes are pinned with
+golden strings by `TTestRelationSelectBuilder` (`tests/test_dopfrelations.pas`).
+
+Every relation loads on demand only: an entity loads with none of its relations, and
+`TdRelationInfo.LoadStrategy` is stored metadata (`lsLazy` by default) that no loader
+reads — `lsEager` changes nothing. A relation name is unique per class and the
+metadata is final once built: a `ConfigureRelations` recipe may re-declare the same
+relation (an entity declaring its relations in its constructor does so on every
+instance), but a new name, or a different relation under a known one, raises `EdOpf`.
 
 Loading:
 
-- `LoadRelation('Orders')` fills one entity's relation lazily (on the entity-level OPF;
-  the plain relational OPF takes the entity as its first argument). `LoadAllRelations`
-  loads every declared relation. The loaded value belongs to the entity: reloading
-  replaces it and `UnloadRelation('Orders')` frees it early — references taken before
-  become invalid and the next load queries again.
+- `LoadRelation('Orders')` loads one relation of one entity — on the entity-level OPF;
+  the plain relational OPF takes the entity as its first argument — and `LoadAllRelations`
+  loads every declared relation of it. A relation that is already loaded is left
+  alone: the call runs no query, so to read the relation from the database once more,
+  `UnloadRelation('Orders')` comes first. The loaded value belongs to the entity:
+  `UnloadRelation` frees it early (references taken before become invalid), and a value
+  a later load stores replaces the one stored before.
 - `LoadRelationForList(List, 'Orders')` loads a relation for a whole list with one
   `SELECT ... WHERE <fk> IN (...)` per chunk of at most 500 keys and distributes the
   rows to their owners in memory — the N+1 remedy. The engine-level overload takes
   `AMaxInParams` and `AKeyCaseInsensitive`: declare the latter for the
   case-insensitive collations (MySQL `*_ci`, SQLite `COLLATE NOCASE`), so
   collation-equivalent keys share the fetched rows.
-- `GetRelatedObject('Profile')` returns the loaded to-one value,
-  `GetRelatedObjectList('Orders')` a non-owning copy of the loaded to-many list —
-  free the returned list object freely, never its items. The values stay owned by the
-  entity. `specialize TdGRelatedObjectHelper<T>.SafeCast` casts the to-one value to the
-  target class (nil for a foreign object), `SafeCastList` returns a typed, non-owning
-  `TFPGObjectList<T>` view of the list that is the caller's to free.
+- `GetRelatedObject('Profile')` returns the entity's to-one relation value and
+  `GetRelatedObjectList('Orders')` a non-owning copy of its to-many list; both load
+  the relation first when it is not loaded yet. Free the returned list object freely,
+  never its items — the values stay owned by the entity.
+  `specialize TdGRelatedObjectHelper<T>.SafeCast` casts the to-one value to the target
+  class (nil for nil and for an object of another class), `SafeCastList` returns a
+  typed, non-owning `TFPGObjectList<T>` view of the list — entries of another class
+  are skipped — that is the caller's to free.
   `demos/relations` builds typed `TFPGObjectList<T>` accessors on them.
 - `SaveWithRelations` writes the main entity only — an insert for an unset key, an
   update for any other value — and does not save the related entities (a TODO in the
@@ -474,15 +501,17 @@ forwards it to its broker). It decides how string values travel between the enti
 the dataset in every mapping path (`dGetFields`/`dSetFields` and the param twins of
 unit `dUtils`):
 
-- The default `False` copies the string as it is.
-- `True` converts at the boundary: a read maps the field's (or parameter's) string
-  through `UTF8Encode` into the property, a write maps the property through
-  `UTF8Decode` into the field/parameter — the entity's string properties carry UTF-8
-  bytes, whatever charset the driver layer works in. Nullable string wrappers take the
-  same path.
+- The default `False` copies the string as it is, bytes to bytes.
+- `True` converts at the boundary, so that the entity's string properties carry UTF-8
+  while the dataset side holds the same text as a plain `string`: a read runs the
+  field's (or parameter's) string through `UTF8Encode` into the property, a write runs
+  the property through `UTF8Decode` into the field/parameter. The write's
+  `UTF8Decode` yields a `UnicodeString`, and its conversion into the `string` the field
+  or parameter takes lands in the system default code page. Nullable string wrappers
+  take the same path.
 
 ```pascal
-opf.UseUtf8 := True; // the entity's string properties now carry UTF-8 bytes
+opf.UseUtf8 := True; // the entity's string properties carry UTF-8 from here on
 ```
 
 ## Sessions and ownership
@@ -896,7 +925,9 @@ criteria-pagination refusal.
 - **A write raises `EdQuery` about a missing transaction.** Strict transactions is the
   default since 4.0 — open an explicit one with `StartTransaction` or
   `RunInTransaction` (see Transactions).
-- **`Apply` says "nothing to commit".** `Apply` is flush + commit; with nothing
-  flushed and no transaction active it refuses instead of silently doing nothing.
+- **A session `Apply` says "nothing to commit".** The session's `Apply` is `Flush` +
+  `Commit`, and it refuses when after the flush no transaction is active — nothing was
+  queued and none is open — instead of silently doing nothing. Open the unit of work
+  with `StartTransaction` before the writes, or call `Flush` alone.
 - **A search the criteria API cannot express.** Keep the explicit SQL in the
   `Search`/`List` overloads that take it — `Find` takes criteria only.

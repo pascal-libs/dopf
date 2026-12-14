@@ -123,6 +123,7 @@ type
     procedure TestGetRelatedObjectWithRealDB;
     procedure TestGetRelatedObjectListWithRealDB;
     procedure TestUnloadRelationReloadsFromDatabase;
+    procedure TestEagerStrategyFlagDoesNotLoad;
     procedure TestSaveWithRelations;
     procedure TestDeleteWithCascade;
   end;
@@ -1180,6 +1181,50 @@ begin
       AssertEquals('Unloaded relation is loaded again', 3, RelatedList.Count);
     finally
       RelatedList.Free;
+    end;
+  finally
+    User.Free;
+    UserOpf.Free;
+  end;
+end;
+
+procedure TTestRelationalOpf.TestEagerStrategyFlagDoesNotLoad;
+var
+  UserOpf: specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TTestUser>;
+  User: TTestUser;
+  PostsRelation: TdRelationInfo;
+  SavedStrategy: TdLoadStrategy;
+  RelatedList: TObjectList;
+begin
+  // LoadStrategy is stored class metadata and nothing more: no loader
+  // reads it. An entity loads with none of its relations, the flag set
+  // to lsEager on the class' relation changes nothing, and the loaders
+  // run on demand as for any other relation (the README's Relations
+  // section)
+  User := TTestUser.Create;
+  UserOpf := specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TTestUser>.Create(FConnection, 'users');
+  try
+    PostsRelation := User.GetRelations.FindByProperty('Posts');
+    AssertNotNull('Should have Posts relation', PostsRelation);
+    SavedStrategy := PostsRelation.LoadStrategy;
+    PostsRelation.LoadStrategy := lsEager;
+    try
+      User.Id := 1;
+      AssertTrue('Fixture user loaded', UserOpf.Get(User));
+      AssertFalse('Nothing is loaded with the entity', User.IsRelationLoaded('Posts'));
+      AssertNull('No relation value without a loader', User.GetRelationValue('Posts'));
+
+      // on demand, like any other relation
+      RelatedList := UserOpf.GetRelatedObjectList(User, 'Posts');
+      try
+        AssertTrue('The loader marks the relation loaded',
+          User.IsRelationLoaded('Posts'));
+        AssertEquals('Fixture posts loaded', 2, RelatedList.Count);
+      finally
+        RelatedList.Free;
+      end;
+    finally
+      PostsRelation.LoadStrategy := SavedStrategy;
     end;
   finally
     User.Free;

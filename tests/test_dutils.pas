@@ -164,11 +164,13 @@ procedure TTestDUtils.TestUseUtf8StringFieldRoundTrip;
 var
   A, B: TUtf8Row;
   DS: TMemDataset;
+  Decoded: string;
 begin
   // UseUtf8=True maps strings at the boundary: the write runs the
   // property through UTF8Decode into the field, the read runs the field
-  // through UTF8Encode into the property - so a UTF-8 string property
-  // survives the round-trip whatever codepage the field layer uses
+  // through UTF8Encode into the property. The field carries the decoded
+  // text as a plain string - the system default code page - and the
+  // UTF-8 property comes back out of it
   A := TUtf8Row.Create;
   B := TUtf8Row.Create;
   DS := TMemDataset.Create(nil);
@@ -178,6 +180,11 @@ begin
     DS.Append;
     A.Name := #$D0#$96; // the Cyrillic Zhe as UTF-8 bytes
     dSetFields(A, DS.Fields, True);
+    // the conversion the write makes implicitly: UnicodeString -> string
+    // in the system default code page
+    Decoded := AnsiString(UTF8Decode(A.Name));
+    AssertEquals('the field carries the property as UTF8Decode hands it to a plain string',
+      Decoded, DS.FieldByName('name').AsString);
     DS.Post;
     DS.First;
     dGetFields(B, DS.Fields, True);
@@ -197,6 +204,7 @@ procedure TTestDUtils.TestUseUtf8StringParamRoundTrip;
 var
   A, B: TUtf8Row;
   Params: TParams;
+  Decoded: string;
 begin
   // the same boundary conversion through the param path: the write
   // decodes the property into the parameter, the read encodes the
@@ -208,6 +216,10 @@ begin
     Params.CreateParam(ftString, 'name', ptInput);
     A.Name := #$D0#$96; // the Cyrillic Zhe as UTF-8 bytes
     dSetParams(A, Params, True);
+    // the conversion the write makes implicitly, see the field test
+    Decoded := AnsiString(UTF8Decode(A.Name));
+    AssertEquals('the param carries the property as UTF8Decode hands it to a plain string',
+      Decoded, Params.ParamByName('name').AsString);
     dGetParams(B, Params, True);
     // compare in UTF-16, see the field test
     AssertTrue('the UTF-8 value survives the param round-trip',
