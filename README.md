@@ -209,6 +209,16 @@ type
     procedure ConfigureRelations(ARelations: TdRelationList); override;
   end;
 
+  TProfile = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  end;
+
+  TTag = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  end;
+
 procedure TPerson.ConfigureRelations(ARelations: TdRelationList);
 begin
   // HasOne/HasMany: the foreign key names the column of the TARGET table
@@ -229,7 +239,21 @@ begin
   // entity's reference property (orders.person_id)
   BelongsTo('Person', TPerson, 'person', 'id', 'person_id');
 end;
+
+procedure TProfile.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the person names this relation from its side
+end;
+
+procedure TTag.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the person names this relation from its side
+end;
 ```
+
+The block is `tests/readme_relations.pas` — its type block the interface, its bodies
+the implementation — compiled by the test project; `TTestReadme` checks that it
+declares what this section says.
 
 A lazy load of a HasOne, HasMany or BelongsTo relation runs
 `SELECT * FROM <target> WHERE <ForeignKey> = :<ForeignKey>` — a HasMany appends
