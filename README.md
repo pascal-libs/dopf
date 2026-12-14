@@ -502,13 +502,15 @@ the dataset in every mapping path (`dGetFields`/`dSetFields` and the param twins
 unit `dUtils`):
 
 - The default `False` copies the string as it is, bytes to bytes.
-- `True` converts at the boundary, so that the entity's string properties carry UTF-8
-  while the dataset side holds the same text as a plain `string`: a read runs the
-  field's (or parameter's) string through `UTF8Encode` into the property, a write runs
-  the property through `UTF8Decode` into the field/parameter. The write's
-  `UTF8Decode` yields a `UnicodeString`, and its conversion into the `string` the field
-  or parameter takes lands in the system default code page. Nullable string wrappers
-  take the same path.
+- `True` converts at the boundary, so that the entity's string properties carry
+  UTF-8: a read runs the field's (or parameter's) string through `UTF8Encode` into the
+  property, a write runs the property through `UTF8Decode` into the field/parameter.
+  The dataset side is a plain `string` in the system default code page: the write's
+  `UTF8Decode` yields a `UnicodeString`, and its conversion into the `string` the
+  field or parameter takes lands in that code page — a character it cannot represent
+  (Cyrillic on a Western Windows, say) is substituted there and does not come back on
+  the read. With UTF-8 as the system default code page nothing is lost. Nullable
+  string wrappers take the same path.
 
 ```pascal
 opf.UseUtf8 := True; // the entity's string properties carry UTF-8 from here on
