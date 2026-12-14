@@ -919,11 +919,13 @@ criteria-pagination refusal.
 
 ## FAQ
 
-- **A column named like a reserved word breaks the generated SQL.** The generated
-  statements quote every field name with `FieldQuote` (empty by default). Set
-  `Opf.FieldQuote := '"'` (or `` ` `` for MySQL) — the insert/update/delete builders
-  and the criteria renderer quote with it, and changing it rebuilds the cached
-  statements of the OPF.
+- **A column named like a reserved word breaks the generated SQL.** The OPF's own
+  statements — the select of `Get`/`Find`/`List`, insert, update, delete — and the
+  criteria renderer quote every field name with `FieldQuote` (empty by default); set
+  `Opf.FieldQuote := '"'` (or `` ` `` for MySQL), changing it rebuilds the cached
+  statements of the OPF. Table names are never quoted, and the relation loaders —
+  lazy, batch and eager — build their SQL without `FieldQuote`: a reserved word in a
+  relation's table or key column is not helped by it.
 - **A write raises `EdQuery` about a missing transaction.** Strict transactions is the
   default since 4.0 — open an explicit one with `StartTransaction` or
   `RunInTransaction` (see Transactions).
