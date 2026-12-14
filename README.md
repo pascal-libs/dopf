@@ -158,7 +158,7 @@ begin
     else
       WriteLn('Not found.');
     WriteLn('Done.');
-    
+
     WriteLn('Search for names containing "a" (order by id DESC)');
     opf.Entity.Name := '%a%';
     opf.Search(pers, nil,
@@ -177,12 +177,14 @@ begin
   FreeAndNil(_con);
 
 end.
- 
 ```
 
-The demos of the repository run the same API against SQLite: `demos/opf/entity` (the
-scenario above), `demos/opf/normal` (the call-parameter flavor), `demos/opf/validate`
-(the `OnUpdating` validation hook), `demos/entity` (the query-level
+The example above is `demos/opf/readme/demo1.lpr`, kept compiling word for word. The
+other demos of the repository run the same API against SQLite: `demos/opf/entity` (the
+add/modify/remove/get steps of the example over more rows, explicit keys through
+`Add(False)` among them, and the criteria API in place of the raw `Search`),
+`demos/opf/normal` (the call-parameter flavor), `demos/opf/validate` (a `DoUpdating`
+override that validates the entity before the write), `demos/entity` (the query-level
 `TdGSQLdbEntityQuery`), `demos/query` (the criteria API with no SQL strings),
 `demos/relations` (relations and typed collections), `demos/session` (a session unit of
 work, committed and rolled back) and `demos/sqlbuilder` (the statements the builders
