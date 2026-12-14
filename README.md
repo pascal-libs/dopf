@@ -16,9 +16,12 @@ Lazarus IDE / Freepascal
 
 ## Simple example
 
-### `TdGSQLdbOpf`
+### `TdGSQLdbEntityOpf`
 This is a generic ORM (Object-Relational Mapping) operator that simplifies database operations.
 By specializing it with `TPerson`, it manages CRUD operations for the Person table directly, reducing boilerplate SQL code.
+The flavor below owns an `Entity` object the calls work on; the lower-level
+`TdGSQLdbOpf` passes the entity to every call instead (`Add(APerson)`, `Get(APerson)`,
+...). `demos/opf/entity` runs the first, `demos/opf/normal` the second.
 
 ### Apply:
 Apply flushes the query's cached updates (if any) and commits the active transaction.
@@ -155,7 +158,7 @@ begin
     else
       WriteLn('Not found.');
     WriteLn('Done.');
-    
+
     WriteLn('Search for names containing "a" (order by id DESC)');
     opf.Entity.Name := '%a%';
     opf.Search(pers, nil,
@@ -174,8 +177,140 @@ begin
   FreeAndNil(_con);
 
 end.
- 
 ```
+
+The example above is `demos/opf/readme/demo1.lpr`, kept compiling word for word. The
+other demos of the repository run the same API against SQLite: `demos/opf/entity` (the
+add/modify/remove/get steps of the example over more rows, explicit keys through
+`Add(False)` among them, and the criteria API in place of the raw `Search`),
+`demos/opf/normal` (the call-parameter flavor), `demos/opf/validate` (a `DoUpdating`
+override that validates the entity before the write), `demos/entity` (the query-level
+`TdGSQLdbEntityQuery`), `demos/query` (the criteria API with no SQL strings),
+`demos/relations` (relations and typed collections), `demos/session` (a session unit of
+work, committed and rolled back) and `demos/sqlbuilder` (the statements the builders
+generate).
+
+## Relations
+
+An entity class that inherits `TdRelationalEntity` (unit `dOpfRelations`) declares its
+relations once in the overridden `ConfigureRelations`; the declaration becomes the
+class' shared metadata on the first access and every instance of the class reuses it.
+Four kinds of relation exist, each with its own parameter sides:
+
+```pascal
+type
+  TPerson = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  end;
+
+  TOrder = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  end;
+
+  TProfile = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  end;
+
+  TTag = class(TdRelationalEntity)
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  end;
+
+procedure TPerson.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // HasOne/HasMany: the foreign key names the column of the TARGET table
+  // that holds the owner key (orders.person_id), the local key names the
+  // key property of THIS entity (id)
+  HasMany('Orders', TOrder, 'orders', 'person_id', 'id');
+  HasOne('Profile', TProfile, 'profiles', 'person_id', 'id');
+
+  // BelongsToMany joins a mapping table; by the builder's convention its
+  // local column is named <ALocalKey>_id, so ALocalKey='id' means id_id
+  BelongsToMany('Tags', TTag, 'tags', 'person_tags', 'tag_id', 'id');
+end;
+
+procedure TOrder.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // BelongsTo reverses the sides of HasMany: the foreign key names the
+  // TARGET column the query matches (person.id), the local key names THIS
+  // entity's reference property (orders.person_id)
+  BelongsTo('Person', TPerson, 'person', 'id', 'person_id');
+end;
+
+procedure TProfile.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the person names this relation from its side
+end;
+
+procedure TTag.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the person names this relation from its side
+end;
+```
+
+The block is `tests/readme_relations.pas` — its type block the interface, its bodies
+the implementation — compiled by the test project; `TTestReadme` checks that it
+declares what this section says.
+
+A lazy load of a HasOne, HasMany or BelongsTo relation runs
+`SELECT * FROM <target> WHERE <ForeignKey> = :<ForeignKey>` — a HasMany appends
+`ORDER BY id` — and binds the value of the entity's local key property. A BelongsToMany
+load joins the mapping table; the declaration above reads
+
+```sql
+SELECT t.* FROM tags t INNER JOIN person_tags m ON t.id = m.tag_id
+WHERE m.id_id = :id_id ORDER BY t.id
+```
+
+the target joins on its `id` column, and the entity's local key value (`id`) is bound
+to the mapping table's `<ALocalKey>_id` column. Both statement shapes are pinned with
+golden strings by `TTestRelationSelectBuilder` (`tests/test_dopfrelations.pas`).
+
+Every relation loads on demand only: an entity loads with none of its relations, and
+`TdRelationInfo.LoadStrategy` is stored metadata (`lsLazy` by default) that no loader
+reads — `lsEager` changes nothing. A relation name is unique per class and the
+metadata is final once built: a `ConfigureRelations` recipe may re-declare the same
+relation (an entity declaring its relations in its constructor does so on every
+instance), but a new name, or a different relation under a known one, raises `EdOpf`.
+
+Loading:
+
+- `LoadRelation('Orders')` loads one relation of one entity — on the entity-level OPF;
+  the plain relational OPF takes the entity as its first argument — and `LoadAllRelations`
+  loads every declared relation of it. A relation that is already loaded is left
+  alone: the call runs no query, so to read the relation from the database once more,
+  `UnloadRelation('Orders')` comes first. The loaded value belongs to the entity:
+  `UnloadRelation` frees it early (references taken before become invalid), and a value
+  a later load stores replaces the one stored before.
+- `LoadRelationForList(List, 'Orders')` loads a relation for a whole list with one
+  `SELECT ... WHERE <fk> IN (...)` per chunk of at most 500 keys and distributes the
+  rows to their owners in memory — the N+1 remedy. The engine-level overload takes
+  `AMaxInParams` and `AKeyCaseInsensitive`: declare the latter for the
+  case-insensitive collations (MySQL `*_ci`, SQLite `COLLATE NOCASE`), so
+  collation-equivalent keys share the fetched rows.
+- `GetRelatedObject('Profile')` returns the entity's to-one relation value and
+  `GetRelatedObjectList('Orders')` a non-owning copy of its to-many list; both load
+  the relation first when it is not loaded yet. Free the returned list object freely,
+  never its items — the values stay owned by the entity.
+  `specialize TdGRelatedObjectHelper<T>.SafeCast` casts the to-one value to the target
+  class (nil for nil and for an object of another class), `SafeCastList` returns a
+  typed, non-owning `TFPGObjectList<T>` view of the list — entries of another class
+  are skipped — that is the caller's to free.
+  `demos/relations` builds typed `TFPGObjectList<T>` accessors on them.
+- `SaveWithRelations` writes the main entity only — an insert for an unset key, an
+  update for any other value — and does not save the related entities (a TODO in the
+  source). Under a deferred session it queues like `Add`/`Modify` (see
+  *Deferred writes*).
+- `DeleteWithCascade` removes the main row; the cascade over the relations is not
+  implemented yet (a TODO in the source) — delete the children yourself or let the
+  database's `ON DELETE CASCADE` do it.
+
+The section below covers `LoadWith`, the one-query eager JOIN of the HasMany/HasOne
+relations; `BelongsTo` and `BelongsToMany` load through the lazy and the batch loaders
+only.
 
 ## Eager loading (JOIN)
 
@@ -382,6 +517,28 @@ Notes:
   when the instance does not exist yet): writes send no value for it
   (the column keeps its default, a fresh parameter travels as NULL) and
   reads never touch the wrapper.
+
+## UseUtf8
+
+`UseUtf8` is a switch of the OPF and of the query (`Opf.UseUtf8 := True;` — the query
+forwards it to its broker). It decides how string values travel between the entity and
+the dataset in every mapping path (`dGetFields`/`dSetFields` and the param twins of
+unit `dUtils`):
+
+- The default `False` copies the string as it is, bytes to bytes.
+- `True` converts at the boundary, so that the entity's string properties carry
+  UTF-8: a read runs the field's (or parameter's) string through `UTF8Encode` into the
+  property, a write runs the property through `UTF8Decode` into the field/parameter.
+  The dataset side is a plain `string` in the system default code page: the write's
+  `UTF8Decode` yields a `UnicodeString`, and its conversion into the `string` the
+  field or parameter takes lands in that code page — a character it cannot represent
+  (Cyrillic on a Western Windows, say) is substituted there and does not come back on
+  the read. With UTF-8 as the system default code page nothing is lost. Nullable
+  string wrappers take the same path.
+
+```pascal
+opf.UseUtf8 := True; // the entity's string properties carry UTF-8 from here on
+```
 
 ## Sessions and ownership
 
@@ -730,3 +887,75 @@ con.StrictTransactions := False;
 
 to restore the historical behavior: writes run inside the implicit
 transaction whether you opened one or not.
+
+## Custom brokers
+
+dOPF reaches the database through two broker objects, so any layer that can drive a
+`TDataSet` can drive the core — the core (`dOpf` and its sibling units in `core/`) uses
+the `DB` unit and knows no SQLdb:
+
+- `TdConnectionBroker` is the connection adapter: `Connect`/`Disconnect`,
+  `StartTransaction`/`Commit`/`Rollback`/`InTransaction` and the published
+  `Driver`/`Database`/`User`/... properties that the `TdGConnection` descendant
+  forwards.
+- `TdQueryBroker` is the dataset adapter: `SQL`/`Params`/`Fields`, the navigation,
+  `Open`/`Execute`/`Post`/`Apply` and friends.
+
+The strict-transaction guard and the `TransactionsEnded` counter live in the generic
+core (`TdGQuery` and `TdGConnection`), not in a broker.
+
+Both base classes are abstract by convention, not by keyword: every virtual method of
+them raises `EdNotImplemented`, except the constructor and two query-broker members
+that carry a real default — `GetLastInsertId` (reports no generated key) and
+`LimitClause` (the standard `LIMIT n OFFSET m`). A member an adapter leaves as it is
+fails on its first call, so a working adapter overrides everything its paths touch.
+For the plain OPF — `Add`/`Modify`/`Remove`, `Get`/`Find`/`List`, `Apply` under the
+default strict mode — that is:
+
+- connection broker: `GetConnection` (the query takes its result over when it is
+  created with a connection, as an OPF's internal query is, so an OPF cannot even be
+  built over a connection whose broker leaves it out), `StartTransaction`, `Commit`,
+  `Rollback` and `InTransaction` (asked for by `StartTransaction` and by the
+  transaction checks of the query, so the default strict mode needs it — only the
+  passive transaction look around a statement tolerates its absence, and counts
+  nothing from then on); plus whatever the application itself calls on the
+  connection: `Connect`/`Disconnect`, and each settings property it sets or reads
+  (`Driver`, `Database`, ... — a getter and a setter each);
+- query broker: `SetConnection` (the hand-over above), `SQL`, `Params` and `Close`
+  (every statement — `SetSql` closes the query first), `UseUtf8` (whenever an entity
+  is mapped to or from the statement), `Execute` (the writes), `Open`, `Count`,
+  `First`, `EOF`, `Next` and `Fields` (the reads), and `Apply` — or `Commit`,
+  `Rollback`, `Undo` for the OPF methods of the same names.
+
+The contract is pinned by `TTestDOpf` in `tests/test_dopf.pas`, whose `TMyConnBroker`
+and `TMyQueryBroker` are a minimal hand-written adapter (the transaction calls,
+`GetConnection`/`SetConnection` and `Apply` — nothing more).
+
+`brokers/dsqldbbroker.pas` is the worked example over fcl-db's SQLdb:
+`TdSQLdbConnectionBroker` and `TdSQLdbQueryBroker` subclass the two brokers,
+`TdSQLdbConnector = specialize TdGConnection<TdSQLdbConnectionBroker, TdLogger>` and
+`TdSQLdbQuery = specialize TdGQuery<TdSQLdbQueryBroker, TdSQLdbConnector>` wire them
+into the generic core, and the `TdGSQLdbOpf` / `TdGSQLdbEntityOpf` /
+`TdGSQLdbSessionOpf` aliases specialize the core OPF generics with this pair. A custom
+broker follows the same recipe; take the SQLdb broker as the reference for everything a
+full adapter overrides, from the `UseUtf8` switch through `LastInsertIdSql` to the
+criteria-pagination refusal.
+
+## FAQ
+
+- **A column named like a reserved word breaks the generated SQL.** The OPF's own
+  statements — the select of `Get`/`Find`/`List`, insert, update, delete — and the
+  criteria renderer quote every field name with `FieldQuote` (empty by default); set
+  `Opf.FieldQuote := '"'` (or `` ` `` for MySQL), changing it rebuilds the cached
+  statements of the OPF. Table names are never quoted, and the relation loaders —
+  lazy, batch and eager — build their SQL without `FieldQuote`: a reserved word in a
+  relation's table or key column is not helped by it.
+- **A write raises `EdQuery` about a missing transaction.** Strict transactions is the
+  default since 4.0 — open an explicit one with `StartTransaction` or
+  `RunInTransaction` (see Transactions).
+- **A session `Apply` says "nothing to commit".** The session's `Apply` is `Flush` +
+  `Commit`, and it refuses when after the flush no transaction is active — nothing was
+  queued and none is open — instead of silently doing nothing. Open the unit of work
+  with `StartTransaction` before the writes, or call `Flush` alone.
+- **A search the criteria API cannot express.** Keep the explicit SQL in the
+  `Search`/`List` overloads that take it — `Find` takes criteria only.

@@ -315,6 +315,37 @@ begin
   end;
 end;
 
+// Clear the tables, so a rerun of the demo starts fresh (person.email
+// is UNIQUE: a second FillTestData over old data would fail)
+procedure ClearTables;
+var
+  con: TdSQLdbConnector;
+  qry: TdSQLdbQuery;
+begin
+  con := GetConnection;
+  qry := TdSQLdbQuery.Create(con);
+  try
+    con.StartTransaction; // strict default: the writes need one
+    qry.SQL.Text := 'DELETE FROM order_items';
+    qry.Execute;
+    qry.SQL.Text := 'DELETE FROM orders';
+    qry.Execute;
+    qry.SQL.Text := 'DELETE FROM profiles';
+    qry.Execute;
+    qry.SQL.Text := 'DELETE FROM person';
+    qry.Execute;
+    // reset the AUTOINCREMENT counters, so the demo's reads by key see
+    // the same keys on every run
+    qry.SQL.Text :=
+      'DELETE FROM sqlite_sequence WHERE name IN ' +
+      '(''person'', ''profiles'', ''orders'', ''order_items'')';
+    qry.Execute;
+    qry.Apply; // commits
+  finally
+    qry.Free;
+  end;
+end;
+
 // Fill test data
 procedure FillTestData;
 var
@@ -335,7 +366,7 @@ begin
     personOpf.Add;
     personOpf.Apply;
 
-    personId := 1; // We assume that this is the first entry
+    personId := personOpf.Entity.Id; // Add read the generated key back
 
     // Create profile
     profileOpf := TProfileOpf.Create(GetConnection, 'profiles');
@@ -506,6 +537,9 @@ begin
 
     // Create tables
     CreateTables;
+
+    // Clear previous data, so the demo is re-runnable
+    ClearTables;
 
     // Fill test data
     FillTestData;

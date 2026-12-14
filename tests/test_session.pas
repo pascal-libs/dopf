@@ -164,6 +164,7 @@ type
     procedure TestRelationChildrenSurviveUnloadAsSameInstances;
     procedure TestBatchChildrenSurviveUnloadAsSameInstances;
     procedure TestLoadWithParentsAndChildrenSameAcrossLoads;
+    procedure TestApplyWithoutWorkOrTransactionRaises;
   end;
 
 implementation
@@ -430,6 +431,22 @@ begin
       Raised := Pos('destroyed', E.Message) > 0;
   end;
   AssertTrue('Rollback must raise after the connection died', Raised);
+end;
+
+procedure TTestSession.TestApplyWithoutWorkOrTransactionRaises;
+var
+  Raised: Boolean;
+begin
+  // Apply is Flush + Commit: with nothing to flush and no transaction
+  // active it is an explicit error, not a silent no-op
+  Raised := False;
+  try
+    FSess.Apply;
+  except
+    on E: EdOpf do
+      Raised := Pos('nothing to commit', E.Message) > 0;
+  end;
+  AssertTrue('Apply must refuse an empty session with no transaction', Raised);
 end;
 
 procedure TTestSession.TestTransactionCommitAndRollback;
