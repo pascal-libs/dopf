@@ -834,18 +834,45 @@ transaction whether you opened one or not.
 ## Custom brokers
 
 dOPF reaches the database through two broker objects, so any layer that can drive a
-`TDataSet` can drive the core — the core itself (`dOpf`) knows no SQLdb:
+`TDataSet` can drive the core — the core (`dOpf` and its sibling units in `core/`) uses
+the `DB` unit and knows no SQLdb:
 
 - `TdConnectionBroker` is the connection adapter: `Connect`/`Disconnect`,
   `StartTransaction`/`Commit`/`Rollback`/`InTransaction` and the published
   `Driver`/`Database`/`User`/... properties that the `TdGConnection` descendant
-  forwards. The strict-transaction guard and the `TransactionsEnded` counter live in
-  `TdGConnection`, outside the broker.
+  forwards.
 - `TdQueryBroker` is the dataset adapter: `SQL`/`Params`/`Fields`, the navigation,
-  `Open`/`Execute`/`Post`/`Apply` and friends. Most members are virtual with usable
-  defaults; two are per-driver by nature — `GetLastInsertId` (the default reports no
-  generated key) and `LimitClause` (the default renders the standard
-  `LIMIT n OFFSET m`).
+  `Open`/`Execute`/`Post`/`Apply` and friends.
+
+The strict-transaction guard and the `TransactionsEnded` counter live in the generic
+core (`TdGQuery` and `TdGConnection`), not in a broker.
+
+Both base classes are abstract by convention, not by keyword: every virtual method of
+them raises `EdNotImplemented`, except the constructor and two query-broker members
+that carry a real default — `GetLastInsertId` (reports no generated key) and
+`LimitClause` (the standard `LIMIT n OFFSET m`). A member an adapter leaves as it is
+fails on its first call, so a working adapter overrides everything its paths touch.
+For the plain OPF — `Add`/`Modify`/`Remove`, `Get`/`Find`/`List`, `Apply` under the
+default strict mode — that is:
+
+- connection broker: `GetConnection` (the query takes its result over when it is
+  created with a connection, as an OPF's internal query is, so an OPF cannot even be
+  built over a connection whose broker leaves it out), `StartTransaction`, `Commit`,
+  `Rollback` and `InTransaction` (asked for by `StartTransaction` and by the
+  transaction checks of the query, so the default strict mode needs it — only the
+  passive transaction look around a statement tolerates its absence, and counts
+  nothing from then on); plus whatever the application itself calls on the
+  connection: `Connect`/`Disconnect`, and each settings property it sets or reads
+  (`Driver`, `Database`, ... — a getter and a setter each);
+- query broker: `SetConnection` (the hand-over above), `SQL`, `Params` and `Close`
+  (every statement — `SetSql` closes the query first), `UseUtf8` (whenever an entity
+  is mapped to or from the statement), `Execute` (the writes), `Open`, `Count`,
+  `First`, `EOF`, `Next` and `Fields` (the reads), and `Apply` — or `Commit`,
+  `Rollback`, `Undo` for the OPF methods of the same names.
+
+The contract is pinned by `TTestDOpf` in `tests/test_dopf.pas`, whose `TMyConnBroker`
+and `TMyQueryBroker` are a minimal hand-written adapter (the transaction calls,
+`GetConnection`/`SetConnection` and `Apply` — nothing more).
 
 `brokers/dsqldbbroker.pas` is the worked example over fcl-db's SQLdb:
 `TdSQLdbConnectionBroker` and `TdSQLdbQueryBroker` subclass the two brokers,

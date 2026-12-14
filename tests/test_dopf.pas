@@ -12,8 +12,14 @@ type
   public
     procedure NoopProc;
     procedure RaisingProc;
+    // Evaluates AValue - a read of a base broker - inside the caller's
+    // try block: the read raises EdNotImplemented, an answer fails
+    procedure MustRaise(const AMember: string; const {%H-}AValue);
   published
     procedure TestConnectionBrokerConnect;
+    procedure TestConnectionBrokerStubsRaiseNotImplemented;
+    procedure TestQueryBrokerStubsRaiseNotImplemented;
+    procedure TestPassiveTransactionLookToleratesMissingInTransaction;
     procedure TestGConnectionCreate;
     procedure TestLoggerActivateAfterFileName;
     procedure TestGQueryNilOwner;
@@ -87,6 +93,12 @@ type
   TMyEntityQuery = specialize TdGEntityQuery<TMyQueryBroker, TMyQueryConnection, TMyEntity>;
   TMyEntityOpf = specialize TdGOpf<TMyQueryConnection, TMyEntityQuery, TMyEntity>;
 
+  { TBareQuery / TBareOpf - a query and an OPF over TMyConnection, which
+    runs on the bare TdConnectionBroker: what their creation runs into
+    when GetConnection is left out }
+  TBareQuery = class(specialize TdGQuery<TdQueryBroker, TMyConnection>);
+  TBareOpf = class(specialize TdGOpf<TMyConnection, TBareQuery, TMyEntity>);
+
 var
   GBrokerConnection: TObject;
   GBrokerConnectionSet: Boolean;
@@ -149,6 +161,239 @@ begin
     end;
   finally
     B.Free;
+  end;
+end;
+
+procedure TTestDOpf.MustRaise(const AMember: string; const {%H-}AValue);
+begin
+  // Reached only when AValue - a read of a base broker - answered: the
+  // contract says the read raises EdNotImplemented before
+  Fail('Expected exception: ' + AMember);
+end;
+
+procedure TTestDOpf.TestConnectionBrokerStubsRaiseNotImplemented;
+var
+  C: TMyConnection;
+  B: TdConnectionBroker;
+begin
+  // The base connection broker is abstract by convention: every member
+  // raises EdNotImplemented (the README's Custom brokers section), so an
+  // adapter overrides everything its paths call. TMyConnection runs on
+  // the bare TdConnectionBroker
+  C := TMyConnection.Create(nil);
+  try
+    B := C.Broker;
+    // the query takes Connection over when it is created with a connection
+    try
+      MustRaise('Connection', B.Connection);
+    except
+      on E: EdNotImplemented do ;
+    end;
+    // ... so neither a query nor an OPF can be built over a connection
+    // whose broker leaves GetConnection out
+    try
+      MustRaise('query creation', TBareQuery.Create(C));
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      MustRaise('OPF creation', TBareOpf.Create(C, 't'));
+    except
+      on E: EdNotImplemented do ;
+    end;
+    // a settings property forwards to a getter and a setter
+    try
+      B.Driver := 'x';
+      Fail('Expected exception: Driver');
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      MustRaise('Driver', B.Driver);
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      B.Connect;
+      Fail('Expected exception: Connect');
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      B.Disconnect;
+      Fail('Expected exception: Disconnect');
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      B.StartTransaction;
+      Fail('Expected exception: StartTransaction');
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      MustRaise('InTransaction', B.InTransaction);
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      B.Commit;
+      Fail('Expected exception: Commit');
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      B.Rollback;
+      Fail('Expected exception: Rollback');
+    except
+      on E: EdNotImplemented do ;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TTestDOpf.TestQueryBrokerStubsRaiseNotImplemented;
+var
+  B: TdQueryBroker;
+begin
+  // The base query broker is abstract by convention as well: everything
+  // raises EdNotImplemented but the two members with a real default
+  // (GetLastInsertId and LimitClause, see TTestLastInsertId and
+  // TTestCriteria). The members listed are the ones the plain OPF paths
+  // call (the README's Custom brokers section)
+  B := TdQueryBroker.Create;
+  try
+    // construction: the query hands the connection over
+    try
+      B.Connection := nil;
+      Fail('Expected exception: Connection');
+    except
+      on E: EdNotImplemented do ;
+    end;
+    // every statement
+    try
+      MustRaise('SQL', B.SQL);
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      B.Close;
+      Fail('Expected exception: Close');
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      MustRaise('Params', B.Params);
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      MustRaise('UseUtf8', B.UseUtf8);
+    except
+      on E: EdNotImplemented do ;
+    end;
+    // the writes
+    try
+      B.Execute;
+      Fail('Expected exception: Execute');
+    except
+      on E: EdNotImplemented do ;
+    end;
+    // the reads
+    try
+      B.Open;
+      Fail('Expected exception: Open');
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      MustRaise('Count', B.Count);
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      B.First;
+      Fail('Expected exception: First');
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      MustRaise('EOF', B.EOF);
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      B.Next;
+      Fail('Expected exception: Next');
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      MustRaise('Fields', B.Fields);
+    except
+      on E: EdNotImplemented do ;
+    end;
+    // Opf.Apply / Opf.Commit / Opf.Rollback / Opf.Discard
+    try
+      B.Apply;
+      Fail('Expected exception: Apply');
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      B.Commit;
+      Fail('Expected exception: Commit');
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      B.Rollback;
+      Fail('Expected exception: Rollback');
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      B.Undo;
+      Fail('Expected exception: Undo');
+    except
+      on E: EdNotImplemented do ;
+    end;
+  finally
+    B.Free;
+  end;
+end;
+
+procedure TTestDOpf.TestPassiveTransactionLookToleratesMissingInTransaction;
+var
+  C: TMyConnection;
+begin
+  // TMyConnection runs over the bare TdConnectionBroker, which has no
+  // InTransaction. The passive transaction look of a connection
+  // (NoteTransactionState) is the one place that tolerates the missing
+  // member: it catches EdNotImplemented and counts nothing from then on.
+  // Asked for directly - InTransaction itself, StartTransaction - the
+  // same missing member still raises
+  C := TMyConnection.Create(nil);
+  try
+    C.NoteTransactionState;
+    C.NoteTransactionState;
+    AssertEquals('nothing is counted without InTransaction', 0,
+      C.TransactionsEnded);
+    try
+      C.InTransaction;
+      Fail('Expected exception: InTransaction');
+    except
+      on E: EdNotImplemented do ;
+    end;
+    try
+      C.StartTransaction;
+      Fail('Expected exception: StartTransaction');
+    except
+      on E: EdNotImplemented do ;
+    end;
+  finally
+    C.Free;
   end;
 end;
 
