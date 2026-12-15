@@ -24,6 +24,14 @@ type
     FCon: TdSQLdbConnector;
     FOpf: TPersonOpf;
     procedure AssertRowCount(AExpected: Integer);
+    // The bodies of the tests on an Apply inside a scope: the write, the
+    // Apply that ends the scope's transaction, then what the scope makes
+    // of what follows
+    procedure AddApplyAndRaiseProc;
+    procedure AddApplyAddProc;
+    // The inner scope of the nested-scope tests: it joins the outer's
+    procedure InnerScopeProc;
+    procedure InnerScopeThenFailProc;
   public
     procedure AddPersonProc;
     procedure AddPersonAndRaiseProc;
@@ -40,13 +48,20 @@ type
     procedure TestStrictOpenWithWriteStatementRequiresExplicit;
     procedure TestStrictRefreshWithPendingEditRequiresExplicit;
     procedure TestStrictRunInTransactionAfterRead;
+    procedure TestStrictRunInTransactionAfterReadRollsBack;
     procedure TestExplicitTransactionApplyCommits;
     procedure TestRunInTransactionCommits;
     procedure TestRunInTransactionRollsBack;
     procedure TestRunInTransactionJoinsAmbientTransaction;
+    procedure TestRunInTransactionCommitsAmbientImplicitTransaction;
     procedure TestRunInTransactionJoinRollsBackAmbient;
+    procedure TestNestedRunInTransactionCommitsWithOuter;
+    procedure TestNestedRunInTransactionRollsBackWithOuter;
     procedure TestCommitIfActiveClosesReadTransaction;
     procedure TestConnectionCountsTransactionEnds;
+    // An Apply inside a scope ends the scope's transaction (the README FAQ)
+    procedure TestApplyInsideScopeStaysCommittedOnFailure;
+    procedure TestStrictWriteAfterApplyInsideScopeIsRefused;
   end;
 
 implementation
@@ -372,6 +387,13 @@ procedure TTestTransactions.TestStrictRunInTransactionAfterRead;
 var
   pers: TPersonOpf.TEntities;
 begin
+  // The trap of dOPF 4.0: a read auto-starts SQLdb's implicit transaction.
+  // It is nobody's - but the scope joined it and declared it explicit, so
+  // its write went through the strict guard, and on success it left the
+  // transaction open as if an owner would commit it. There was no owner:
+  // the connection ended with a rollback, the row was gone. An implicit
+  // transaction is adopted by the scope, like StartTransaction does, and
+  // committed by it
   FCon.StrictTransactions := True;
   try
     pers := TPersonOpf.TEntities.Create;
@@ -380,12 +402,41 @@ begin
     finally
       pers.Free;
     end;
-    // joins the ambient transaction and takes responsibility for it
-    FCon.RunInTransaction(@AddPersonProc);
-    AssertTrue(FCon.InTransaction);
-    AssertTrue(FCon.ExplicitTransaction);
-    FOpf.Apply;
-    AssertRowCount(1);
+    AssertTrue('the read left a transaction open', FCon.InTransaction);
+    AssertFalse('an implicit one: nobody started it', FCon.ExplicitTransaction);
+    FCon.RunInTransaction(@AddPersonProc); // the write: past the strict guard
+    AssertFalse('the scope committed the transaction it adopted',
+      FCon.InTransaction);
+    AssertFalse(FCon.ExplicitTransaction);
+    AssertRowCount(1); // committed, not left open for a rollback
+  finally
+    FCon.StrictTransactions := False;
+  end;
+end;
+
+procedure TTestTransactions.TestStrictRunInTransactionAfterReadRollsBack;
+var
+  pers: TPersonOpf.TEntities;
+begin
+  // adopted, joined or started: a failing scope rolls the whole
+  // transaction back and re-raises
+  FCon.StrictTransactions := True;
+  try
+    pers := TPersonOpf.TEntities.Create;
+    try
+      FOpf.List(pers); // a read auto-starts the implicit transaction
+    finally
+      pers.Free;
+    end;
+    try
+      FCon.RunInTransaction(@AddPersonAndRaiseProc);
+      Fail('Expected exception');
+    except
+      on E: Exception do
+        AssertTrue(E.Message = 'boom');
+    end;
+    AssertFalse(FCon.InTransaction);
+    AssertRowCount(0);
   finally
     FCon.StrictTransactions := False;
   end;
@@ -427,12 +478,31 @@ end;
 
 procedure TTestTransactions.TestRunInTransactionJoinsAmbientTransaction;
 begin
+  // An explicit transaction has an owner: the scope joins it and leaves
+  // it open on success - the owner commits
+  FCon.StartTransaction;
+  FOpf.Entity.Name := 'ambient';
+  FOpf.Add;
+  FCon.RunInTransaction(@AddPersonProc); // joins it
+  AssertTrue(FCon.InTransaction); // still open for the owner
+  AssertTrue(FCon.ExplicitTransaction);
+  FOpf.Apply; // commits both writes
+  AssertRowCount(2);
+end;
+
+procedure TTestTransactions.TestRunInTransactionCommitsAmbientImplicitTransaction;
+begin
+  // An implicit transaction has no owner, whatever started it - here a
+  // write in the compatibility mode. The scope adopts it together with
+  // what ran in it before, and commits both
   FCon.StrictTransactions := False; // the ambient write must auto-start one
   FOpf.Entity.Name := 'ambient';
   FOpf.Add; // auto-starts the shared transaction
-  FCon.RunInTransaction(@AddPersonProc); // joins it
-  AssertTrue(FCon.InTransaction); // still open for the owner
-  FOpf.Apply; // commits both writes
+  AssertTrue(FCon.InTransaction);
+  AssertFalse(FCon.ExplicitTransaction);
+  FCon.RunInTransaction(@AddPersonProc); // adopts it
+  AssertFalse('the scope committed the transaction it adopted',
+    FCon.InTransaction);
   AssertRowCount(2);
 end;
 
@@ -450,6 +520,29 @@ begin
   end;
   AssertFalse(FCon.InTransaction);
   AssertRowCount(0); // the ambient write was rolled back too
+end;
+
+procedure TTestTransactions.TestNestedRunInTransactionCommitsWithOuter;
+begin
+  // the transaction of the outer scope is explicit: the inner scope
+  // joins it and commits nothing itself
+  FCon.RunInTransaction(@InnerScopeProc);
+  AssertFalse(FCon.InTransaction);
+  AssertRowCount(1);
+end;
+
+procedure TTestTransactions.TestNestedRunInTransactionRollsBackWithOuter;
+begin
+  // what the inner scope wrote is still the outer's to roll back
+  try
+    FCon.RunInTransaction(@InnerScopeThenFailProc);
+    Fail('Expected exception');
+  except
+    on E: Exception do
+      AssertTrue(E.Message = 'outer boom');
+  end;
+  AssertFalse(FCon.InTransaction);
+  AssertRowCount(0);
 end;
 
 procedure TTestTransactions.TestCommitIfActiveClosesReadTransaction;
@@ -516,6 +609,77 @@ begin
     AssertEquals(Ended + 5, FCon.TransactionsEnded);
   finally
     Q.Free;
+  end;
+end;
+
+procedure TTestTransactions.AddApplyAndRaiseProc;
+begin
+  AddPersonProc;
+  FOpf.Apply; // ends the transaction the scope is responsible for
+  raise Exception.Create('boom');
+end;
+
+procedure TTestTransactions.AddApplyAddProc;
+begin
+  AddPersonProc;
+  FOpf.Apply; // ends the transaction the scope is responsible for
+  AddPersonProc;
+end;
+
+procedure TTestTransactions.InnerScopeProc;
+begin
+  FCon.RunInTransaction(@AddPersonProc); // joins the transaction of the outer
+end;
+
+procedure TTestTransactions.InnerScopeThenFailProc;
+begin
+  FCon.RunInTransaction(@AddPersonProc); // joined: commits nothing itself
+  AssertTrue('the inner scope left the transaction to its owner',
+    FCon.InTransaction);
+  raise Exception.Create('outer boom');
+end;
+
+procedure TTestTransactions.TestApplyInsideScopeStaysCommittedOnFailure;
+begin
+  // The README FAQ: an Apply inside the scope ends the transaction the
+  // scope is responsible for. The scope's rollback then has nothing to
+  // undo - what the Apply committed is committed for good, although the
+  // scope reports a failure
+  FCon.StrictTransactions := True;
+  try
+    try
+      FCon.RunInTransaction(@AddApplyAndRaiseProc);
+      Fail('Expected exception');
+    except
+      on E: Exception do
+        AssertTrue(E.Message = 'boom');
+    end;
+    AssertFalse(FCon.InTransaction);
+    AssertRowCount(1); // the Apply's row survived the scope's rollback
+  finally
+    FCon.StrictTransactions := False;
+  end;
+end;
+
+procedure TTestTransactions.TestStrictWriteAfterApplyInsideScopeIsRefused;
+begin
+  // ...and after that Apply no explicit transaction is active anymore:
+  // under the strict default the next write of the same body is refused.
+  // The scope itself does not fail on its closing commit - the SQLdb
+  // broker commits nothing without an active transaction
+  FCon.StrictTransactions := True;
+  try
+    try
+      FCon.RunInTransaction(@AddApplyAddProc);
+      Fail('Expected exception');
+    except
+      on E: EdQuery do
+        AssertTrue(Pos('explicit transaction', E.Message) > 0);
+    end;
+    AssertFalse(FCon.InTransaction);
+    AssertRowCount(1); // the row before the Apply; the refused one is not there
+  finally
+    FCon.StrictTransactions := False;
   end;
 end;
 

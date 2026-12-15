@@ -496,15 +496,16 @@ type
     procedure Commit;
     procedure Rollback;
     function InTransaction: Boolean;
-    // The connection's scope (join an active transaction, otherwise run
-    // and commit one of its own; a failure rolls back) with both
-    // journals following the outcome: rows deleted inside a scope that
-    // rolled back are tracked again, and the statements its flushes ran
-    // are pending again (the whole ambient transaction when the scope
-    // joined) - those of the transaction the rollback ends alone: what
-    // a transaction committed before it left behind, or the body
-    // committed itself, stays gone. Refused with EdOpf from inside a
-    // write event of a flush, and with EdConnection without a body
+    // The connection's scope (join an explicit transaction, otherwise
+    // run - or adopt the implicit one a read left open - and commit one
+    // of its own; a failure rolls back) with both journals following the
+    // outcome: rows deleted inside a scope that rolled back are tracked
+    // again, and the statements its flushes ran are pending again (the
+    // whole ambient transaction when the scope joined) - those of the
+    // transaction the rollback ends alone: what a transaction committed
+    // before it left behind, or the body committed itself, stays gone.
+    // Refused with EdOpf from inside a write event of a flush, and with
+    // EdConnection without a body
     procedure RunInTransaction(AProc: TdTransactionProc);
     // The deferred writes: an entity registered here is written at Flush,
     // not at call time. Track turns the dirty check on for it (a snapshot
@@ -1679,11 +1680,13 @@ begin
   // what the journals hold of transactions that are over is not this
   // scope's to put back should it fail (see RetireEndedTransaction)
   RetireEndedTransaction;
-  // the scope either joins an active transaction (its owner commits or
+  // the scope either joins an explicit transaction (its owner commits or
   // rolls it back later - through this session, which reconciles the
-  // journals itself) or runs one of its own: success commits it, a
-  // failure rolls it back. Both journals follow that outcome
-  Joined := FConnection.InTransaction;
+  // journals itself) or ends one itself: the one it started, or the
+  // implicit one it adopted - a read leaves one open that is nobody's to
+  // commit. Success commits it, a failure rolls it back. Both journals
+  // follow that outcome
+  Joined := FConnection.InTransaction and FConnection.ExplicitTransaction;
   FScopeProc := AProc;
   FScopeTransactionOpen := False; // until the body fails inside one
   try

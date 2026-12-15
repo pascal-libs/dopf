@@ -187,7 +187,8 @@ type
     property Connected: Boolean read GetConnected write SetConnected;
     property StrictTransactions: Boolean read FStrictTransactions
       write FStrictTransactions default True;
-    // True from StartTransaction/RunInTransaction until the transaction ends.
+    // True from StartTransaction/RunInTransaction - for a transaction
+    // they started or adopted - until the transaction ends.
     property ExplicitTransaction: Boolean read GetExplicitTransaction;
   published
     property Driver: string read GetDriver write SetDriver;
@@ -1381,31 +1382,40 @@ end;
 
 procedure TdGConnection.RunInTransaction(AProc: TdTransactionProc);
 var
-  Joined: Boolean;
+  Active, Joined: Boolean;
 begin
   CheckBroker;
   if not Assigned(AProc) then
     raise EdConnection.Create(
       'RunInTransaction: the procedure is not assigned.');
   // SQLdb starts the shared transaction implicitly on the first statement,
-  // so an "already active" transaction is the normal case: join it instead
-  // of failing. On error the whole transaction is rolled back; on success it
-  // stays open for its owner to commit.
-  Joined := InTransaction;
+  // so an "already active" transaction is the normal case, and who started
+  // it decides what the scope does with it. An explicit one - opened by
+  // StartTransaction or by an outer scope - has an owner: the scope joins
+  // it and, on success, leaves it open for that owner to commit. An
+  // implicit one - a read before the scope - is nobody's: the writes of
+  // the scope pass the strict guard because the scope declares the
+  // transaction explicit, and nobody would ever commit them. So the scope
+  // adopts it, exactly like StartTransaction does, and commits it itself.
+  // On error the whole transaction is rolled back either way
+  Active := InTransaction;
+  Joined := Active and ExplicitTransaction;
   if Joined then
-  begin
-    FLogger.Log(ltTransaction, 'Trying Connection.RunInTransaction (joined)');
-    // the scope takes responsibility for the ambient transaction, exactly
-    // like StartTransaction adopting it
-    FExplicitTransaction := True;
-  end
+    FLogger.Log(ltTransaction, 'Trying Connection.RunInTransaction (joined)')
   else
   begin
-    FLogger.Log(ltTransaction, 'Trying Connection.RunInTransaction');
+    if Active then
+      FLogger.Log(ltTransaction,
+        'Trying Connection.RunInTransaction (adopted)')
+    else
+      FLogger.Log(ltTransaction, 'Trying Connection.RunInTransaction');
+    // starts a transaction, or adopts the active implicit one and makes
+    // it explicit: either way the scope answers for it from here
     StartTransaction;
   end;
   try
     AProc;
+    // the transaction the scope started or adopted is its own to end
     if not Joined then
       Commit;
   except

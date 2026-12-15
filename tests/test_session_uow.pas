@@ -162,6 +162,9 @@ type
     // flushes the queued insert of FScopeFirst, commits through the
     // connection directly, then fails
     procedure FlushCommitDirectAndRaise;
+    // inserts at once, applies through the session - which ends the
+    // transaction of the scope - then fails
+    procedure ApplyAndRaise;
   public
     procedure SetUp; override;
     procedure TearDown; override;
@@ -206,6 +209,8 @@ type
     procedure TestEditAfterFlushedInsertUpdates;
     procedure TestRunInTransactionRestoresEvictedRow;
     procedure TestRunInTransactionRetiresEvictionsOnCommit;
+    procedure TestRunInTransactionAfterReadCommits;
+    procedure TestJoinedScopeLeavesEvictionToOwner;
     procedure TestSaveWithRelationsFollowsDeferred;
     procedure TestSaveWithRelationsUpdateFollowsDeferred;
     procedure TestSaveWithRelationsImmediateByDefault;
@@ -225,6 +230,7 @@ type
     procedure TestFailingScopeRequeuesOnlyItsLastTransaction;
     procedure TestScopeRollbackLeavesWorkCommittedFromWriteEvent;
     procedure TestScopeRollbackLeavesWhatItsBodyCommitted;
+    procedure TestScopeLeavesWhatItsBodyApplied;
     procedure TestScopeRollbackRestoresInsertBeforeItsUpdate;
     procedure TestFreeingOpfDropsItsExecutedWork;
   end;
@@ -2328,6 +2334,111 @@ begin
   finally
     E.Free;
   end;
+end;
+
+procedure TTestSessionUow.ApplyAndRaise;
+begin
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  FSess.Apply; // ends the transaction the scope is responsible for
+  raise EUowCallback.Create('abort the scope');
+end;
+
+{ A scope over an implicit transaction, and one over an explicit one }
+
+procedure TTestSessionUow.TestRunInTransactionAfterReadCommits;
+var
+  L: TPersonUowOpf.TEntities;
+begin
+  // the trap of dOPF 4.0 at the session: a read left SQLdb's implicit
+  // transaction open - nobody's. The scope joined it and left it open on
+  // success, as if an owner would commit it, and took itself for a joined
+  // scope: nothing was committed and the eviction stayed restorable. The
+  // scope adopts the implicit transaction and commits it, the journals
+  // follow as for a transaction of its own: the eviction is final
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  PersonOpf.Entity.Name := 'Renat';
+  PersonOpf.Add;
+  FSess.Commit;
+  FTracked := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(FTracked));
+    AssertEquals('both rows are tracked', 2, TrackedPersons);
+    AssertTrue('the read left the implicit transaction open',
+      FSess.InTransaction);
+    AssertFalse(FSess.Connection.ExplicitTransaction);
+    FSess.RunInTransaction(@RemoveFirstTracked);
+    AssertFalse('the scope committed the transaction it adopted',
+      FSess.InTransaction);
+    AssertEquals('the deleted row is not tracked anymore', 1,
+      TrackedPersons);
+    AssertPersonCount(1, 'one row is left');
+    // the eviction is final: a later rollback restores only its own delete
+    FSess.StartTransaction;
+    PersonOpf.Remove(FindTracked('Renat'));
+    AssertEquals(0, TrackedPersons);
+    FSess.Rollback;
+    AssertEquals('the rolled-back delete is restored', 1, TrackedPersons);
+    L := TPersonUowOpf.TEntities.Create;
+    try
+      AssertTrue(PersonOpf.List(L));
+      AssertEquals('one row loads', 1, L.Count);
+      AssertTrue('the restored row resolves to its original instance',
+        L[0] = FindTracked('Renat'));
+    finally
+      L.Free;
+    end;
+  finally
+    FreeAndNil(FTracked);
+  end;
+end;
+
+procedure TTestSessionUow.TestJoinedScopeLeavesEvictionToOwner;
+begin
+  // an explicit transaction has an owner: the scope joins it, and the
+  // outcome of its delete is the owner's - back on the owner's rollback,
+  // final on the owner's commit
+  PersonOpf.Entity.Name := 'Waldir';
+  PersonOpf.Add;
+  PersonOpf.Entity.Name := 'Renat';
+  PersonOpf.Add;
+  FSess.Commit;
+  FTracked := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(FTracked));
+    AssertEquals('both rows are tracked', 2, TrackedPersons);
+    FSess.Commit; // close the read's transaction: the owner opens its own
+    FSess.StartTransaction;
+    FSess.RunInTransaction(@RemoveFirstTracked);
+    AssertTrue('the scope left the transaction to its owner',
+      FSess.InTransaction);
+    AssertTrue(FSess.Connection.ExplicitTransaction);
+    AssertEquals('the row is deleted, not final yet', 1, TrackedPersons);
+    FSess.Rollback; // the owner rolls back
+    AssertEquals('the eviction comes back with the owner''s rollback', 2,
+      TrackedPersons);
+    AssertPersonCount(2);
+    FSess.StartTransaction;
+    FSess.RunInTransaction(@RemoveFirstTracked);
+    FSess.Commit; // the owner commits
+    AssertEquals('the eviction is final after the owner''s commit', 1,
+      TrackedPersons);
+    AssertPersonCount(1);
+  finally
+    FreeAndNil(FTracked);
+  end;
+end;
+
+procedure TTestSessionUow.TestScopeLeavesWhatItsBodyApplied;
+begin
+  // the README FAQ: an Apply inside the scope - the session's is Flush +
+  // Commit - ends the transaction the scope is responsible for. The
+  // scope's rollback after the failure then has nothing to undo, and
+  // nothing is put back into the queue
+  RunFailingScope(@ApplyAndRaise);
+  AssertPersonCount(1, 'what the Apply committed is committed for good');
+  AssertEquals('nothing is queued again', 0, FSess.PendingCount);
 end;
 
 initialization

@@ -39,8 +39,11 @@ type
     procedure TestCommitIfActive;
     procedure TestRunInTransactionCommits;
     procedure TestRunInTransactionRollsBackOnException;
+    procedure TestRunInTransactionCommitsImplicitTransaction;
+    procedure TestRunInTransactionAdoptedRollsBackOnException;
     procedure TestRunInTransactionJoinsActiveTransaction;
     procedure TestRunInTransactionJoinRollsBackOnException;
+    procedure TestNestedRunInTransactionCommitsOnce;
     procedure TestRunInTransactionRequiresProc;
   end;
 
@@ -82,6 +85,36 @@ type
 
   TMyQueryConnection = class(specialize TdGConnection<TMyConnBroker, TdLogger>);
   TMyQuery = class(specialize TdGQuery<TMyQueryBroker, TMyQueryConnection>);
+
+  { TMyWritingQueryBroker / TMyWritingQuery - the write of the scope tests:
+    Post is counted and runs no SQL. The strict guard in front of it is
+    the point - the write gets through only inside an explicit transaction }
+  TMyWritingQueryBroker = class(TMyQueryBroker)
+  public
+    PostCount: Integer;
+    procedure Post; override;
+  end;
+
+  TMyWritingQuery = class(specialize TdGQuery<TMyWritingQueryBroker,
+    TMyQueryConnection>);
+
+  { TScopeBodies - the bodies of the scope tests. A RunInTransaction body
+    is a method of an object: these carry the connection and the write
+    query of their test as fields }
+  TScopeBodies = class
+  public
+    Connection: TMyQueryConnection;
+    WriteQuery: TMyWritingQuery;
+    // What InnerScope saw when the inner scope returned: whether the
+    // transaction was still open
+    InnerLeftOpen: Boolean;
+    // The write query is created for AConnection and freed with the body
+    constructor Create(AConnection: TMyQueryConnection);
+    destructor Destroy; override;
+    procedure Write;
+    procedure WriteAndRaise;
+    procedure InnerScope;
+  end;
 
   { The entity-query flavor an OPF may be built over: the regression
     fixture for the owner/connection split keeping FEntity initialized }
@@ -145,6 +178,11 @@ end;
 procedure TMyQueryBroker.Apply;
 begin
   Inc(ApplyCount);
+end;
+
+procedure TMyWritingQueryBroker.Post;
+begin
+  Inc(PostCount);
 end;
 
 procedure TTestDOpf.TestConnectionBrokerConnect;
@@ -855,19 +893,141 @@ begin
   end;
 end;
 
+{ TScopeBodies }
+
+constructor TScopeBodies.Create(AConnection: TMyQueryConnection);
+begin
+  inherited Create;
+  Connection := AConnection;
+  WriteQuery := TMyWritingQuery.Create(AConnection);
+end;
+
+destructor TScopeBodies.Destroy;
+begin
+  WriteQuery.Free;
+  inherited Destroy;
+end;
+
+procedure TScopeBodies.Write;
+begin
+  WriteQuery.Post; // the write: past the strict guard
+end;
+
+procedure TScopeBodies.WriteAndRaise;
+begin
+  Write;
+  raise Exception.Create('boom');
+end;
+
+procedure TScopeBodies.InnerScope;
+begin
+  // the inner scope joins the transaction of the outer one
+  Connection.RunInTransaction(@Write);
+  // whether it left the transaction to its owner - the test asserts it
+  // (an assertion is the test's to raise)
+  InnerLeftOpen := Connection.InTransaction;
+  Write; // the outer goes on writing in it
+end;
+
+{ The scopes }
+
+procedure TTestDOpf.TestRunInTransactionCommitsImplicitTransaction;
+var
+  C: TMyQueryConnection;
+  Bodies: TScopeBodies;
+begin
+  // The trap of dOPF 4.0: a read left SQLdb's implicit transaction open.
+  // It is nobody's - but the scope joined it and declared it explicit, so
+  // its write went through the strict guard, and on success it left the
+  // transaction open as if an owner would commit it. There was no owner:
+  // the write was never committed. The scope adopts an implicit
+  // transaction, like StartTransaction does, and commits it itself
+  C := TMyQueryConnection.Create(nil);
+  try
+    GBrokerConnection := nil;
+    GBrokerConnectionSet := False;
+    C.Broker.InTx := True; // as a read left it: implicit, nobody's
+    AssertTrue(C.InTransaction);
+    AssertFalse(C.ExplicitTransaction);
+    Bodies := TScopeBodies.Create(C);
+    try
+      try
+        Bodies.WriteQuery.Post; // outside a scope the strict guard stops it
+        Fail('Expected exception');
+      except
+        on E: EdQuery do
+          AssertTrue(Pos('explicit transaction', E.Message) > 0);
+      end;
+      C.RunInTransaction(@Bodies.Write);
+      AssertTrue('the write went through the strict guard',
+        Bodies.WriteQuery.Broker.PostCount = 1);
+      AssertTrue('no second Begin: the transaction was adopted',
+        C.Broker.StartCount = 0);
+      AssertTrue('the scope committed what it adopted',
+        C.Broker.CommitCount = 1);
+      AssertTrue(C.Broker.RollbackCount = 0);
+      AssertFalse('nothing is left open', C.InTransaction);
+      AssertFalse(C.ExplicitTransaction);
+    finally
+      Bodies.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TTestDOpf.TestRunInTransactionAdoptedRollsBackOnException;
+var
+  C: TMyQueryConnection;
+  Bodies: TScopeBodies;
+begin
+  // the adopted transaction is the scope's to roll back, as a started one
+  C := TMyQueryConnection.Create(nil);
+  try
+    GBrokerConnection := nil;
+    GBrokerConnectionSet := False;
+    C.Broker.InTx := True; // implicit, nobody's
+    Bodies := TScopeBodies.Create(C);
+    try
+      try
+        C.RunInTransaction(@Bodies.WriteAndRaise);
+        Fail('Expected exception');
+      except
+        on E: Exception do
+          AssertTrue(E.Message = 'boom');
+      end;
+      AssertTrue(Bodies.WriteQuery.Broker.PostCount = 1);
+      AssertTrue(C.Broker.StartCount = 0); // adopted
+      AssertTrue(C.Broker.RollbackCount = 1); // the whole transaction
+      AssertTrue(C.Broker.CommitCount = 0);
+      AssertFalse(C.InTransaction);
+      AssertFalse(C.ExplicitTransaction);
+    finally
+      Bodies.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
 procedure TTestDOpf.TestRunInTransactionJoinsActiveTransaction;
 var
   C: TMyQueryConnection;
 begin
+  // An explicit transaction has an owner: the scope joins it and leaves
+  // it open on success - the owner commits
   C := TMyQueryConnection.Create(nil);
   try
-    C.Broker.InTx := True; // ambient transaction (auto-started by SQLdb)
+    C.StartTransaction;
     C.RunInTransaction(@NoopProc);
-    AssertTrue(C.Broker.StartCount = 0);  // did not start another one
+    AssertTrue(C.Broker.StartCount = 1);  // the owner's, no second one
     AssertTrue(C.Broker.CommitCount = 0); // the owner commits
     AssertTrue(C.Broker.RollbackCount = 0);
     AssertTrue(C.InTransaction); // still open
-    AssertTrue(C.ExplicitTransaction); // the scope adopted it
+    AssertTrue(C.ExplicitTransaction); // and the owner's to end
+    C.Commit;
+    AssertTrue(C.Broker.CommitCount = 1);
+    AssertFalse(C.InTransaction);
   finally
     C.Free;
   end;
@@ -879,7 +1039,7 @@ var
 begin
   C := TMyQueryConnection.Create(nil);
   try
-    C.Broker.InTx := True;
+    C.StartTransaction; // an explicit one: joined
     try
       C.RunInTransaction(@RaisingProc);
       Fail('Expected exception');
@@ -890,6 +1050,38 @@ begin
     AssertTrue(C.Broker.RollbackCount = 1); // the whole transaction
     AssertTrue(C.Broker.CommitCount = 0);
     AssertFalse(C.InTransaction);
+    AssertFalse(C.ExplicitTransaction);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TTestDOpf.TestNestedRunInTransactionCommitsOnce;
+var
+  C: TMyQueryConnection;
+  Bodies: TScopeBodies;
+begin
+  // the transaction of the outer scope - started or adopted - is
+  // explicit: the inner scope joins it as any other and commits nothing
+  // itself
+  C := TMyQueryConnection.Create(nil);
+  try
+    GBrokerConnection := nil;
+    GBrokerConnectionSet := False;
+    Bodies := TScopeBodies.Create(C);
+    try
+      C.Broker.InTx := True; // the outer adopts the implicit transaction
+      C.RunInTransaction(@Bodies.InnerScope);
+      AssertTrue('the inner scope left the transaction to its owner',
+        Bodies.InnerLeftOpen);
+      AssertTrue('both scopes wrote', Bodies.WriteQuery.Broker.PostCount = 2);
+      AssertTrue(C.Broker.StartCount = 0); // adopted, never started
+      AssertTrue('the outer scope committed once', C.Broker.CommitCount = 1);
+      AssertTrue(C.Broker.RollbackCount = 0);
+      AssertFalse(C.InTransaction);
+    finally
+      Bodies.Free;
+    end;
   finally
     C.Free;
   end;

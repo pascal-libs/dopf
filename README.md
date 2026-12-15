@@ -722,9 +722,9 @@ The rules, in detail:
   Two later registrations stand in the way of that: a `Delete` registered
   after the statement that wrote the entity (a rolled-back insert leaves
   it nothing to delete), and a registration made for an entity whose
-  delete the scope ran. A scope that joined rolls back the whole
-  ambient transaction, so what earlier flushes wrote into it comes back
-  to the queue as well.
+  delete the scope ran. A scope that found a transaction open — joined
+  or adopted — rolls back the whole of it, so what earlier flushes wrote
+  into that transaction comes back to the queue as well.
 - The session's `Commit` retires these records together with the
   eviction records (a scope of its own does so at its commit).
 - A transaction can end without the session — a commit through the
@@ -860,9 +860,22 @@ end;
 con.RunInTransaction(@SaveAll); // atomic: Commit on success, Rollback on error
 ```
 
-If a transaction is already active, `RunInTransaction` joins it: the callback
-runs inside it, an error rolls back the whole transaction, and on success the
-transaction is left open for its owner to commit. A missing callback raises
+When a transaction is already active, what `RunInTransaction` does with it
+depends on who started it:
+
+- An **explicit** transaction — opened with `StartTransaction` or by an outer
+  `RunInTransaction` — is joined: the callback runs inside it, an error rolls
+  back the whole transaction, and on success it is left open for its owner to
+  commit.
+- An **implicit** transaction — the one SQLdb starts on the first statement,
+  so a read before the scope leaves one open — is adopted: the scope makes it
+  its own and commits it on success, an error rolls it back. Nobody else
+  would commit it: an implicit transaction has no owner.
+
+Either way the promise holds — Commit on success, Rollback on error: the
+transaction the scope started or adopted is committed when the scope
+returns, the one it joined by its owner, and no write is left in an open
+transaction that nobody would commit. A missing callback raises
 `EdConnection`.
 
 ### StrictTransactions
@@ -929,7 +942,8 @@ default strict mode — that is:
 
 The contract is pinned by `TTestDOpf` in `tests/test_dopf.pas`, whose `TMyConnBroker`
 and `TMyQueryBroker` are a minimal hand-written adapter (the transaction calls,
-`GetConnection`/`SetConnection` and `Apply` — nothing more).
+`GetConnection`/`SetConnection` and `Apply` — nothing more; the scope tests add a
+counted `Post` of their own on top of it).
 
 `brokers/dsqldbbroker.pas` is the worked example over fcl-db's SQLdb:
 `TdSQLdbConnectionBroker` and `TdSQLdbQueryBroker` subclass the two brokers,
@@ -957,5 +971,16 @@ criteria-pagination refusal.
   `Commit`, and it refuses when after the flush no transaction is active — nothing was
   queued and none is open — instead of silently doing nothing. Open the unit of work
   with `StartTransaction` before the writes, or call `Flush` alone.
+- **An `Apply` inside a `RunInTransaction` scope ends the scope's
+  transaction early.** Every `Apply` — the query's, the OPF's, a session's
+  (`Flush` + `Commit`) — commits the transaction it runs in, the scope's
+  included: the explicit unit is over, and under the strict default the
+  next write of the same callback raises `EdQuery`. The scope itself does
+  not fail on its closing commit — with the SQLdb broker a commit without
+  an active transaction does nothing — but the scope is no longer atomic:
+  a failure after the `Apply` rolls back only what came after it, what the
+  `Apply` committed stays committed. Commit in one place: either let the
+  callback only write (a session calls `Flush`, not `Apply`) and the scope
+  commit, or commit through `Apply` outside a scope.
 - **A search the criteria API cannot express.** Keep the explicit SQL in the
   `Search`/`List` overloads that take it — `Find` takes criteria only.
