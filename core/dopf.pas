@@ -2727,8 +2727,10 @@ begin
     FQuery.SQL.Add(FQuery.Broker.LimitClause(ACriteria.LimitCount,
       ACriteria.LimitOffset));
   // The bindings go in after the full statement text: the SQLdb engine
-  // parses the named placeholders out of the SQL (the order Search uses)
-  TdCriteriaBuilder.ApplyBindings(Bindings, FQuery.Params);
+  // parses the named placeholders out of the SQL (the order Search uses).
+  // The codec goes with them: string values are UTF-8 bytes in memory
+  // (ApplyBindings decodes like dSetParams does for the entity parameters)
+  TdCriteriaBuilder.ApplyBindings(Bindings, FQuery.Params, FQuery.UseUtf8);
   FQuery.Open;
   Result := FQuery.Count > 0;
   if Result then

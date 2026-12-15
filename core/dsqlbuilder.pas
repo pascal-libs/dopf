@@ -255,9 +255,15 @@ type
       out ABindings: TdParamBindings): string;
     // Applies the BuildWhere bindings to AParams: placeholders the broker
     // parsed out of the statement text are filled, the missing ones are
-    // created. Call after the whole SQL text is in place, before Open
+    // created. AUseUtf8 carries the query's codec (dSetParams applies the
+    // same conversion for the entity property parameters): string values
+    // travel as UTF-8 bytes in memory, so the raw AsString assignment
+    // would have the driver re-encode the bytes through the system code
+    // page and the criterion stops matching the stored text - with the
+    // flag the value is decoded first. Call after the whole SQL text is
+    // in place, before Open
     class procedure ApplyBindings(const ABindings: TdParamBindings;
-      AParams: TParams);
+      AParams: TParams; const AUseUtf8: Boolean = False);
     // Renders the ORDER BY list (without the 'order by' keyword; '' for none)
     class function BuildOrderBy(ACriteria: TdCriteria;
       const AFieldQuote: String): string;
@@ -1292,10 +1298,12 @@ begin
 end;
 
 class procedure TdCriteriaBuilder.ApplyBindings(
-  const ABindings: TdParamBindings; AParams: TParams);
+  const ABindings: TdParamBindings; AParams: TParams;
+  const AUseUtf8: Boolean);
 var
   I: Integer;
   P: TParam;
+  S: string;
 begin
   if not Assigned(AParams) then
     raise EdSqlBuilder.Create('AParams must not be nil.');
@@ -1312,7 +1320,17 @@ begin
       ftCurrency: P.AsCurrency := ABindings[I].Value;
       ftBoolean: P.AsBoolean := ABindings[I].Value;
       ftDateTime: P.AsDateTime := ABindings[I].Value;
-      ftString: P.AsString := ABindings[I].Value;
+      // dSetParams's codec: the UTF-8 bytes are decoded before the
+      // assignment (see the interface comment); the plain variant
+      // assignment would re-encode them through the system code page
+      ftString:
+        begin
+          S := ABindings[I].Value;
+          if AUseUtf8 then
+            P.AsString := UTF8Decode(S)
+          else
+            P.AsString := S;
+        end;
     end;
   end;
 end;

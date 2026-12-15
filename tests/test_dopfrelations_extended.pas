@@ -5,7 +5,7 @@ unit test_dOpfRelations_Extended;
 interface
 
 uses
-  fpcunit, testregistry, dOpfRelations, dSQLdbBroker,
+  fpcunit, testregistry, dOpfRelations, dSQLdbBroker, dsqlbuilder,
   Classes, SysUtils, fgl, Contnrs, DB, dUtils;
 
 type
@@ -204,6 +204,7 @@ type
   published
     procedure TestRelationLoadsCarryTheFacadeUseUtf8;
     procedure TestBatchRelationLoadsCarryTheFacadeUseUtf8;
+    procedure TestCriteriaBindingsCarryTheFacadeUseUtf8;
   end;
 
 implementation
@@ -1469,6 +1470,43 @@ begin
       end;
     finally
       UserList.Free;
+    end;
+  finally
+    Sess.Free;
+  end;
+end;
+
+procedure TTestSessionFacadeCodec.TestCriteriaBindingsCarryTheFacadeUseUtf8;
+var
+  Sess: TdSQLdbSession;
+  Users: TUserFacade;
+  List: TUserFacade.TEntities;
+  Crit: TdCriteria;
+begin
+  // The criteria string bindings must apply the facade's codec exactly
+  // like the entity property parameters do (ApplyBindings vs dSetParams):
+  // with the hand-down missing the raw AsString assignment has the driver
+  // re-encode the UTF-8 bytes through the system code page and the
+  // Cyrillic criterion stops matching the stored text (true on any
+  // system code page: with the codec the row is found everywhere)
+  Sess := TdSQLdbSession.Create(FConnection);
+  try
+    Users := TUserFacade.Create(Sess);
+    Users.Table.Name := 'codec_users';
+    Users.UseUtf8 := True;
+
+    List := TUserFacade.TEntities.Create;
+    Crit := TdCriteria.Create;
+    try
+      AssertTrue('the Cyrillic range criterion finds the row',
+        Users.Find(List, Crit.Gte('Username', 'user-' + AnsiString(#$D0#$96))
+                                  .Lt('Username', 'user-' + AnsiString(#$D0#$97))));
+      AssertTrue('exactly the seeded row is found', List.Count = 1);
+      AssertTrue('the loaded username decodes to the criterion',
+        UTF8Decode(List[0].Username) = UTF8Decode('user-' + AnsiString(#$D0#$96)));
+    finally
+      Crit.Free;
+      List.Free;
     end;
   finally
     Sess.Free;
