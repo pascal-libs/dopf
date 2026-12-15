@@ -2054,6 +2054,13 @@ begin
   // queue there like the facade's own writes. The entries name the engine
   // as their owner, and the engine dies with the facade
   FRelEngine.WorkQueue := WorkQueue;
+  // The codec rides along too: every loader fill reads FQuery.UseUtf8 of
+  // the OPF the call lands on (dGetFields converts the field strings with
+  // it), and the engine's own query defaults to False. Without the
+  // hand-down a session facade with UseUtf8 loads relation strings
+  // through the raw field values - non-ASCII text arrives as the
+  // database driver returned it, not as the facade's codec has it
+  FRelEngine.UseUtf8 := UseUtf8;
   Result := FRelEngine;
 end;
 

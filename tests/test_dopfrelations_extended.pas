@@ -164,6 +164,48 @@ type
     procedure TestMemoryLeaksInRelations;
   end;
 
+  { TTestSessionFacadeCodec - the facade's UseUtf8 is the codec of the
+    relation loads it forwards to the relation engine: the engine's own
+    query defaults to False, so without the hand-down a session facade
+    with UseUtf8 loads relation strings through the raw field values }
+
+  { Codec fixtures: property names match the column names one to one,
+    so the facades' own Get/List statements run against them unchanged }
+  TCodecUser = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FUsername: string;
+  public
+    procedure ConfigureRelations({%H-}aRelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Username: string read FUsername write FUsername;
+  end;
+
+  TCodecPost = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FUserId: Int64;
+    FTitle: string;
+  public
+    procedure ConfigureRelations({%H-}aRelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property UserId: Int64 read FUserId write FUserId;
+    property Title: string read FTitle write FTitle;
+  end;
+
+  TTestSessionFacadeCodec = class(TTestCase)
+  private
+    FConnection: TdSQLdbConnector;
+  protected
+    procedure SetUp; override;
+    procedure TearDown; override;
+  published
+    procedure TestRelationLoadsCarryTheFacadeUseUtf8;
+    procedure TestBatchRelationLoadsCarryTheFacadeUseUtf8;
+  end;
+
 implementation
 
 uses
@@ -1279,6 +1321,160 @@ begin
   end;
 end;
 
+{ TTestSessionFacadeCodec }
+
+type
+  TUserFacade = specialize TdGSQLdbRelationalSessionOpf<TCodecUser>;
+  TPostFacade = specialize TdGSQLdbRelationalSessionOpf<TCodecPost>;
+
+procedure TCodecUser.ConfigureRelations(aRelations: TdRelationList);
+begin
+  HasMany('Posts', TCodecPost, 'codec_posts', 'UserId', 'Id');
+end;
+
+procedure TCodecPost.ConfigureRelations(aRelations: TdRelationList);
+begin
+  BelongsTo('User', TCodecUser, 'codec_users', 'Id', 'UserId');
+end;
+
+procedure TTestSessionFacadeCodec.SetUp;
+var
+  Query: TdSQLdbQuery;
+begin
+  inherited SetUp;
+  FConnection := TdSQLdbConnector.Create(nil);
+  FConnection.Driver := 'sqlite3';
+  FConnection.Database := ':memory:';
+  // relations and the codec, not transactions (see TTestRelationalOpf.SetUp)
+  FConnection.StrictTransactions := False;
+  FConnection.Connect;
+
+  Query := TdSQLdbQuery.Create(FConnection);
+  try
+    Query.SQL.Text :=
+      'CREATE TABLE codec_users (' +
+      '  Id INTEGER PRIMARY KEY,' +
+      '  Username TEXT NOT NULL' +
+      ')';
+    Query.Execute;
+
+    Query.SQL.Text :=
+      'CREATE TABLE codec_posts (' +
+      '  Id INTEGER PRIMARY KEY,' +
+      '  UserId INTEGER,' +
+      '  Title TEXT' +
+      ')';
+    Query.Execute;
+
+    // Non-ASCII seed data, codepage-independent: the UTF-8 bytes of a
+    // Cyrillic Zhe go into the TEXT column as they are; every read below
+    // converts them through the same codec, so the assertions compare the
+    // two reads of a row, not a fixed byte string
+    Query.SQL.Text :=
+      'INSERT INTO codec_users (Id, Username) VALUES (1, ''user-' +
+      AnsiString(#$D0#$96) + ''')';
+    Query.Execute;
+
+    Query.SQL.Text :=
+      'INSERT INTO codec_posts (Id, UserId, Title) VALUES (1, 1, ''post-' +
+      AnsiString(#$D0#$96) + ''')';
+    Query.Execute;
+  finally
+    Query.Free;
+  end;
+end;
+
+procedure TTestSessionFacadeCodec.TearDown;
+begin
+  if Assigned(FConnection) then
+  begin
+    if FConnection.Connected then
+      FConnection.Disconnect;
+    FConnection.Free;
+  end;
+  inherited TearDown;
+end;
+
+procedure TTestSessionFacadeCodec.TestRelationLoadsCarryTheFacadeUseUtf8;
+var
+  Sess: TdSQLdbSession;
+  Users: TUserFacade;
+  Posts: TPostFacade;
+  Loaded: TObject;
+begin
+  // The relation load through the facade must apply the facade's codec
+  // exactly like the direct load of the same row does: compare the two
+  // reads in UTF-16 (FPC's = between AnsiStrings of different codepage
+  // markers converts instead of comparing the equal bytes). With the
+  // hand-down missing the relation value keeps the raw field bytes while
+  // the direct read carries the converted text - they diverge wherever
+  // the field bytes are not what UTF8Encode returns for them
+  Sess := TdSQLdbSession.Create(FConnection);
+  try
+    Users := TUserFacade.Create(Sess);
+    Users.Table.Name := 'codec_users';
+    Users.UseUtf8 := True;
+    Posts := TPostFacade.Create(Sess);
+    Posts.Table.Name := 'codec_posts';
+    Posts.UseUtf8 := True;
+
+    Posts.Entity.Id := 1;
+    AssertTrue('the post row is found', Posts.Get);
+    Posts.LoadRelation('User');
+    Loaded := Posts.GetRelatedObject('User');
+    AssertTrue('the BelongsTo value is loaded', Loaded <> nil);
+
+    Users.Entity.Id := 1;
+    AssertTrue('the user row is found by its key', Users.Get);
+    AssertTrue('the relation value and the direct read decode to the same text',
+      UTF8Decode(TCodecUser(Loaded).Username) = UTF8Decode(Users.Entity.Username));
+  finally
+    Sess.Free;
+  end;
+end;
+
+procedure TTestSessionFacadeCodec.TestBatchRelationLoadsCarryTheFacadeUseUtf8;
+var
+  Sess: TdSQLdbSession;
+  Users: TUserFacade;
+  Posts: TPostFacade;
+  UserList: TUserFacade.TEntities;
+  Posts1: TObjectList;
+  Loaded: TTestPost;
+begin
+  Sess := TdSQLdbSession.Create(FConnection);
+  try
+    Users := TUserFacade.Create(Sess);
+    Users.Table.Name := 'codec_users';
+    Users.UseUtf8 := True;
+    Posts := TPostFacade.Create(Sess);
+    Posts.Table.Name := 'codec_posts';
+    Posts.UseUtf8 := True;
+
+    UserList := TUserFacade.TEntities.Create;
+    try
+      AssertTrue('the users are listed', Users.List(UserList));
+      // the batch HasMany load goes through the same engine hand-down
+      Users.LoadRelationForList(UserList, 'Posts');
+      Posts1 := Users.GetRelatedObjectList(UserList[0], 'Posts');
+      try
+        AssertTrue('the HasMany list has the post', Posts1.Count = 1);
+        Loaded := TTestPost(Posts1[0]);
+        Posts.Entity.Id := 1;
+        AssertTrue('the direct read of the post row is found', Posts.Get);
+        AssertTrue('the batch-loaded title decodes to the direct read of the same row',
+          UTF8Decode(Loaded.Title) = UTF8Decode(Posts.Entity.Title));
+      finally
+        Posts1.Free;
+      end;
+    finally
+      UserList.Free;
+    end;
+  finally
+    Sess.Free;
+  end;
+end;
+
 initialization
   RegisterTest(TTestComplexRelations);
   RegisterTest(TTestRelationLoading);
@@ -1286,5 +1482,6 @@ initialization
   RegisterTest(TTestRelationalEntityOpf);
   RegisterTest(TTestRelatedObjectHelper);
   RegisterTest(TTestEdgeCases);
+  RegisterTest(TTestSessionFacadeCodec);
 
 end.
