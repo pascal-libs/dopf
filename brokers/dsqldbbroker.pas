@@ -18,7 +18,7 @@ unit dsqldbbroker;
 interface
 
 uses
-  dOpf, dOpfSession, dOpfRelations, dOpfTableRegistry,
+  dOpf, dOpfSession, dOpfRelations, dOpfTableRegistry, dOpfMigrator,
   Classes, SysUtils, SQLdb, DB;
 
 type
@@ -163,6 +163,10 @@ type
     TdGSession in dOpfSession for the contract }
 
   TdSQLdbSession = specialize TdGSession<TdSQLdbConnector>;
+
+  { TdSQLdbMigrator - the SQLdb versioned migrator: over the connector,
+    through the query, see TdGMigrator in dOpfMigrator for the contract }
+  TdSQLdbMigrator = specialize TdGMigrator<TdSQLdbConnector, TdSQLdbQuery>;
 
   { TdGSQLdbSessionOpf - the entity OPF of a session: created from the
     session, owned and cached by it, bound to the session's connection.

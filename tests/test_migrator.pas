@@ -1,0 +1,749 @@
+unit test_migrator;
+
+{$mode objfpc}{$H+}
+
+interface
+
+uses
+  Classes, SysUtils, fpcunit, testregistry, dOpf, dNullable, dSqlBuilder,
+  dOpfMigrator, dSQLdbBroker, sqlite3conn, pqconnection;
+
+type
+  TShade = (shLight, shDark);
+  TShades = set of TShade;
+
+  { TPerson - the acceptance entity: the builder creates the table, the
+    OPF works over it }
+  TPerson = class(TObject)
+  private
+    FId: Int64;
+    FName: string;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+  end;
+
+  { TWidget - one published property of every mapped kind plus nullable
+    wrappers: the round trip goes through the table the builder made }
+  TWidget = class(TObject)
+  private
+    FId: Int64;
+    FName: string;
+    FFlag: Boolean;
+    FRate: Double;
+    FStamp: TDateTime;
+    FDay: TDate;
+    FMoment: TTime;
+    FInitial: Char;
+    FShade: TShade;
+    FShades: TShades;
+    FNote: TdNullableStr;
+    FQty: TdNullableInt;
+    FSeen: TdNullableDateTime;
+  public
+    constructor Create;
+    destructor Destroy; override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+    property Flag: Boolean read FFlag write FFlag;
+    property Rate: Double read FRate write FRate;
+    property Stamp: TDateTime read FStamp write FStamp;
+    property Day: TDate read FDay write FDay;
+    property Moment: TTime read FMoment write FMoment;
+    property Initial: Char read FInitial write FInitial;
+    property Shade: TShade read FShade write FShade;
+    property Shades: TShades read FShades write FShades;
+    property Note: TdNullableStr read FNote write FNote;
+    property Qty: TdNullableInt read FQty write FQty;
+    property Seen: TdNullableDateTime read FSeen write FSeen;
+  end;
+
+  TPersonTable = class(specialize TdGTable<TPerson>)
+  public
+    constructor Create; override;
+  end;
+
+  TPersonDdl = specialize TdGCreateTableBuilder<TPersonTable>;
+  TPersonOpf = specialize TdGSQLdbOpf<TPerson>;
+
+  TWidgetTable = class(specialize TdGTable<TWidget>)
+  public
+    constructor Create; override;
+  end;
+
+  TWidgetDdl = specialize TdGCreateTableBuilder<TWidgetTable>;
+  TWidgetOpf = specialize TdGSQLdbOpf<TWidget>;
+
+  { TCountingBroker - counts Execute calls through the class var: the
+    counting query lives inside the migrator, the test reads the counter
+    from the class }
+  TCountingBroker = class(TdSQLdbQueryBroker)
+  public
+    // named ExecCount: Count is the broker's row-count method
+    class var ExecCount: Integer;
+    procedure Execute; override;
+  end;
+
+  TCountingQuery = specialize TdGQuery<TCountingBroker, TdSQLdbConnector>;
+  TCountingMigrator = specialize TdGMigrator<TdSQLdbConnector, TCountingQuery>;
+
+  { TTestMigrator }
+  TTestMigrator = class(TTestCase)
+  private
+    FCon: TdSQLdbConnector;
+    FPerson: TPerson;
+    FPersonOpf: TPersonOpf;
+    FWidget: TWidget;
+    FWidgetOpf: TWidgetOpf;
+    function TableExists(const AName: string): Boolean;
+    function VersionRows(const ATable: string): TStringList;
+    procedure StorePersonAdd;
+    procedure StorePersonModify;
+    procedure StorePersonRemove;
+    procedure StoreWidget;
+  public
+    procedure SetUp; override;
+    procedure TearDown; override;
+  published
+    procedure TestAcceptanceCreateTableCrud;
+    procedure TestRoundTripAllTypes;
+    procedure TestRoundTripNulls;
+    procedure TestMigrateUpOrderAndVersions;
+    procedure TestRepeatedMigrateUpRunsNothing;
+    procedure TestFailedMigrationRollsBackAndReports;
+    procedure TestMigrateDown;
+    procedure TestDownWithoutOperatorsRefuses;
+    procedure TestAppliedButUnregisteredDownRefuses;
+    procedure TestExplicitTransactionRefused;
+    procedure TestNonSQLiteDialectRefused;
+    procedure TestDuplicateNumberRefused;
+    procedure TestCustomVersionTableName;
+  end;
+
+implementation
+
+constructor TPersonTable.Create;
+begin
+  inherited Create;
+  Name := 'person';
+end;
+
+constructor TWidgetTable.Create;
+begin
+  inherited Create;
+  Name := 'widget';
+end;
+
+constructor TWidget.Create;
+begin
+  inherited Create;
+  // the entity owns its wrappers (the ownership contract of the README)
+  FNote := TdNullableStr.Create;
+  FQty := TdNullableInt.Create;
+  FSeen := TdNullableDateTime.Create;
+end;
+
+destructor TWidget.Destroy;
+begin
+  FNote.Free;
+  FQty.Free;
+  FSeen.Free;
+  inherited Destroy;
+end;
+
+procedure TCountingBroker.Execute;
+begin
+  Inc(ExecCount);
+  inherited Execute;
+end;
+
+procedure TTestMigrator.SetUp;
+begin
+  FCon := TdSQLdbConnector.Create(nil);
+  FCon.Driver := 'sqlite3';
+  FCon.Database := ':memory:';
+  // StrictTransactions keeps its default True: the migrator discipline
+  // under the strict default is part of what these tests cover
+  FCon.Connect;
+  TCountingBroker.ExecCount := 0;
+end;
+
+procedure TTestMigrator.TearDown;
+begin
+  FPersonOpf.Free;
+  FPersonOpf := nil;
+  FWidgetOpf.Free;
+  FWidgetOpf := nil;
+  FPerson.Free;
+  FPerson := nil;
+  FWidget.Free;
+  FWidget := nil;
+  FCon.Disconnect;
+  FCon.Free;
+end;
+
+function TTestMigrator.TableExists(const AName: string): Boolean;
+var
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text := 'SELECT name FROM sqlite_master WHERE type = ''table''' +
+      ' AND name = :name';
+    Q.Param('name').AsString := AName;
+    Q.Open;
+    Result := not Q.IsEmpty;
+    Q.Close;
+  finally
+    Q.Free;
+  end;
+end;
+
+function TTestMigrator.VersionRows(const ATable: string): TStringList;
+var
+  Q: TdSQLdbQuery;
+begin
+  Result := TStringList.Create;
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text := 'SELECT version, name FROM ' + ATable +
+      ' ORDER BY version';
+    Q.Open;
+    while not Q.EOF do
+    begin
+      Result.Add(IntToStr(Q.Field('version').AsInteger) + ':' +
+        Q.Field('name').AsString);
+      Q.Next;
+    end;
+    Q.Close;
+  finally
+    Q.Free;
+  end;
+end;
+
+procedure TTestMigrator.StorePersonAdd;
+begin
+  // the database generates the key, the entity receives it
+  FPersonOpf.Add(FPerson);
+end;
+
+procedure TTestMigrator.StorePersonModify;
+begin
+  FPersonOpf.Modify(FPerson);
+end;
+
+procedure TTestMigrator.StorePersonRemove;
+begin
+  FPersonOpf.Remove(FPerson);
+end;
+
+procedure TTestMigrator.StoreWidget;
+begin
+  FWidgetOpf.Add(FWidget);
+end;
+
+procedure TTestMigrator.TestAcceptanceCreateTableCrud;
+var
+  Mig: TdSQLdbMigrator;
+  Opf: TPersonOpf;
+  Tbl: TPersonTable;
+begin
+  // The acceptance criterion: a clean database, CREATE TABLE from the
+  // metadata, then the whole OPF write-and-read cycle over it
+  Tbl := TPersonTable.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Opf := nil;
+  try
+    Mig.ExecuteDdl(TPersonDdl.Sql(Tbl));
+    Opf := TPersonOpf.Create(FCon, 'person');
+    FPersonOpf := Opf;
+    FPerson := TPerson.Create;
+    FPerson.Name := 'Waldir';
+    FCon.RunInTransaction(@StorePersonAdd);
+    AssertTrue('generated key after Add', FPerson.Id > 0);
+    FPerson.Name := '';
+    AssertTrue('Get by the generated key', Opf.Get(FPerson));
+    AssertEquals('stored name', 'Waldir', FPerson.Name);
+    FPerson.Name := 'Waldir Paim';
+    FCon.RunInTransaction(@StorePersonModify);
+    FPerson.Name := '';
+    AssertTrue('Get after Modify', Opf.Get(FPerson));
+    AssertEquals('modified name', 'Waldir Paim', FPerson.Name);
+    FCon.RunInTransaction(@StorePersonRemove);
+    FPerson.Name := '';
+    AssertTrue('Get after Remove finds nothing', not Opf.Get(FPerson));
+    // the OPF and the person live in the fixture fields: TearDown frees
+    // them
+  finally
+    Mig.Free;
+    Tbl.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestRoundTripAllTypes;
+var
+  Mig: TdSQLdbMigrator;
+  Opf: TWidgetOpf;
+  Tbl: TWidgetTable;
+  W, R: TWidget;
+  ExpectedStamp: TDateTime;
+begin
+  // Every mapped kind through the table the builder made, dates first:
+  // the REAL columns must round the values exactly
+  Tbl := TWidgetTable.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Opf := nil;
+  W := nil;
+  R := nil;
+  try
+    Mig.ExecuteDdl(TWidgetDdl.Sql(Tbl));
+    Opf := TWidgetOpf.Create(FCon, 'widget');
+    FWidgetOpf := Opf;
+    W := TWidget.Create;
+    W.Name := 'some';
+    W.Flag := True;
+    W.Rate := 12.5;
+    // whole seconds: the SQLite driver binds the date/time family with
+    // seconds precision - the round trip is exact at that granularity
+    W.Stamp := EncodeDate(2026, 12, 17) + EncodeTime(3, 4, 5, 0);
+    W.Day := EncodeDate(2026, 12, 17);
+    W.Moment := EncodeTime(3, 4, 5, 0);
+    W.Initial := 'X';
+    W.Shade := shDark;
+    W.Shades := [shLight, shDark];
+    W.Note.HasValue := True;
+    W.Note.Value := 'note text';
+    W.Qty.HasValue := True;
+    W.Qty.Value := -42;
+    W.Seen.HasValue := True;
+    W.Seen.Value := W.Stamp;
+    ExpectedStamp := W.Stamp;
+    FWidget := W;
+    FCon.RunInTransaction(@StoreWidget);
+    R := TWidget.Create;
+    R.Id := W.Id;
+    AssertTrue('widget found by the generated key', Opf.Get(R));
+    AssertEquals('name', 'some', R.Name);
+    AssertTrue('flag', R.Flag);
+    AssertTrue('rate exact', R.Rate = 12.5);
+    // the date/time family travels through the driver's seconds-precision
+    // binding: equal to the second, a float hair apart in the double
+    AssertTrue('datetime exact to the second',
+      Abs(R.Stamp - ExpectedStamp) < 1e-6);
+    AssertTrue('date exact', R.Day = EncodeDate(2026, 12, 17));
+    AssertTrue('time exact to the second',
+      Abs(R.Moment - EncodeTime(3, 4, 5, 0)) < 1e-6);
+    AssertTrue('initial', R.Initial = 'X');
+    AssertTrue('shade', R.Shade = shDark);
+    AssertTrue('shades', R.Shades = [shLight, shDark]);
+    AssertTrue('note has a value', R.Note.HasValue);
+    AssertEquals('note value', 'note text', R.Note.Value);
+    AssertTrue('qty has a value', R.Qty.HasValue);
+    AssertEquals('qty value', -42, R.Qty.Value);
+    AssertTrue('seen has a value', R.Seen.HasValue);
+    AssertTrue('seen value exact to the second',
+      Abs(R.Seen.Value - ExpectedStamp) < 1e-6);
+    // the widget goes to the fixture field (TearDown frees it), the
+    // read-back stays local
+  finally
+    R.Free;
+    Mig.Free;
+    Tbl.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestRoundTripNulls;
+var
+  Mig: TdSQLdbMigrator;
+  Opf: TWidgetOpf;
+  Tbl: TWidgetTable;
+  W, R: TWidget;
+begin
+  // The wrappers carry NULL: an untouched wrapper stores NULL and reads
+  // back untouched, an empty string stays a value
+  Tbl := TWidgetTable.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Opf := nil;
+  W := nil;
+  R := nil;
+  try
+    Mig.ExecuteDdl(TWidgetDdl.Sql(Tbl));
+    Opf := TWidgetOpf.Create(FCon, 'widget');
+    FWidgetOpf := Opf;
+    W := TWidget.Create;
+    FWidget := W;
+    FCon.RunInTransaction(@StoreWidget);
+    R := TWidget.Create;
+    R.Id := W.Id;
+    AssertTrue('widget found', Opf.Get(R));
+    AssertEquals('empty string is a value', '', R.Name);
+    AssertTrue('note is null', not R.Note.HasValue);
+    AssertTrue('qty is null', not R.Qty.HasValue);
+    AssertTrue('seen is null', not R.Seen.HasValue);
+  finally
+    R.Free;
+    Mig.Free;
+    Tbl.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestMigrateUpOrderAndVersions;
+var
+  Mig: TdSQLdbMigrator;
+  Up1, Up2, Up3: TStringList;
+  Rows: TStringList;
+begin
+  // Registration order is not the application order: ascending numbers,
+  // gaps allowed, every version row carrying its migration name
+  Up1 := TStringList.Create;
+  Up2 := TStringList.Create;
+  Up3 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Rows := nil;
+  try
+    Up3.Add('create table t3 (id integer primary key)');
+    Up1.Add('create table t1 (id integer primary key)');
+    Up2.Add('create table t2 (id integer primary key)');
+    Mig.RegisterMigration(2, 'second', Up2);
+    Mig.RegisterMigration(1, 'first', Up1);
+    Mig.RegisterMigration(3, 'third', Up3);
+    Mig.MigrateUp;
+    AssertTrue('t1 created', TableExists('t1'));
+    AssertTrue('t2 created', TableExists('t2'));
+    AssertTrue('t3 created', TableExists('t3'));
+    Rows := VersionRows('schema_version');
+    AssertEquals('version rows', '1:first', Rows[0]);
+    AssertEquals('version rows', '2:second', Rows[1]);
+    AssertEquals('version rows', '3:third', Rows[2]);
+  finally
+    Rows.Free;
+    Mig.Free;
+    Up1.Free;
+    Up2.Free;
+    Up3.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestRepeatedMigrateUpRunsNothing;
+var
+  Mig: TCountingMigrator;
+  Up1: TStringList;
+  Before, After: Integer;
+begin
+  // The second MigrateUp over an up-to-date schema executes no statement
+  // at all (the version-table look is a SELECT, not an Execute)
+  Up1 := TStringList.Create;
+  Mig := TCountingMigrator.Create(FCon);
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    Mig.RegisterMigration(1, 'once', Up1);
+    Mig.MigrateUp;
+    Before := TCountingBroker.ExecCount;
+    AssertTrue('the first run did execute', Before > 0);
+    Mig.MigrateUp;
+    After := TCountingBroker.ExecCount;
+    AssertEquals('no statement on the second run', Before, After);
+  finally
+    Mig.Free;
+    Up1.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestFailedMigrationRollsBackAndReports;
+var
+  Mig: TdSQLdbMigrator;
+  Up1, UpBroken, UpFixed, Up3: TStringList;
+  Rows: TStringList;
+begin
+  // A failing migration rolls back alone: the younger ones stay applied
+  // and committed, the error names the number and the name; after the
+  // fix MigrateUp applies the fixed migration and the older ones
+  Up1 := TStringList.Create;
+  UpBroken := TStringList.Create;
+  UpFixed := TStringList.Create;
+  Up3 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Rows := nil;
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    UpBroken.Add('insert into no_such_table values (1)');
+    Up3.Add('create table t3 (id integer primary key)');
+    Mig.RegisterMigration(1, 'fine', Up1);
+    Mig.RegisterMigration(2, 'broken', UpBroken);
+    Mig.RegisterMigration(3, 'later', Up3);
+    try
+      Mig.MigrateUp;
+      Fail('Expected EdMigrator');
+    except
+      on E: EdMigrator do
+        AssertTrue('the error names the number and the name',
+          Pos('Migration 2 "broken" failed:', E.Message) > 0);
+    end;
+    AssertTrue('t1 stayed applied', TableExists('t1'));
+    AssertTrue('t3 did not run', not TableExists('t3'));
+    Rows := VersionRows('schema_version');
+    AssertEquals('only the first version recorded', 1, Rows.Count);
+    AssertEquals('only the first version recorded', '1:fine', Rows[0]);
+    Rows.Free;
+    Rows := nil;
+    // the fix: a fresh migrator over the same database registers the
+    // corrected migration - the applied first one is skipped
+    Mig.Free;
+    Mig := TdSQLdbMigrator.Create(FCon);
+    UpFixed.Add('create table t2 (id integer primary key)');
+    Mig.RegisterMigration(2, 'fixed', UpFixed);
+    Mig.RegisterMigration(3, 'later', Up3);
+    Mig.MigrateUp;
+    AssertTrue('t2 created after the fix', TableExists('t2'));
+    AssertTrue('t3 created after the fix', TableExists('t3'));
+    Rows := VersionRows('schema_version');
+    AssertEquals('versions after the fix', '1:fine', Rows[0]);
+    AssertEquals('versions after the fix', '2:fixed', Rows[1]);
+    AssertEquals('versions after the fix', '3:later', Rows[2]);
+  finally
+    Rows.Free;
+    Mig.Free;
+    Up1.Free;
+    UpBroken.Free;
+    UpFixed.Free;
+    Up3.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestMigrateDown;
+var
+  Mig: TdSQLdbMigrator;
+  Up1, Down1, Up2, Down2: TStringList;
+  Rows: TStringList;
+begin
+  // Down to a version: the newest applied migrations undo first, each
+  // through its down operators and its own transaction
+  Up1 := TStringList.Create;
+  Down1 := TStringList.Create;
+  Up2 := TStringList.Create;
+  Down2 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Rows := nil;
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    Down1.Add('drop table t1');
+    Up2.Add('create table t2 (id integer primary key)');
+    Down2.Add('drop table t2');
+    Mig.RegisterMigration(1, 'one', Up1, Down1);
+    Mig.RegisterMigration(2, 'two', Up2, Down2);
+    Mig.MigrateUp;
+    Mig.MigrateDown(1);
+    AssertTrue('t1 stays', TableExists('t1'));
+    AssertTrue('t2 undone', not TableExists('t2'));
+    Rows := VersionRows('schema_version');
+    AssertEquals('version 1 remains', 1, Rows.Count);
+    AssertEquals('version 1 remains', '1:one', Rows[0]);
+    Rows.Free;
+    Rows := nil;
+    Mig.MigrateDown(0);
+    AssertTrue('t1 undone', not TableExists('t1'));
+    Rows := VersionRows('schema_version');
+    AssertEquals('no versions left', 0, Rows.Count);
+  finally
+    Rows.Free;
+    Mig.Free;
+    Up1.Free;
+    Down1.Free;
+    Up2.Free;
+    Down2.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestDownWithoutOperatorsRefuses;
+var
+  Mig: TdSQLdbMigrator;
+  Up1: TStringList;
+begin
+  // A migration without down operators cannot be undone: the refusal
+  // names the number and the name
+  Up1 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    Mig.RegisterMigration(1, 'no-down', Up1);
+    Mig.MigrateUp;
+    try
+      Mig.MigrateDown(0);
+      Fail('Expected EdMigrator');
+    except
+      on E: EdMigrator do
+        AssertEquals('Migration 1 "no-down" has no down operators to ' +
+          'undo it.', E.Message);
+    end;
+  finally
+    Mig.Free;
+    Up1.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestAppliedButUnregisteredDownRefuses;
+var
+  Mig: TdSQLdbMigrator;
+  Up1: TStringList;
+begin
+  // A version the database records but no registered migration answers
+  // for cannot be undone
+  Up1 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    Mig.RegisterMigration(1, 'one', Up1);
+    Mig.MigrateUp;
+    Mig.Free;
+    Mig := TdSQLdbMigrator.Create(FCon);
+    try
+      Mig.MigrateDown(0);
+      Fail('Expected EdMigrator');
+    except
+      on E: EdMigrator do
+        AssertEquals('Applied migration 1 is not registered.', E.Message);
+    end;
+  finally
+    Mig.Free;
+    Up1.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestExplicitTransactionRefused;
+var
+  Mig: TdSQLdbMigrator;
+  Up1: TStringList;
+begin
+  // An explicit transaction of the caller is refused by every entry
+  // point: each migration commits its own transaction, a rollback could
+  // not keep to the failed one alone
+  Up1 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    Mig.RegisterMigration(1, 'one', Up1);
+    FCon.StartTransaction;
+    try
+      try
+        Mig.MigrateUp;
+        Fail('Expected EdMigrator from MigrateUp');
+      except
+        on E: EdMigrator do
+          AssertTrue('MigrateUp refused',
+            Pos('must not run inside an explicit transaction',
+              E.Message) > 0);
+      end;
+      try
+        Mig.ExecuteDdl('create table t9 (id integer primary key)');
+        Fail('Expected EdMigrator from ExecuteDdl');
+      except
+        on E: EdMigrator do ;
+      end;
+      try
+        Mig.MigrateDown(0);
+        Fail('Expected EdMigrator from MigrateDown');
+      except
+        on E: EdMigrator do ;
+      end;
+      AssertTrue('nothing ran inside the caller transaction',
+        not TableExists('t9'));
+    finally
+      FCon.Rollback;
+    end;
+  finally
+    Mig.Free;
+    Up1.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestNonSQLiteDialectRefused;
+var
+  Con: TdSQLdbConnector;
+  Mig: TdSQLdbMigrator;
+begin
+  // SQLite only: another connector type refuses before any statement
+  // (no connection is even opened)
+  Con := TdSQLdbConnector.Create(nil);
+  Mig := nil;
+  try
+    // the registered name of the FPC PostgreSQL connection (pqconnection)
+    Con.Driver := 'postgresql';
+    Mig := TdSQLdbMigrator.Create(Con);
+    try
+      Mig.ExecuteDdl('create table t1 (id integer primary key)');
+      Fail('Expected EdMigrator');
+    except
+      on E: EdMigrator do
+        AssertEquals(
+          'DDL and migrations support SQLite only (connector type ' +
+          '"postgresql").', E.Message);
+    end;
+    try
+      Mig.MigrateUp;
+      Fail('Expected EdMigrator');
+    except
+      on E: EdMigrator do ;
+    end;
+  finally
+    Mig.Free;
+    Con.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestDuplicateNumberRefused;
+var
+  Mig: TdSQLdbMigrator;
+  Up1: TStringList;
+begin
+  Up1 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    Mig.RegisterMigration(1, 'one', Up1);
+    try
+      Mig.RegisterMigration(1, 'another', Up1);
+      Fail('Expected EdMigrator');
+    except
+      on E: EdMigrator do
+        AssertEquals('Migration 1 is already registered ("one").',
+          E.Message);
+    end;
+  finally
+    Mig.Free;
+    Up1.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestCustomVersionTableName;
+var
+  Mig: TdSQLdbMigrator;
+  Up1: TStringList;
+  Rows: TStringList;
+begin
+  // The version table name is configurable; the default table must not
+  // spring into existence behind it
+  Up1 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Rows := nil;
+  try
+    Mig.VersionTableName := 'my_versions';
+    Up1.Add('create table t1 (id integer primary key)');
+    Mig.RegisterMigration(1, 'one', Up1);
+    Mig.MigrateUp;
+    AssertTrue('my_versions created', TableExists('my_versions'));
+    AssertTrue('schema_version not created',
+      not TableExists('schema_version'));
+    Rows := VersionRows('my_versions');
+    AssertEquals('the version is recorded', 1, Rows.Count);
+    AssertEquals('the version is recorded', '1:one', Rows[0]);
+  finally
+    Rows.Free;
+    Mig.Free;
+    Up1.Free;
+  end;
+end;
+
+initialization
+  RegisterTest(TTestMigrator);
+end.
