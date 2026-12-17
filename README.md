@@ -901,6 +901,114 @@ con.StrictTransactions := False;
 to restore the historical behavior: writes run inside the implicit
 transaction whether you opened one or not.
 
+## DDL and migrations
+
+The same metadata the statements are built from can build the schema:
+`TdGCreateTableBuilder` renders the `CREATE TABLE` of a table, `TdSQLdbMigrator`
+runs versioned migrations and single DDL statements over the connection's usual
+query path. SQLite only — every other connector type is refused with a named
+error. The section is exercised by `tests/test_ddl.pas`,
+`tests/test_migrator.pas` and the `demos/ddl` demo.
+
+### CREATE TABLE from the entity
+
+The builder reads the table object the OPF uses: the columns are the published
+properties the INSERT path writes and reads — the same `IgnoredFields` /
+`WatchedFields` filter, but the primary keys stay in, a DDL without them is
+meaningless. The column types are the ones the value mapping carries
+(`dColumnTypeSql`):
+
+| Property | Column |
+|---|---|
+| `Integer`, `Int64`, `QWord`, `Boolean` | `INTEGER` |
+| `Double`, `Single`, `Currency` | `REAL` |
+| `TDateTime` / `TDate` / `TTime` | `timestamp` / `date` / `time` |
+| `string`, `Char` | `TEXT` |
+| enumerations, sets | `TEXT` (identifier lists, as the mapping writes them) |
+| `TdNullableInt` … `TdNullableTime` | the wrapped value's type, nullable |
+
+Ordinary properties are `NOT NULL` — since 4.0 only the nullable wrappers carry
+NULL —, the wrappers are nullable. A single integer primary key becomes the rowid
+alias (`id INTEGER PRIMARY KEY`), the only column shape the generated-key
+read-back of `Add` works over; a composite or non-integer key falls to a
+`PRIMARY KEY (a, b)` table constraint and gets no generated key (composite keys
+are assigned by hand). A property the mapping does not carry is rejected with its
+name instead of failing later on the unbound parameter. `AFieldQuote` quotes the
+column names like in every builder — the table name is never quoted (see the
+FAQ), so a table the builder creates is a table the statements address.
+
+The date/time types decide how the SQLite connection reads the fields back: the
+family goes through the declared `date`/`time`/`timestamp` columns, because
+`AsDateTime` on a `REAL` column is refused; the driver binds the family with
+seconds precision, so sub-second parts do not survive the round trip (the tests
+pin that granularity).
+
+Usage, from `demos/ddl` (the demo compiles these lines):
+
+```pascal
+type
+  TPersonTable = specialize TdGTable<TPerson>;
+  TPersonDdl = specialize TdGCreateTableBuilder<TPersonTable>;
+  Topf = specialize TdGSQLdbEntityOpf<TPerson>;
+...
+  tbl := TPersonTable.Create;
+  tbl.Name := 'person';
+  mig.ExecuteDdl(TPersonDdl.Sql(tbl));
+```
+
+`Build`, the instance method of the family, renders the `CREATE TABLE IF NOT
+EXISTS` form through its Boolean argument.
+
+### Versioned migrations
+
+`TdSQLdbMigrator` (or the generic `TdGMigrator` over any broker pair) keeps a
+version table — `schema_version` by default, the name configurable through
+`VersionTableName`, the columns fixed (`version INTEGER PRIMARY KEY, name TEXT
+NOT NULL`) — and applies what the table does not list yet. From `demos/ddl`:
+
+```pascal
+  mig := TdSQLdbMigrator.Create(con);
+  up1 := TStringList.Create;
+  up1.Add('create table setting (id integer primary key, ' +
+    'code text not null, value text not null)');
+  down1 := TStringList.Create;
+  down1.Add('drop table setting');
+  mig.RegisterMigration(1, 'create setting', up1, down1);
+  mig.MigrateUp;
+```
+
+- The operator lists are copied at registration. `MigrateUp` applies the
+  pending migrations ascending by number — the registration order does not
+  matter, gaps between the numbers are allowed, a second registration of one
+  number is refused.
+- Every migration runs in its own transaction: the operators, then the version
+  row, one COMMIT. A failing migration rolls back alone and raises
+  `Migration <n> "<name>" failed: <reason>`; the younger ones stay applied,
+  and after a fix `MigrateUp` applies the corrected migration and the rest.
+- `MigrateDown(AToVersion)` undoes the applied migrations above `AToVersion`,
+  descending, through their down operators and transactions; a migration
+  without down operators is refused with its number and name.
+- `MigrateUp` over an up-to-date schema executes no statement at all: the
+  version look is a SELECT (the counting test in `tests/test_migrator.pas`
+  runs the second call against the statement counter).
+- The transaction rules of the connection apply unchanged: a call inside an
+  explicit transaction is refused — every migration must own its transaction,
+  a rollback could not keep to the failed one alone —, an implicit transaction
+  a read left open is adopted and committed with the migration's work.
+- `ExecuteDdl(ASql)` runs one statement under the same discipline; that is the
+  path the `CREATE TABLE` above takes.
+
+### What this is not
+
+- SQLite only — no PG/MySQL dialects.
+- No schema diff: changing a table means writing the `ALTER TABLE` (or
+  drop-and-create) into a migration by hand — `CREATE TABLE` does not compare
+  an existing schema.
+- Foreign keys and the mapping tables of the relations are not generated.
+- Concurrent migrations of several processes are not supported.
+- The migration operators carry no parameters, and the version names travel
+  through the driver as raw strings — keep them ASCII.
+
 ## Custom brokers
 
 dOPF reaches the database through two broker objects, so any layer that can drive a
