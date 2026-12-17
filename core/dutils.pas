@@ -44,6 +44,21 @@ procedure dSetParams(APropList: PPropList; const APropCount: Integer;
   const AUseUtf8: Boolean = False); overload;
 procedure dSetParams(AObject: TObject; AParams: TParams;
   const AUseUtf8: Boolean = False); overload;
+// True when the property is a nullable wrapper (dNullable): a published
+// property whose class inherits TdNullableValue
+function IsNullableProp(PI: PPropInfo): Boolean;
+// The SQLite column type the mapping carries the property through - the
+// same dispatch dSetParams/dGetParams write and read by: INTEGER for the
+// integer kinds and Boolean, TEXT for strings, chars, enumerations and
+// sets, the float kinds by their property name - the date/time family
+// through the declared date/time/timestamp columns (the types the SQLite
+// connection maps to the field kinds the read path converts through:
+// AsDateTime on a REAL column is refused), the plain floats REAL -,
+// nullable wrappers by their declared Value kind. Empty string for a
+// property the mapping does not carry (an unmapped kind, or a nullable
+// wrapper of one): a CREATE TABLE must reject it - the INSERT path lists
+// the column and would fail on the unbound parameter later
+function dColumnTypeSql(PI: PPropInfo): string;
 function GetKeyPropValue(AObject: TObject; const APropName: string): string;
 // The key property's value as text; False when AObject has no such key -
 // the property is missing or of a kind a key cannot have, or a nullable
@@ -127,6 +142,39 @@ begin
   C := GetTypeData(PI^.PropType)^.ClassType;
   VI := GetPropInfo(PTypeInfo(C.ClassInfo), 'Value');
   Result := Assigned(VI) and NullableKindSupported(VI);
+end;
+
+function dColumnTypeSql(PI: PPropInfo): string;
+var
+  C: TClass;
+  VI: PPropInfo;
+begin
+  // see the interface comment: the kinds the value mapping writes and
+  // read become the column types, nullable wrappers resolve through
+  // their declared Value property (the wrapper instance may be nil)
+  Result := '';
+  if IsNullableProp(PI) then
+  begin
+    C := GetTypeData(PI^.PropType)^.ClassType;
+    VI := GetPropInfo(PTypeInfo(C.ClassInfo), 'Value');
+    if (not Assigned(VI)) or (not NullableKindSupported(VI)) then
+      Exit;
+    PI := VI;
+  end;
+  case PI^.PropType^.Kind of
+    tkInteger, tkInt64, tkQWord, tkBool: Result := 'INTEGER';
+    tkFloat:
+      // the same name dispatch the value mapping reads the dates by: the
+      // declared column type decides the field kind of the result set
+      case PI^.PropType^.Name of
+        'TDate': Result := 'date';
+        'TTime': Result := 'time';
+        'TDateTime': Result := 'timestamp';
+      else
+        Result := 'REAL';
+      end;
+    tkAString, tkChar, tkEnumeration, tkSet: Result := 'TEXT';
+  end;
 end;
 
 function GetNullableWrapper(AObject: TObject; PI: PPropInfo): TObject;

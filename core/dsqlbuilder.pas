@@ -125,6 +125,37 @@ type
       const AIgnoreProperties: Boolean = True; AFieldQuote: String = ''); override;
   end;
 
+  { TdGCreateTableBuilder }
+
+  { CREATE TABLE from the table metadata. The columns are the published
+    properties the mapping writes and reads - the IgnoredFields/
+    WatchedFields filter of the INSERT builder, but the primary keys stay
+    in: a DDL without them is meaningless. The column types are the ones
+    dUtils maps the values through (dColumnTypeSql); ordinary properties
+    are NOT NULL - in 4.0 only the nullable wrappers carry NULL -, the
+    wrappers are nullable. A single integer primary key becomes the
+    rowid alias (<column> INTEGER PRIMARY KEY), the only column shape
+    the generated-key read-back of Add works over (and the only one
+    without NOT NULL: a NULL insert lets SQLite assign the rowid); a
+    composite or non-integer key gets a PRIMARY KEY (a, b) table
+    constraint and no generated key - composite keys are assigned by
+    hand. The table name is never quoted, like in every statement of
+    the library (see the FAQ), so a table the builder creates is a
+    table the statements address; AFieldQuote quotes the column names
+    as with the other builders }
+
+  generic TdGCreateTableBuilder<T> = class(specialize TdGSqlBuilder<T>)
+  public
+    class function MakeColumns(ATable: T; out AColumns: string;
+      const AFieldQuote: String = ''): Boolean; virtual;
+    class function Sql(ATable: T;
+      const AFieldQuote: String = ''): string;
+    // AIfNotExists renders CREATE TABLE IF NOT EXISTS: the flag of the
+    // family's virtual Build carries a meaning here too
+    procedure Build(out ASql: string; const AIfNotExists: Boolean = False;
+      AFieldQuote: String = ''); override;
+  end;
+
   { Typed criteria }
 
   { One node of the criteria tree: a comparison leaf (ckEq..ckIsNotNull,
@@ -624,6 +655,105 @@ begin
   begin
     CheckTableName;
     ASQL := 'DELETE FROM ' + FTable.Name + ' WHERE ' + PS;
+  end;
+end;
+
+{ TdGCreateTableBuilder }
+
+class function TdGCreateTableBuilder.MakeColumns(ATable: T;
+  out AColumns: string; const AFieldQuote: String): Boolean;
+var
+  N, ColType, Q, Constraint: string;
+  I: Integer;
+  // the single primary key was inlined as the rowid alias: a key the
+  // builder did not inline needs its table constraint after the columns
+  KeyInlined: Boolean;
+begin
+  AColumns := '';
+  KeyInlined := False;
+  Result := (ATable <> nil) and Assigned(ATable.PropList);
+  if not Result then
+    Exit;
+  for I := 0 to Pred(ATable.PropCount) do
+  begin
+    N := ATable.PropList^[I]^.Name;
+    if (ATable.WatchedFields.Count <> 0) and
+      (ATable.WatchedFields.IndexOf(N) = -1) then
+      Continue;
+    if ATable.IgnoredFields.IndexOf(N) > -1 then
+      Continue;
+    // an unmapped property is a rejection, not a skip: the INSERT of
+    // this table lists the column and would fail on the unbound
+    // parameter - the DDL says so before the first row is written
+    ColType := dUtils.dColumnTypeSql(ATable.PropList^[I]);
+    if ColType = '' then
+      raise EdSqlBuilder.CreateFmt(
+        'Property "%s" has no column type mapping.', [N]);
+    Q := AFieldQuote + LowerCase(N) + AFieldQuote;
+    if AColumns <> '' then
+      AColumns += ', ';
+    // only a plain integer single key becomes the rowid alias - the
+    // column shape the generated-key read-back of Add reads (a nullable
+    // wrapper carries its kind as tkClass and never inlines)
+    if (ATable.PrimaryKeys.Count = 1) and
+      (ATable.PrimaryKeys.IndexOf(N) = 0) and
+      (ATable.PropList^[I]^.PropType^.Kind in
+        [tkInteger, tkInt64, tkQWord]) then
+    begin
+      AColumns += Q + ' ' + ColType + ' PRIMARY KEY';
+      KeyInlined := True;
+    end
+    else if not dUtils.IsNullableProp(ATable.PropList^[I]) then
+      AColumns += Q + ' ' + ColType + ' NOT NULL'
+    else
+      AColumns += Q + ' ' + ColType;
+  end;
+  // AParams is built in lockstep with AFields in the family: one check
+  // covers both. Here the columns are the whole statement body
+  if AColumns = '' then
+    raise EdSqlBuilder.Create('Column list must not be empty.');
+  if (ATable.PrimaryKeys.Count > 0) and not KeyInlined then
+  begin
+    // composite or non-integer key: the table constraint. SQLite does
+    // not imply NOT NULL on it (the rowid alias does not either), so
+    // the key columns carry their own NOT NULL from the loop above
+    Constraint := '';
+    for I := 0 to Pred(ATable.PrimaryKeys.Count) do
+    begin
+      if Constraint <> '' then
+        Constraint += ', ';
+      Constraint += AFieldQuote + LowerCase(ATable.PrimaryKeys[I]) +
+        AFieldQuote;
+    end;
+    AColumns += ', PRIMARY KEY (' + Constraint + ')';
+  end;
+end;
+
+class function TdGCreateTableBuilder.Sql(ATable: T;
+  const AFieldQuote: String): string;
+var
+  CS: string;
+begin
+  Result := '';
+  if not MakeColumns(ATable, CS, AFieldQuote) then
+    Exit;
+  if Trim(ATable.Name) = '' then
+    raise EdSqlBuilder.Create('Table name must not be empty.');
+  Result := 'CREATE TABLE ' + ATable.Name + ' (' + CS + ')';
+end;
+
+procedure TdGCreateTableBuilder.Build(out ASql: string;
+  const AIfNotExists: Boolean; AFieldQuote: String);
+var
+  CS: string;
+begin
+  if MakeColumns(FTable, CS, AFieldQuote) then
+  begin
+    CheckTableName;
+    if AIfNotExists then
+      ASql := 'CREATE TABLE IF NOT EXISTS ' + FTable.Name + ' (' + CS + ')'
+    else
+      ASql := 'CREATE TABLE ' + FTable.Name + ' (' + CS + ')';
   end;
 end;
 
