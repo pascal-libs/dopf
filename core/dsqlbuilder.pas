@@ -130,7 +130,10 @@ type
   { CREATE TABLE from the table metadata. The columns are the published
     properties the mapping writes and reads - the IgnoredFields/
     WatchedFields filter of the INSERT builder, but the primary keys stay
-    in: a DDL without them is meaningless. The column types are the ones
+    in: a DDL without them is meaningless (a constraint or rowid alias
+    would name a missing column), and a key naming no published property
+    is rejected by name before the columns are rendered. The column
+    types are the ones
     dUtils maps the values through (dColumnTypeSql); ordinary properties
     are NOT NULL - in 4.0 only the nullable wrappers carry NULL -, the
     wrappers are nullable. A single integer primary key becomes the
@@ -664,7 +667,8 @@ class function TdGCreateTableBuilder.MakeColumns(ATable: T;
   out AColumns: string; const AFieldQuote: String): Boolean;
 var
   N, ColType, Q, Constraint: string;
-  I: Integer;
+  I, J: Integer;
+  IsKey, Found: Boolean;
   // the single primary key was inlined as the rowid alias: a key the
   // builder did not inline needs its table constraint after the columns
   KeyInlined: Boolean;
@@ -674,14 +678,38 @@ begin
   Result := (ATable <> nil) and Assigned(ATable.PropList);
   if not Result then
     Exit;
+  // the keys stay in whatever the filters do (the constraint or the
+  // rowid alias would name a missing column otherwise) - that promise
+  // rests on every key naming a published property: one naming nothing
+  // still reaches the table constraint and is rejected here, by name
+  for I := 0 to Pred(ATable.PrimaryKeys.Count) do
+  begin
+    Found := False;
+    for J := 0 to Pred(ATable.PropCount) do
+      if SameText(ATable.PropList^[J]^.Name, ATable.PrimaryKeys[I]) then
+      begin
+        Found := True;
+        Break;
+      end;
+    if not Found then
+      raise EdSqlBuilder.CreateFmt(
+        'Primary key column "%s" has no matching published property.',
+        [ATable.PrimaryKeys[I]]);
+  end;
   for I := 0 to Pred(ATable.PropCount) do
   begin
     N := ATable.PropList^[I]^.Name;
-    if (ATable.WatchedFields.Count <> 0) and
-      (ATable.WatchedFields.IndexOf(N) = -1) then
-      Continue;
-    if ATable.IgnoredFields.IndexOf(N) > -1 then
-      Continue;
+    IsKey := ATable.PrimaryKeys.IndexOf(N) > -1;
+    if not IsKey then
+    begin
+      // the filter of the INSERT builder; the keys stay in - the
+      // constraint or the rowid alias would name a missing column
+      if (ATable.WatchedFields.Count <> 0) and
+        (ATable.WatchedFields.IndexOf(N) = -1) then
+        Continue;
+      if ATable.IgnoredFields.IndexOf(N) > -1 then
+        Continue;
+    end;
     // an unmapped property is a rejection, not a skip: the INSERT of
     // this table lists the column and would fail on the unbound
     // parameter - the DDL says so before the first row is written

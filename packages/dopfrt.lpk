@@ -21,7 +21,7 @@
     </CompilerOptions>
     <Description Value="Object Persistence Framework"/>
     <License Value="See the file LICENSE, included in this distribution, for details about the copyright."/>
-    <Version Major="4" Release="4" Build="0"/>
+    <Version Major="4" Release="5" Build="0"/>
     <Files Count="11">
       <Item1>
         <Filename Value="..\core\dclasses.pas"/>

@@ -932,7 +932,10 @@ NULL —, the wrappers are nullable. A single integer primary key becomes the ro
 alias (`id INTEGER PRIMARY KEY`), the only column shape the generated-key
 read-back of `Add` works over; a composite or non-integer key falls to a
 `PRIMARY KEY (a, b)` table constraint and gets no generated key (composite keys
-are assigned by hand). A property the mapping does not carry is rejected with its
+are assigned by hand). The filters never drop a primary key column — the
+constraint or the rowid alias would name a missing column — and a key naming no
+published property is rejected with its name before the columns are rendered. A
+property the mapping does not carry is rejected with its
 name instead of failing later on the unbound parameter. `AFieldQuote` quotes the
 column names like in every builder — the table name is never quoted (see the
 FAQ), so a table the builder creates is a table the statements address.

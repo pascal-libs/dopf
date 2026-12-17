@@ -127,6 +127,10 @@ type
     procedure TestNonIntegerSingleKeySql;
     procedure TestIgnoredFieldsExcluded;
     procedure TestWatchedFieldsAllowlist;
+    procedure TestIgnoredKeyRetained;
+    procedure TestWatchedFieldsWithoutKeyRetainsKey;
+    procedure TestCompositeKeyMembersStay;
+    procedure TestUnknownKeyRejected;
     procedure TestUnsupportedPropertyRejected;
     procedure TestReservedWordQuoted;
     procedure TestQuotedConstraint;
@@ -260,6 +264,87 @@ begin
   end;
 end;
 
+procedure TTestDdl.TestIgnoredKeyRetained;
+var
+  table: TSinkTable;
+  Sql: string;
+begin
+  // The keys stay in whatever the filters do: the rowid alias would
+  // name a missing column otherwise, and the generated key of Add
+  // would have nothing to read back
+  table := TSinkTable.Create;
+  try
+    table.IgnoredFields.Add('Id');
+    table.IgnoredFields.Add('Rate');
+    Sql := TSinkDdl.Sql(table);
+    AssertTrue('id is kept', Pos('id INTEGER PRIMARY KEY', Sql) > 0);
+    AssertTrue('rate is dropped', Pos(' rate REAL', Sql) = 0);
+  finally
+    table.Free;
+  end;
+end;
+
+procedure TTestDdl.TestWatchedFieldsWithoutKeyRetainsKey;
+var
+  table: TSinkTable;
+begin
+  // The allowlist of the INSERT builder, but without the key: the
+  // rowid alias is still the first column
+  table := TSinkTable.Create;
+  try
+    table.WatchedFields.Add('Title');
+    AssertEquals(
+      'CREATE TABLE kitchen_sink (id INTEGER PRIMARY KEY, ' +
+      'title TEXT NOT NULL)',
+      TSinkDdl.Sql(table));
+  finally
+    table.Free;
+  end;
+end;
+
+procedure TTestDdl.TestCompositeKeyMembersStay;
+var
+  table: TMembershipTable;
+begin
+  // The constraint path of the same rule: both members stay in even
+  // though the allowlist names only one of them and the other is
+  // ignored - the constraint would name missing columns otherwise
+  table := TMembershipTable.Create;
+  try
+    table.PrimaryKeys.Clear;
+    table.PrimaryKeys.Add('PersonId');
+    table.PrimaryKeys.Add('TagId');
+    table.WatchedFields.Add('PersonId');
+    table.IgnoredFields.Add('TagId');
+    AssertEquals(
+      'CREATE TABLE membership (personid INTEGER NOT NULL, ' +
+      'tagid INTEGER NOT NULL, PRIMARY KEY (personid, tagid))',
+      TMembershipDdl.Sql(table));
+  finally
+    table.Free;
+  end;
+end;
+
+procedure TTestDdl.TestUnknownKeyRejected;
+var
+  table: TSinkTable;
+begin
+  // A key naming no published property would reach the table constraint
+  // and render a PRIMARY KEY over a missing column: rejected by name
+  table := TSinkTable.Create;
+  try
+    table.PrimaryKeys.Clear;
+    table.PrimaryKeys.Add('Ghost');
+    TSinkDdl.Sql(table);
+    Fail('Expected EdSqlBuilder');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals(
+        'Primary key column "Ghost" has no matching published property.',
+        E.Message);
+  end;
+end;
+
 procedure TTestDdl.TestUnsupportedPropertyRejected;
 var
   table: TUnsupportedTable;
@@ -317,9 +402,11 @@ var
   table: TSinkTable;
   I: Integer;
 begin
-  // Every published property ignored: there is nothing to create
+  // Every published property ignored and no keys left to retain:
+  // there is nothing to create
   table := TSinkTable.Create;
   try
+    table.PrimaryKeys.Clear;
     for I := 0 to Pred(table.PropCount) do
       table.IgnoredFields.Add(table.PropList^[I]^.Name);
     TSinkDdl.Sql(table);
