@@ -79,16 +79,26 @@ type
     open is adopted and committed with the migration's own work.
     Migration operators carry no parameters and the migration names
     travel through the driver as raw strings - keep them ASCII (UseUtf8
-    does not extend to them). SQLite only: the dialect check refuses
-    every other connector type with a named error. Concurrent
-    migrations of several processes are not supported - like the README
-    says, a limitation, not a task }
+    does not extend to them). The dialect resolves from the connector
+    type once per entry point (by substring, like LastInsertIdSql does):
+    SQLite, PostgreSQL and MySQL are supported - the version table
+    speaks each dialect's SQL (see the class functions), and every
+    migration runs the same way; live PostgreSQL/MySQL servers are not
+    exercised, the dialect behavior is pinned by golden strings and
+    broker doubles in tests/test_migrator.pas. The schema diff is the
+    exception: it reads the schema through PRAGMA table_info and
+    supports SQLite only, other dialects are refused with their name.
+    Concurrent migrations of several processes are not supported - like
+    the README says, a limitation, not a task }
   generic TdGMigrator<T1, T2> = class(TdComponent)
   private
     FConnection: T1;
     FQuery: T2;
     FMigrations: TdMigrationList; // sorted by number
     FVersionTableName: string;
+    // The dialect the entry points speak, resolved by CheckEntry from
+    // the connector type
+    FDialect: TdSqlDialect;
     function GetUseUtf8: Boolean;
     procedure SetUseUtf8(const AValue: Boolean);
     procedure SetVersionTableName(const AValue: string);
@@ -134,8 +144,8 @@ type
     // list is missing or carries no operator, is refused by number and
     // name
     function UndoableMigration(ANumber: Integer): TdMigration;
-    // True when the database holds the table (a SELECT against
-    // sqlite_master - nothing executes)
+    // True when the database holds the table (a SELECT - nothing
+    // executes)
     function TableExists(const ATableName: string): Boolean;
     // The columns of an existing table: lower case names and their
     // declared types upper case, in the table's own order. The pragma's
@@ -143,8 +153,10 @@ type
     // already enforced
     procedure ReadTableColumns(const ATableName: string;
       ANames, ATypes: TStringList);
-  public
-    // The connection stays the component owner: the migrator dies with
+    // The schema diff refuses every dialect but SQLite: the read goes
+    // through PRAGMA table_info
+    procedure CheckDiffDialect(const AMethod: string);
+  public    // The connection stays the component owner: the migrator dies with
     // it, the historical behavior of the OPF constructors
     constructor Create(AConnection: T1); reintroduce;
     destructor Destroy; override;
@@ -206,10 +218,27 @@ type
     // schema the same way (a SELECT), executes nothing
     function PlanSchema(const ATables: array of TdTableDef;
       const AFieldQuote: String = ''): TStringList;
-    // Refuses every connector type but sqlite: the DDL and the version
-    // table speak SQLite (the classification is by substring, like
-    // LastInsertIdSql does - the registered types are driver dependent)
+    // Refuses every connector type but the three supported dialects:
+    // the classification is by substring into SQLite, PostgreSQL and
+    // MySQL (like LastInsertIdSql does - the registered types are
+    // driver dependent), anything else raises with its name
     class procedure CheckDialectSupported(const AConnectorType: string);
+    // The SELECT that answers the version table's presence, per dialect
+    // - the look is a SELECT, nothing executes (golden-tested): SQLite
+    // looks into sqlite_master, PostgreSQL and MySQL into
+    // information_schema.tables, MySQL bound to the current database
+    class function VersionTableExistsSql(const ADialect: TdSqlDialect): string;
+    // The CREATE TABLE of the version table, per dialect: the name
+    // quoted the dialect's way (double quotes, MySQL backticks), the
+    // version INTEGER/INT PRIMARY KEY - the versions are inserted
+    // explicitly, no generated key - and name TEXT NOT NULL
+    class function VersionTableDdl(const ADialect: TdSqlDialect;
+      const ATableName: string): string;
+    // The name as the dialect's SQL quotes it: double quotes on SQLite
+    // and PostgreSQL, backticks on MySQL - the name in force is a plain
+    // identifier already, a reserved word included
+    class function QuotedIdentifier(const AName: string;
+      const ADialect: TdSqlDialect): string;
     property Connection: T1 read FConnection;
     // The version table: name configurable, columns fixed (version
     // INTEGER PRIMARY KEY, name TEXT NOT NULL). Only a plain identifier
@@ -318,19 +347,69 @@ end;
 
 function TdGMigrator.QuotedVersionTable: string;
 begin
-  // double quotes are SQLite's identifier quote: the name in force is a
-  // plain identifier already (SetVersionTableName), a reserved word
-  // included
-  Result := '"' + FVersionTableName + '"';
+  // the name in force is a plain identifier already (SetVersionTableName),
+  // a reserved word included
+  Result := QuotedIdentifier(FVersionTableName, FDialect);
+end;
+
+class function TdGMigrator.QuotedIdentifier(const AName: string;
+  const ADialect: TdSqlDialect): string;
+begin
+  // double quotes are SQLite's and PostgreSQL's identifier quote,
+  // backticks MySQL's
+  if ADialect = dialectMySQL then
+    Result := '`' + AName + '`'
+  else
+    Result := '"' + AName + '"';
 end;
 
 class procedure TdGMigrator.CheckDialectSupported(
   const AConnectorType: string);
+var
+  D: TdSqlDialect;
 begin
-  if Pos('sqlite', LowerCase(AConnectorType)) = 0 then
+  if not dDialectOfConnector(AConnectorType, D) then
     raise EdMigrator.CreateFmt(
-      'DDL and migrations support SQLite only (connector type "%s").',
-      [AConnectorType]);
+      'DDL and migrations support SQLite, PostgreSQL and MySQL only ' +
+      '(connector type "%s").', [AConnectorType]);
+end;
+
+class function TdGMigrator.VersionTableExistsSql(
+  const ADialect: TdSqlDialect): string;
+begin
+  // the look is a SELECT in every dialect: a migrator run over an
+  // up-to-date schema executes no statement at all. The table name
+  // travels as the :version_table parameter
+  case ADialect of
+    dialectSQLite:
+      Result := 'SELECT name FROM sqlite_master WHERE type = ''table''' +
+        ' AND name = :version_table';
+    dialectPostgres:
+      Result := 'SELECT table_name FROM information_schema.tables' +
+        ' WHERE table_name = :version_table';
+    dialectMySQL:
+      Result := 'SELECT table_name FROM information_schema.tables' +
+        ' WHERE table_name = :version_table' +
+        ' AND table_schema = DATABASE()';
+  else
+    Result := '';
+  end;
+end;
+
+class function TdGMigrator.VersionTableDdl(const ADialect: TdSqlDialect;
+  const ATableName: string): string;
+begin
+  // the versions are inserted explicitly (InsertVersion), so the key
+  // carries no generation clause on any dialect; MySQL takes INT and
+  // quotes its identifiers with backticks
+  if ADialect = dialectMySQL then
+    Result := 'CREATE TABLE IF NOT EXISTS ' +
+      QuotedIdentifier(ATableName, ADialect) +
+      ' (version INT PRIMARY KEY, name TEXT NOT NULL)'
+  else
+    Result := 'CREATE TABLE IF NOT EXISTS ' +
+      QuotedIdentifier(ATableName, ADialect) +
+      ' (version INTEGER PRIMARY KEY, name TEXT NOT NULL)';
 end;
 
 procedure TdGMigrator.CheckEntry(const AMethod: string);
@@ -338,10 +417,24 @@ begin
   if FConnection = nil then
     raise EdMigrator.CreateFmt('"%s" requires a connection.', [AMethod]);
   CheckDialectSupported(FConnection.ConnectorType);
+  // the dialect in force until the next entry: the version table SQL
+  // and the quoting follow it
+  dDialectOfConnector(FConnection.ConnectorType, FDialect);
   if FConnection.InTransaction and FConnection.ExplicitTransaction then
     raise EdMigrator.CreateFmt('"%s" must not run inside an explicit ' +
       'transaction: every migration commits its own transaction, a ' +
       'rollback could not keep to the failed one alone.', [AMethod]);
+end;
+
+procedure TdGMigrator.CheckDiffDialect(const AMethod: string);
+begin
+  // the schema read goes through PRAGMA table_info: SQLite only, the
+  // other dialects are refused with their name
+  if FDialect <> dialectSQLite then
+    raise EdMigrator.CreateFmt(
+      '"%s" reads the schema through PRAGMA table_info and supports ' +
+      'SQLite only (dialect "%s").',
+      [AMethod, dSqlDialectName(FDialect)]);
 end;
 
 procedure TdGMigrator.ExecStatement(const ASql: string);
@@ -400,7 +493,15 @@ end;
 
 function TdGMigrator.VersionTableExists: Boolean;
 begin
-  Result := TableExists(FVersionTableName);
+  // the look is a SELECT (VersionTableExistsSql of the dialect in
+  // force): a migrator run over an up-to-date schema executes no
+  // statement at all (MigrateUp twice runs the CREATE once)
+  FQuery.Close;
+  FQuery.SQL.Text := VersionTableExistsSql(FDialect);
+  FQuery.Param('version_table').AsString := FVersionTableName;
+  FQuery.Open;
+  Result := not FQuery.IsEmpty;
+  FQuery.Close;
 end;
 
 procedure TdGMigrator.ReadTableColumns(const ATableName: string;
@@ -425,8 +526,7 @@ end;
 procedure TdGMigrator.EnsureVersionTable;
 begin
   if not VersionTableExists then
-    ExecuteDdl('CREATE TABLE IF NOT EXISTS ' + QuotedVersionTable +
-      ' (version INTEGER PRIMARY KEY, name TEXT NOT NULL)');
+    ExecuteDdl(VersionTableDdl(FDialect, FVersionTableName));
 end;
 
 function TdGMigrator.MigrationOf(ANumber: Integer): TdMigration;
@@ -627,6 +727,7 @@ var
   Declared, Wanted: string;
 begin
   CheckEntry('PlanSchema');
+  CheckDiffDialect('PlanSchema');
   Result := TStringList.Create;
   ExistingNames := TStringList.Create;
   ExistingTypes := TStringList.Create;
@@ -694,6 +795,7 @@ var
   I: Integer;
 begin
   CheckEntry('EnsureSchema');
+  CheckDiffDialect('EnsureSchema');
   // PlanSchema vets everything - the renders and the schema reads -
   // before the first statement executes; each statement runs through
   // ExecuteDdl with its own transaction, a failing one stops the run and

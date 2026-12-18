@@ -90,6 +90,17 @@ type
   TCountQuery = specialize TdGQuery<TCountBroker, TdSQLdbConnector>;
   TCountMigrator = specialize TdGMigrator<TdSQLdbConnector, TCountQuery>;
 
+  { TDiffPgBroker - the PostgreSQL connector type without the
+    pqconnection unit: the diff refusal reads the type string alone }
+  TDiffPgBroker = class(TdSQLdbConnectionBroker)
+  protected
+    function GetConnectorType: string; override;
+  end;
+
+  TDiffPgConnection = class(specialize TdGConnection<TDiffPgBroker, TdLogger>);
+  TDiffPgQuery = class(specialize TdGQuery<TdSQLdbQueryBroker, TDiffPgConnection>);
+  TDiffPgMigrator = class(specialize TdGMigrator<TDiffPgConnection, TDiffPgQuery>);
+
   { TTestSchemaDiff }
   TTestSchemaDiff = class(TTestCase)
   private
@@ -110,6 +121,7 @@ type
     procedure TestTypeMismatchRefusedBeforeAnyStatement;
     procedure TestAddedColumnsReadNullOnExistingRows;
     procedure TestBadDefVetsTheWholePlanAway;
+    procedure TestDiffRefusesPostgresDouble;
   end;
 
 implementation
@@ -148,6 +160,11 @@ procedure TCountBroker.Execute;
 begin
   Inc(ExecCount);
   inherited Execute;
+end;
+
+function TDiffPgBroker.GetConnectorType: string;
+begin
+  Result := 'postgresql';
 end;
 
 procedure TTestSchemaDiff.SetUp;
@@ -488,6 +505,50 @@ begin
     Bad.Free;
     Good.Free;
     Mig.Free;
+  end;
+end;
+
+procedure TTestSchemaDiff.TestDiffRefusesPostgresDouble;
+var
+  Con: TDiffPgConnection;
+  Mig: TDiffPgMigrator;
+  V2: TDiffPersonV2Table;
+  Defs: array of TdTableDef;
+begin
+  // the schema diff reads the schema through PRAGMA table_info: the
+  // PostgreSQL dialect refuses with its name before the first
+  // statement - the connector type comes from a broker double, no
+  // server involved
+  Con := TDiffPgConnection.Create(nil);
+  Mig := nil;
+  V2 := nil;
+  try
+    Mig := TDiffPgMigrator.Create(Con);
+    V2 := TDiffPersonV2Table.Create;
+    SetLength(Defs, 1);
+    AssertTrue('def builds', TDiffPersonV2Ddl.MakeTableDef(V2, Defs[0]));
+    try
+      Mig.EnsureSchema(Defs);
+      Fail('Expected EdMigrator');
+    except
+      on E: EdMigrator do
+        AssertEquals('"EnsureSchema" reads the schema through PRAGMA ' +
+          'table_info and supports SQLite only (dialect "postgresql").',
+          E.Message);
+    end;
+    try
+      Mig.PlanSchema(Defs);
+      Fail('Expected EdMigrator');
+    except
+      on E: EdMigrator do
+        AssertEquals('"PlanSchema" reads the schema through PRAGMA ' +
+          'table_info and supports SQLite only (dialect "postgresql").',
+          E.Message);
+    end;
+  finally
+    V2.Free;
+    Mig.Free;
+    Con.Free;
   end;
 end;
 

@@ -5,8 +5,8 @@ unit test_migrator;
 interface
 
 uses
-  Classes, SysUtils, fpcunit, testregistry, dOpf, dNullable, dSqlBuilder,
-  dOpfMigrator, dSQLdbBroker, sqlite3conn;
+  Classes, SysUtils, fpcunit, testregistry, DB, dOpf, dNullable, dUtils,
+  dSqlBuilder, dOpfMigrator, dSQLdbBroker, sqlite3conn;
 
 type
   TShade = (shLight, shDark);
@@ -119,6 +119,72 @@ type
   TPgTypeMigrator = class(specialize TdGMigrator<TPgTypeConnection,
     TPgTypeQuery>);
 
+  { TUnknownTypeBroker - reports the connector type no dialect answers
+    for; SQLdb only knows a driver whose unit is linked in, so the type
+    is a string like TPgTypeBroker's }
+  TUnknownTypeBroker = class(TdSQLdbConnectionBroker)
+  protected
+    function GetConnectorType: string; override;
+  end;
+
+  TUnknownTypeConnection = class(specialize TdGConnection<TUnknownTypeBroker,
+    TdLogger>);
+  TUnknownTypeQuery = class(specialize TdGQuery<TdSQLdbQueryBroker,
+    TUnknownTypeConnection>);
+  TUnknownTypeMigrator = class(specialize TdGMigrator<TUnknownTypeConnection,
+    TUnknownTypeQuery>);
+
+  { TFakePgBroker - the connection side of the PostgreSQL double: the
+    dialect string and a transaction state answered without a server }
+  TFakePgBroker = class(TdSQLdbConnectionBroker)
+  private
+    class var InTx: Boolean;
+  protected
+    function GetConnectorType: string; override;
+  public
+    procedure StartTransaction; override;
+    procedure Commit; override;
+    procedure Rollback; override;
+    function InTransaction: Boolean; override;
+  end;
+
+  { TFakePgQueryBroker - the query side: it records every Execute and
+    answers the version-table SELECTs from state, so a MigrateUp over
+    the PostgreSQL dialect runs to its golden statements with no server.
+    The state is class-side and the test reads it, like TCountingBroker's
+    counter }
+  { TConstantField - the one column the versions read takes, answered
+    without a dataset: a TField carrying its value straight from the
+    getter }
+  TConstantField = class(TIntegerField)
+  protected
+    function GetAsInteger: Integer; override;
+    function GetAsString: string; override;
+  end;
+
+  TFakePgQueryBroker = class(TdSQLdbQueryBroker)
+  private
+    FRowField: TConstantField;
+  public
+    class var Execs: TStringList; // SQL of every Execute
+    class var VersionTableCreated: Boolean;
+    class var VersionsApplied: Integer; // rows the versions read feeds
+    class var RowConsumed: Boolean;
+    constructor Create; override;
+    destructor Destroy; override;
+    procedure Execute; override;
+    procedure Open; override;
+    procedure Close; override;
+    procedure Next; override;
+    function IsEmpty: Boolean; override;
+    function GetEOF: Boolean; override;
+    function Field(const AName: string): TField; override;
+  end;
+
+  TFakePgConnection = class(specialize TdGConnection<TFakePgBroker, TdLogger>);
+  TFakePgQuery = class(specialize TdGQuery<TFakePgQueryBroker, TFakePgConnection>);
+  TFakePgMigrator = class(specialize TdGMigrator<TFakePgConnection, TFakePgQuery>);
+
   { TTestMigrator }
   TTestMigrator = class(TTestCase)
   private
@@ -160,8 +226,10 @@ type
     procedure TestEmptyUpIsAMarker;
     procedure TestFailingRollbackKeepsOriginalError;
     procedure TestExplicitTransactionRefused;
-    procedure TestNonSQLiteDialectRefused;
+    procedure TestUnknownDialectRefused;
     procedure TestDialectCheckIsBySubstring;
+    procedure TestVersionTableSqlGoldens;
+    procedure TestMigrateUpOnPgDouble;
     procedure TestDuplicateNumberRefused;
     procedure TestNonPositiveNumberRefused;
     procedure TestCustomVersionTableName;
@@ -1294,28 +1362,148 @@ begin
   end;
 end;
 
-procedure TTestMigrator.TestNonSQLiteDialectRefused;
-var
-  Con: TPgTypeConnection;
-  Mig: TPgTypeMigrator;
+function TUnknownTypeBroker.GetConnectorType: string;
 begin
-  // SQLite only: a connection of another type refuses every entry
+  Result := 'firebird';
+end;
+
+function TConstantField.GetAsInteger: Integer;
+begin
+  // the one applied version the double feeds: 1
+  Result := 1;
+end;
+
+function TConstantField.GetAsString: string;
+begin
+  Result := '1';
+end;
+
+function TFakePgBroker.GetConnectorType: string;
+begin
+  Result := 'postgresql';
+end;
+
+procedure TFakePgBroker.StartTransaction;
+begin
+  // no server: the transaction lives in this flag - and the connection
+  // asks InTransaction back, like over a real one
+  InTx := True;
+end;
+
+procedure TFakePgBroker.Commit;
+begin
+  InTx := False;
+end;
+
+procedure TFakePgBroker.Rollback;
+begin
+  InTx := False;
+end;
+
+function TFakePgBroker.InTransaction: Boolean;
+begin
+  Result := InTx;
+end;
+
+constructor TFakePgQueryBroker.Create;
+begin
+  inherited Create;
+  FreeAndNil(Execs);
+  Execs := TStringList.Create;
+  FRowField := TConstantField.Create(nil);
+  FRowField.FieldName := 'version';
+  VersionTableCreated := False;
+  VersionsApplied := 0;
+  RowConsumed := True;
+end;
+
+destructor TFakePgQueryBroker.Destroy;
+begin
+  FreeAndNil(Execs);
+  FRowField.Free;
+  inherited Destroy;
+end;
+
+procedure TFakePgQueryBroker.Execute;
+begin
+  // the text of the statement, trimmed of the line ending TStrings.Text
+  // appends
+  Execs.Add(Trim(GetSQL.Text));
+  // the version table comes into being with its DDL, and every version
+  // INSERT is a row the versions read feeds back afterwards
+  if Pos('CREATE TABLE', GetSQL.Text) = 1 then
+    VersionTableCreated := True
+  else if Pos('INSERT INTO', GetSQL.Text) = 1 then
+  begin
+    Inc(VersionsApplied);
+    RowConsumed := False;
+  end;
+end;
+
+procedure TFakePgQueryBroker.Open;
+var
+  S: string;
+begin
+  // the SELECTs answer from state: the presence look finds the table
+  // once its DDL ran; the versions read is empty while none were applied
+  S := GetSQL.Text;
+  if Pos('information_schema', S) > 0 then
+    RowConsumed := not VersionTableCreated
+  else
+    RowConsumed := VersionsApplied = 0;
+end;
+
+procedure TFakePgQueryBroker.Close;
+begin
+  RowConsumed := True;
+end;
+
+procedure TFakePgQueryBroker.Next;
+begin
+  RowConsumed := True;
+end;
+
+function TFakePgQueryBroker.IsEmpty: Boolean;
+begin
+  // the presence look answers through this: the table is there once its
+  // DDL ran
+  Result := RowConsumed;
+end;
+
+function TFakePgQueryBroker.GetEOF: Boolean;
+begin
+  Result := RowConsumed;
+end;
+
+function TFakePgQueryBroker.Field(const AName: string): TField;
+begin
+  // the one column the reads take: version = 1
+  Result := FRowField;
+end;
+
+procedure TTestMigrator.TestUnknownDialectRefused;
+var
+  Con: TUnknownTypeConnection;
+  Mig: TUnknownTypeMigrator;
+begin
+  // the connector type no dialect answers for refuses every entry
   // point before any statement (no connection is even opened). The
   // type comes from a broker double: SQLdb only knows a driver whose
-  // unit is linked in, and the tests must not pull in pqconnection
-  // for the sake of one string
-  Con := TPgTypeConnection.Create(nil);
+  // unit is linked in, and the dialect check reads the string alone -
+  // PostgreSQL and MySQL are accepted now (the behavior over a
+  // PostgreSQL double is TestMigrateUpOnPgDouble)
+  Con := TUnknownTypeConnection.Create(nil);
   Mig := nil;
   try
-    Mig := TPgTypeMigrator.Create(Con);
+    Mig := TUnknownTypeMigrator.Create(Con);
     try
       Mig.ExecuteDdl('create table t1 (id integer primary key)');
       Fail('Expected EdMigrator');
     except
       on E: EdMigrator do
         AssertEquals(
-          'DDL and migrations support SQLite only (connector type ' +
-          '"postgresql").', E.Message);
+          'DDL and migrations support SQLite, PostgreSQL and MySQL only ' +
+          '(connector type "firebird").', E.Message);
     end;
     try
       Mig.MigrateUp;
@@ -1337,18 +1525,20 @@ end;
 
 procedure TTestMigrator.TestDialectCheckIsBySubstring;
 const
-  SQLiteTypes: array[0..2] of string = ('sqlite3', 'SQLite', 'not_sqlite');
-  OtherTypes: array[0..2] of string = ('postgresql', 'mysql', '');
+  KnownTypes: array[0..7] of string = ('sqlite3', 'SQLite', 'not_sqlite',
+    'postgresql', 'postgres', 'mysql', 'mariadb', 'MySQL 5.7');
+  UnknownTypes: array[0..2] of string = ('', 'oracle', 'firebird');
 var
   T: string;
 begin
   // The classification is by substring, like LastInsertIdSql does:
-  // every spelling of SQLite passes - and so does a type that merely
-  // carries the word. The registered ConnectorType names are driver
-  // dependent, so nothing stricter is attempted; this is the contract
-  for T in SQLiteTypes do
+  // every spelling of the three dialects passes - and so does a type
+  // that merely carries the word. The registered ConnectorType names
+  // are driver dependent, so nothing stricter is attempted; this is
+  // the contract
+  for T in KnownTypes do
     TdSQLdbMigrator.CheckDialectSupported(T);
-  for T in OtherTypes do
+  for T in UnknownTypes do
   begin
     try
       TdSQLdbMigrator.CheckDialectSupported(T);
@@ -1356,9 +1546,76 @@ begin
     except
       on E: EdMigrator do
         AssertEquals(
-          'DDL and migrations support SQLite only (connector type "' +
-          T + '").', E.Message);
+          'DDL and migrations support SQLite, PostgreSQL and MySQL only ' +
+          '(connector type "' + T + '").', E.Message);
     end;
+  end;
+end;
+
+procedure TTestMigrator.TestVersionTableSqlGoldens;
+begin
+  // the version table speaks each dialect: sqlite_master at home,
+  // information_schema on the servers, MySQL bound to the current
+  // database; the DDL quotes the name the dialect's way and keeps the
+  // version key ungenerated - the versions are inserted explicitly
+  AssertEquals('SELECT name FROM sqlite_master WHERE type = ''table''' +
+    ' AND name = :version_table',
+    TdSQLdbMigrator.VersionTableExistsSql(dialectSQLite));
+  AssertEquals('SELECT table_name FROM information_schema.tables' +
+    ' WHERE table_name = :version_table',
+    TdSQLdbMigrator.VersionTableExistsSql(dialectPostgres));
+  AssertEquals('SELECT table_name FROM information_schema.tables' +
+    ' WHERE table_name = :version_table AND table_schema = DATABASE()',
+    TdSQLdbMigrator.VersionTableExistsSql(dialectMySQL));
+  AssertEquals('CREATE TABLE IF NOT EXISTS "schema_version" (version ' +
+    'INTEGER PRIMARY KEY, name TEXT NOT NULL)',
+    TdSQLdbMigrator.VersionTableDdl(dialectSQLite, 'schema_version'));
+  AssertEquals('CREATE TABLE IF NOT EXISTS "schema_version" (version ' +
+    'INTEGER PRIMARY KEY, name TEXT NOT NULL)',
+    TdSQLdbMigrator.VersionTableDdl(dialectPostgres, 'schema_version'));
+  AssertEquals('CREATE TABLE IF NOT EXISTS `schema_version` (version ' +
+    'INT PRIMARY KEY, name TEXT NOT NULL)',
+    TdSQLdbMigrator.VersionTableDdl(dialectMySQL, 'schema_version'));
+  AssertEquals('"id"', TdSQLdbMigrator.QuotedIdentifier('id', dialectPostgres));
+  AssertEquals('`id`', TdSQLdbMigrator.QuotedIdentifier('id', dialectMySQL));
+end;
+
+procedure TTestMigrator.TestMigrateUpOnPgDouble;
+var
+  Con: TFakePgConnection;
+  Mig: TFakePgMigrator;
+  up1: TStringList;
+begin
+  // MigrateUp over the PostgreSQL dialect runs against the double: the
+  // version DDL, the operator and the version INSERT in order - and a
+  // second MigrateUp reads the applied version and executes nothing.
+  // No live server: every statement is a golden
+  Con := TFakePgConnection.Create(nil);
+  Mig := nil;
+  up1 := nil;
+  try
+    Mig := TFakePgMigrator.Create(Con);
+    up1 := TStringList.Create;
+    up1.Add('create table widgets (id integer primary key)');
+    Mig.RegisterMigration(1, 'pg first', up1);
+    Mig.MigrateUp;
+    AssertEquals('Three statements executed', 3,
+      TFakePgQueryBroker.Execs.Count);
+    AssertEquals(TdSQLdbMigrator.VersionTableDdl(dialectPostgres,
+      'schema_version'), TFakePgQueryBroker.Execs[0]);
+    AssertEquals('create table widgets (id integer primary key)',
+      TFakePgQueryBroker.Execs[1]);
+    AssertEquals('INSERT INTO "schema_version" (version, name) VALUES ' +
+      '(:version, :name)', TFakePgQueryBroker.Execs[2]);
+
+    TFakePgQueryBroker.Execs.Clear;
+    Mig.MigrateUp;
+    AssertEquals('The second run executes nothing', 0,
+      TFakePgQueryBroker.Execs.Count);
+  finally
+    up1.Free;
+    Mig.Free;
+    Con.Free;
   end;
 end;
 

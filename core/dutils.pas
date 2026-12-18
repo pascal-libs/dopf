@@ -77,6 +77,32 @@ type
 // dColumnTypeSql, kept in one dispatch with it
 function dColumnKindOf(PI: PPropInfo): TdColumnKind;
 
+// The column type word of a structural kind in a dialect's SQL. The
+// integer kinds: INTEGER (SQLite, both - its rowid alias speaks
+// INTEGER), INTEGER/BIGINT (PostgreSQL: Int64/QWord become BIGINT),
+// INT/BIGINT (MySQL). Boolean: INTEGER | BOOLEAN | BOOLEAN. The floats:
+// REAL | DOUBLE PRECISION | DOUBLE. The date/time family carries its
+// declared date/time/timestamp columns on SQLite and PostgreSQL - the
+// declared types decide how the connection reads the fields back - and
+// DATE/TIME/DATETIME on MySQL (its TIMESTAMP carries UTC semantics and
+// a 1970 floor). Strings, chars, enumerations and sets are TEXT on all
+// three. ckNone answers '' - the callers refuse it by name
+function dColumnTypeSql(AKind: TdColumnKind;
+  const ADialect: TdSqlDialect): string;
+
+// Classifies a connector type by substring into a dialect, the way
+// LastInsertIdSql does (the registered ConnectorType names of fcl-db
+// are driver dependent, MySQL even carries the server version). True
+// and ADialect when the type is known - 'sqlite', 'postgres' (the
+// registered name is 'postgresql'), 'mysql'/'mariadb' - False for
+// anything else
+function dDialectOfConnector(const AConnectorType: string;
+  out ADialect: TdSqlDialect): Boolean;
+
+// The dialect's own word for error messages: 'sqlite', 'postgresql',
+// 'mysql'
+function dSqlDialectName(const ADialect: TdSqlDialect): string;
+
 // The SQLite column type the mapping carries the property through - the
 // same dispatch dSetParams/dGetParams write and read by: INTEGER for the
 // integer kinds and Boolean, TEXT for strings, chars, enumerations and
@@ -205,6 +231,94 @@ begin
         Result := ckFloat;
       end;
     tkAString, tkChar, tkEnumeration, tkSet: Result := ckText;
+  end;
+end;
+
+function dColumnTypeSql(AKind: TdColumnKind;
+  const ADialect: TdSqlDialect): string;
+begin
+  // see the interface comment: the per-dialect words of the structural
+  // kinds; ckNone has no word anywhere
+  if AKind = ckNone then
+    Exit('');
+  case AKind of
+    ckInteger:
+      case ADialect of
+        dialectSQLite, dialectPostgres: Result := 'INTEGER';
+        dialectMySQL: Result := 'INT';
+      end;
+    ckBigInteger:
+      case ADialect of
+        dialectSQLite: Result := 'INTEGER';
+        dialectPostgres, dialectMySQL: Result := 'BIGINT';
+      end;
+    ckBoolean:
+      case ADialect of
+        dialectSQLite: Result := 'INTEGER';
+        dialectPostgres, dialectMySQL: Result := 'BOOLEAN';
+      end;
+    ckFloat:
+      case ADialect of
+        dialectSQLite: Result := 'REAL';
+        dialectPostgres: Result := 'DOUBLE PRECISION';
+        dialectMySQL: Result := 'DOUBLE';
+      end;
+    ckDate:
+      case ADialect of
+        dialectMySQL: Result := 'DATE';
+      else
+        Result := 'date';
+      end;
+    ckTime:
+      case ADialect of
+        dialectMySQL: Result := 'TIME';
+      else
+        Result := 'time';
+      end;
+    ckTimestamp:
+      case ADialect of
+        dialectMySQL: Result := 'DATETIME';
+      else
+        Result := 'timestamp';
+      end;
+    ckText: Result := 'TEXT';
+  else
+    Result := '';
+  end;
+end;
+
+function dDialectOfConnector(const AConnectorType: string;
+  out ADialect: TdSqlDialect): Boolean;
+var
+  T: string;
+begin
+  T := LowerCase(AConnectorType);
+  if Pos('sqlite', T) > 0 then
+  begin
+    ADialect := dialectSQLite;
+    Exit(True);
+  end;
+  if Pos('postgres', T) > 0 then
+  begin
+    ADialect := dialectPostgres;
+    Exit(True);
+  end;
+  if (Pos('mysql', T) > 0) or (Pos('mariadb', T) > 0) then
+  begin
+    ADialect := dialectMySQL;
+    Exit(True);
+  end;
+  Result := False;
+end;
+
+function dSqlDialectName(const ADialect: TdSqlDialect): string;
+begin
+  case ADialect of
+    dialectSQLite: Result := 'sqlite';
+    dialectPostgres: Result := 'postgresql';
+    dialectMySQL: Result := 'mysql';
+  else
+    Result := '';
   end;
 end;
 
