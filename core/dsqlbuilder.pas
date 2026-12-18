@@ -66,8 +66,12 @@ type
     property WatchedFields: TStrings read FWatchedFields;
   end;
 
-  { TdSqlBuilder }
-
+  { TdSqlBuilder - the abstract root of the statement builders. The
+    Boolean of Build has no meaning of its own: every builder names it
+    and decides (AIgnoreWildcard, AIgnorePrimaryKeys, AIgnoreProperties,
+    AIfNotExists of the CREATE TABLE builder), and a call through this
+    base type takes the base default, True. The builders are used
+    through their own types, where each flag is what its builder says }
   TdSqlBuilder = class(TdComponent)
   public
     procedure Build(out ASql: string;
@@ -148,17 +152,36 @@ type
     hand - and its columns are NOT NULL whatever their kind, a nullable
     wrapper of a key included. The table name is never quoted, like in
     every statement of the library (see the FAQ), so a table the builder
-    creates is a table the statements address; AFieldQuote quotes the
-    column names as with the other builders }
+    creates is a table the statements address - and the name must be a
+    plain identifier (the rule of the criteria field names: a letter or
+    an underscore first, then letters, digits and underscores): a space,
+    a quote or a semicolon would end the name and start something else,
+    and is refused by name on both paths, Sql and Build. AFieldQuote
+    quotes the column names as with the other builders }
 
   generic TdGCreateTableBuilder<T> = class(specialize TdGSqlBuilder<T>)
+  private
+    // The name check of both paths - the class function Sql has no
+    // instance to run the family's CheckTableName on - and stricter
+    // than the family's: the name reaches the statement unquoted
+    class procedure CheckName(ATable: T);
+    // The columns, the name check and the rendering of one statement:
+    // the single path of Sql and Build. False when there is nothing to
+    // build (ATable nil, or without a property list)
+    class function Statement(ATable: T; out ASql: string;
+      const AIfNotExists: Boolean; const AFieldQuote: String): Boolean;
   public
     class function MakeColumns(ATable: T; out AColumns: string;
       const AFieldQuote: String = ''): Boolean; virtual;
+    // '' when ATable is nil or carries no property list - and Build
+    // answers the same: there is nothing to build (ExecuteDdl refuses
+    // the blank statement)
     class function Sql(ATable: T;
       const AFieldQuote: String = ''): string;
     // AIfNotExists renders CREATE TABLE IF NOT EXISTS: the flag of the
-    // family's virtual Build carries a meaning here too
+    // family's virtual Build carries a meaning here too, and False is
+    // its default on this type (the base default, True, is what a call
+    // through TdSqlBuilder passes)
     procedure Build(out ASql: string; const AIfNotExists: Boolean = False;
       AFieldQuote: String = ''); override;
   end;
@@ -791,32 +814,55 @@ begin
   end;
 end;
 
-class function TdGCreateTableBuilder.Sql(ATable: T;
-  const AFieldQuote: String): string;
+class procedure TdGCreateTableBuilder.CheckName(ATable: T);
+var
+  N: string;
+  I: Integer;
+begin
+  if Trim(ATable.Name) = '' then
+    raise EdSqlBuilder.Create('Table name must not be empty.');
+  // a plain identifier only, the rule of the criteria field names: the
+  // name reaches the statement unquoted, so a space, a quote or a
+  // semicolon would end the name and start something else - the table
+  // the builder creates must be a table the statements address
+  N := ATable.Name;
+  if not (N[1] in ['A'..'Z', 'a'..'z', '_']) then
+    raise EdSqlBuilder.CreateFmt(
+      'Table name must be a plain identifier: "%s".', [N]);
+  for I := 2 to Length(N) do
+    if not (N[I] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) then
+      raise EdSqlBuilder.CreateFmt(
+        'Table name must be a plain identifier: "%s".', [N]);
+end;
+
+class function TdGCreateTableBuilder.Statement(ATable: T; out ASql: string;
+  const AIfNotExists: Boolean; const AFieldQuote: String): Boolean;
 var
   CS: string;
 begin
-  Result := '';
-  if not MakeColumns(ATable, CS, AFieldQuote) then
+  Result := MakeColumns(ATable, CS, AFieldQuote);
+  if not Result then
     Exit;
-  if Trim(ATable.Name) = '' then
-    raise EdSqlBuilder.Create('Table name must not be empty.');
-  Result := 'CREATE TABLE ' + ATable.Name + ' (' + CS + ')';
+  CheckName(ATable);
+  if AIfNotExists then
+    ASql := 'CREATE TABLE IF NOT EXISTS ' + ATable.Name + ' (' + CS + ')'
+  else
+    ASql := 'CREATE TABLE ' + ATable.Name + ' (' + CS + ')';
+end;
+
+class function TdGCreateTableBuilder.Sql(ATable: T;
+  const AFieldQuote: String): string;
+begin
+  if not Statement(ATable, Result, False, AFieldQuote) then
+    Result := '';
 end;
 
 procedure TdGCreateTableBuilder.Build(out ASql: string;
   const AIfNotExists: Boolean; AFieldQuote: String);
-var
-  CS: string;
 begin
-  if MakeColumns(FTable, CS, AFieldQuote) then
-  begin
-    CheckTableName;
-    if AIfNotExists then
-      ASql := 'CREATE TABLE IF NOT EXISTS ' + FTable.Name + ' (' + CS + ')'
-    else
-      ASql := 'CREATE TABLE ' + FTable.Name + ' (' + CS + ')';
-  end;
+  // with nothing to build ASql stays what an out parameter starts as:
+  // empty, the same answer Sql gives for a nil table
+  Statement(FTable, ASql, AIfNotExists, AFieldQuote);
 end;
 
 { TdRelationSelectBuilder }

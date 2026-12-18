@@ -119,6 +119,13 @@ type
 
   TWordDdl = specialize TdGCreateTableBuilder<TWordTable>;
 
+  { TAnyNameTable - a table whose name the test sets: nothing from the
+    constructor, so the empty name is reachable too }
+  TAnyNameTable = class(specialize TdGTable<TWord>)
+  end;
+
+  TAnyNameDdl = specialize TdGCreateTableBuilder<TAnyNameTable>;
+
   { TTestDdl }
   TTestDdl = class(TTestCase)
   published
@@ -138,6 +145,10 @@ type
     procedure TestQuotedConstraint;
     procedure TestEmptyColumnListRejected;
     procedure TestBuildIfNotExists;
+    procedure TestBuildThroughBaseType;
+    procedure TestNilTable;
+    procedure TestEmptyTableNameRejected;
+    procedure TestTableNameMustBePlainIdentifier;
   end;
 
 implementation
@@ -517,6 +528,132 @@ begin
       'initial TEXT NOT NULL, title TEXT NOT NULL, shade TEXT NOT NULL, ' +
       'shades TEXT NOT NULL, note TEXT, qty INTEGER, seen timestamp)',
       Sql);
+  finally
+    Ddl.Free;
+    table.Free;
+  end;
+end;
+
+procedure TTestDdl.TestBuildThroughBaseType;
+var
+  table: TSinkTable;
+  Ddl: TSinkDdl;
+  Base: TdSqlBuilder;
+  Sql: string;
+begin
+  // The flag of the family's virtual Build has no meaning of its own:
+  // the base names it ACondition and defaults it to True, and a call
+  // through the base type takes that default - for this builder CREATE
+  // TABLE IF NOT EXISTS. The builders are used through their own
+  // types, where the flag is the opt-in
+  table := TSinkTable.Create;
+  Ddl := TSinkDdl.Create(nil);
+  try
+    Ddl.SetTable(table);
+    Base := Ddl;
+    Base.Build(Sql);
+    AssertTrue('the base default renders IF NOT EXISTS',
+      Pos('CREATE TABLE IF NOT EXISTS ', Sql) = 1);
+    Base.Build(Sql, False);
+    AssertEquals('the flag passed explicitly', TSinkDdl.Sql(table), Sql);
+  finally
+    Ddl.Free;
+    table.Free;
+  end;
+end;
+
+procedure TTestDdl.TestNilTable;
+var
+  Ddl: TSinkDdl;
+  Sql: string;
+begin
+  // A nil table: '' from both paths - there is nothing to build (an
+  // out parameter starts empty), and ExecuteDdl refuses the blank
+  // statement
+  AssertEquals('Sql of a nil table', '', TSinkDdl.Sql(nil));
+  Ddl := TSinkDdl.Create(nil);
+  try
+    Sql := 'untouched';
+    Ddl.Build(Sql);
+    AssertEquals('Build without a table', '', Sql);
+  finally
+    Ddl.Free;
+  end;
+end;
+
+procedure TTestDdl.TestEmptyTableNameRejected;
+var
+  table: TAnyNameTable;
+  Ddl: TAnyNameDdl;
+  Sql: string;
+begin
+  // The empty name is refused by both paths, with the message of the
+  // family's CheckTableName
+  table := TAnyNameTable.Create;
+  Ddl := TAnyNameDdl.Create(nil);
+  try
+    try
+      TAnyNameDdl.Sql(table);
+      Fail('Expected EdSqlBuilder from Sql');
+    except
+      on E: EdSqlBuilder do
+        AssertEquals('Table name must not be empty.', E.Message);
+    end;
+    Ddl.SetTable(table);
+    try
+      Ddl.Build(Sql);
+      Fail('Expected EdSqlBuilder from Build');
+    except
+      on E: EdSqlBuilder do
+        AssertEquals('Table name must not be empty.', E.Message);
+    end;
+  finally
+    Ddl.Free;
+    table.Free;
+  end;
+end;
+
+procedure TTestDdl.TestTableNameMustBePlainIdentifier;
+const
+  // an injection attempt, a space, a self-quoted name, a schema-qualified
+  // one, a digit first
+  BadNames: array[0..4] of string = ('foo; drop table x', 'a b', '"order"',
+    'main.person', '1table');
+var
+  table: TAnyNameTable;
+  Ddl: TAnyNameDdl;
+  Sql: string;
+  Bad: string;
+begin
+  // The table name reaches the statement unquoted: a plain identifier
+  // only, the rule of the criteria field names - and Sql and Build
+  // refuse it through one and the same check
+  table := TAnyNameTable.Create;
+  Ddl := TAnyNameDdl.Create(nil);
+  try
+    Ddl.SetTable(table);
+    for Bad in BadNames do
+    begin
+      table.Name := Bad;
+      try
+        TAnyNameDdl.Sql(table);
+        Fail('Expected EdSqlBuilder from Sql for "' + Bad + '"');
+      except
+        on E: EdSqlBuilder do
+          AssertEquals('Sql refuses "' + Bad + '"',
+            'Table name must be a plain identifier: "' + Bad + '".',
+            E.Message);
+      end;
+      try
+        Ddl.Build(Sql);
+        Fail('Expected EdSqlBuilder from Build for "' + Bad + '"');
+      except
+        on E: EdSqlBuilder do
+          AssertEquals('Build refuses "' + Bad + '"',
+            'Table name must be a plain identifier: "' + Bad + '".',
+            E.Message);
+      end;
+    end;
   finally
     Ddl.Free;
     table.Free;
