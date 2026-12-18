@@ -947,9 +947,17 @@ or that a non-empty `WatchedFields` does not, is rejected with its name
 INSERT path would leave the column `NOT NULL` without a value, and `Add` could
 not insert a row into the table the builder made. A property the mapping does
 not carry is rejected with its name instead of failing later on the unbound
-parameter. `AFieldQuote` quotes the column names like in every builder — the
-table name is never quoted (see the FAQ), so a table the builder creates is a
-table the statements address.
+parameter.
+
+`AFieldQuote` quotes the column names like in every builder. The table name is
+never quoted (see the FAQ), so a table the builder creates is a table the
+statements address — and the name must be a plain identifier, the rule of the
+criteria field names: a letter or an underscore first, then letters, digits
+and underscores. A space, a quote or a semicolon would end the name and start
+something else, so any other name is refused by name (`Table name must be a
+plain identifier: "..."`), by `Sql` and `Build` through one and the same
+check. For a nil table both answer an empty string — there is nothing to
+build, and `ExecuteDdl` refuses the blank statement.
 
 The date/time types decide how the SQLite connection reads the fields back: the
 family goes through the declared `date`/`time`/`timestamp` columns, because
@@ -971,16 +979,22 @@ type
 ```
 
 `Build`, the instance method of the family, renders the `CREATE TABLE IF NOT
-EXISTS` form through its Boolean argument.
+EXISTS` form through its Boolean argument, off by default on this type. The
+flag has no meaning of its own in the family — every builder names it — and
+the abstract `TdSqlBuilder.Build` defaults it to True: a call through the
+base type renders the `IF NOT EXISTS` form, which is why the builders are
+used through their own types.
 
 ### Versioned migrations
 
 `TdSQLdbMigrator` (or the generic `TdGMigrator` over any broker pair) keeps a
 version table — `schema_version` by default, the name configurable through
-`VersionTableName` (a plain identifier: letters, digits and underscores, no digit
-first, folded to lower case; anything else, an empty name included, is refused
-with `EdMigrator`), the columns fixed (`version INTEGER PRIMARY KEY, name TEXT
-NOT NULL`) — and applies what the table does not list yet. From `demos/ddl`:
+`VersionTableName` (a plain identifier: letters, digits and underscores, no
+digit first, folded to lower case; anything else, an empty name included, is
+refused with `EdMigrator`; the migrator quotes the name in its own SQL, so a
+reserved word is a valid name), the columns fixed (`version INTEGER PRIMARY
+KEY, name TEXT NOT NULL`) — and applies what the table does not list yet. From
+`demos/ddl`:
 
 ```pascal
   mig := TdSQLdbMigrator.Create(con);
@@ -993,17 +1007,21 @@ NOT NULL`) — and applies what the table does not list yet. From `demos/ddl`:
   mig.MigrateUp;
 ```
 
-- The operator lists are copied at registration. Blank lines in them are
-  readability, not operators: they are never sent to the database. An up list
-  without an operator is a marker migration — it records its version and runs
-  nothing. A down list without an operator cannot undo anything, and
-  `MigrateDown` refuses it like a missing one.
+- The operator lists are copied at registration and stay the migrator's own:
+  nothing hands the copies out, so the caller may change or free its objects
+  afterwards. Blank lines in them are readability, not operators: they are
+  never sent to the database. An up list without an operator is a marker
+  migration — it records its version and runs nothing. A down list without an
+  operator cannot undo anything, and `MigrateDown` refuses it like a missing
+  one.
 - `MigrateUp` applies the pending migrations ascending by number — the
   registration order does not matter, gaps between the numbers are allowed, a
-  second registration of one number is refused. The order is by number, not by
-  time: a number registered below an already applied one (2 after {1, 3}) runs
-  at the next `MigrateUp`. Applied versions no registered migration answers for
-  are left alone — `MigrateDown` is the one that refuses them.
+  second registration of one number is refused. Numbers start at 1: 0 is the
+  base version, the one without migrations, and `RegisterMigration` refuses a
+  number below 1. The order is by number, not by time: a number registered
+  below an already applied one (2 after {1, 3}) runs at the next `MigrateUp`.
+  Applied versions no registered migration answers for are left alone —
+  `MigrateDown` is the one that refuses them.
 - Every migration runs in its own transaction: the operators, then the version
   row, one COMMIT. A failing migration rolls back alone — a table an earlier
   operator of the same migration created goes with it — and raises
@@ -1015,7 +1033,10 @@ NOT NULL`) — and applies what the table does not list yet. From `demos/ddl`:
   operators (`Migration <n> "<name>" has no down operators to undo it.`) or an
   applied version nothing is registered for (`Applied migration <n> is not
   registered.`) refuses with its number and name, and nothing is undone — the
-  descent never stops halfway.
+  descent never stops halfway. A negative target is refused, 0 being the base.
+  A target at or above the newest applied version undoes nothing, and so does
+  a database without the version table — it is left as it is, no table is
+  created for a no-op.
 - The errors keep their types: a failing migration raises `EdMigrator` with
   its number and name, a failing `ExecuteDdl` passes the driver's exception
   through as it is. A rollback that fails itself never hides the original
