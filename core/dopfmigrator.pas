@@ -226,7 +226,10 @@ type
     // The SELECT that answers the version table's presence, per dialect
     // - the look is a SELECT, nothing executes (golden-tested): SQLite
     // looks into sqlite_master, PostgreSQL and MySQL into
-    // information_schema.tables, MySQL bound to the current database
+    // information_schema.tables bound to the database in force (the
+    // current schema on PostgreSQL, DATABASE() on MySQL) and to real
+    // tables - a same-named table of another schema or a view answers
+    // nothing
     class function VersionTableExistsSql(const ADialect: TdSqlDialect): string;
     // The CREATE TABLE of the version table, per dialect: the name
     // quoted the dialect's way (double quotes, MySQL backticks), the
@@ -379,18 +382,29 @@ class function TdGMigrator.VersionTableExistsSql(
 begin
   // the look is a SELECT in every dialect: a migrator run over an
   // up-to-date schema executes no statement at all. The table name
-  // travels as the :version_table parameter
+  // travels as the :version_table parameter. The server looks are
+  // scoped to the database in force and to real tables: another
+  // schema's same-named table, a view included, must not pass for the
+  // version table - the CREATE of EnsureVersionTable lands in the
+  // default schema, the look answers that schema alone
   case ADialect of
     dialectSQLite:
       Result := 'SELECT name FROM sqlite_master WHERE type = ''table''' +
         ' AND name = :version_table';
     dialectPostgres:
-      Result := 'SELECT table_name FROM information_schema.tables' +
-        ' WHERE table_name = :version_table';
-    dialectMySQL:
+      // current_schema() - and BASE TABLE, information_schema carries
+      // the views in the same listing
       Result := 'SELECT table_name FROM information_schema.tables' +
         ' WHERE table_name = :version_table' +
-        ' AND table_schema = DATABASE()';
+        ' AND table_schema = current_schema()' +
+        ' AND table_type = ''BASE TABLE''';
+    dialectMySQL:
+      // DATABASE() - and BASE TABLE, information_schema carries the
+      // views in the same listing
+      Result := 'SELECT table_name FROM information_schema.tables' +
+        ' WHERE table_name = :version_table' +
+        ' AND table_schema = DATABASE()' +
+        ' AND table_type = ''BASE TABLE''';
   else
     Result := '';
   end;

@@ -1555,17 +1555,23 @@ end;
 procedure TTestMigrator.TestVersionTableSqlGoldens;
 begin
   // the version table speaks each dialect: sqlite_master at home,
-  // information_schema on the servers, MySQL bound to the current
-  // database; the DDL quotes the name the dialect's way and keeps the
+  // information_schema on the servers - bound to the database in force
+  // (current_schema() on PostgreSQL, DATABASE() on MySQL) and to real
+  // tables, another schema's same-named table and a view answering
+  // nothing; the DDL quotes the name the dialect's way and keeps the
   // version key ungenerated - the versions are inserted explicitly
   AssertEquals('SELECT name FROM sqlite_master WHERE type = ''table''' +
     ' AND name = :version_table',
     TdSQLdbMigrator.VersionTableExistsSql(dialectSQLite));
   AssertEquals('SELECT table_name FROM information_schema.tables' +
-    ' WHERE table_name = :version_table',
+    ' WHERE table_name = :version_table' +
+    ' AND table_schema = current_schema()' +
+    ' AND table_type = ''BASE TABLE''',
     TdSQLdbMigrator.VersionTableExistsSql(dialectPostgres));
   AssertEquals('SELECT table_name FROM information_schema.tables' +
-    ' WHERE table_name = :version_table AND table_schema = DATABASE()',
+    ' WHERE table_name = :version_table' +
+    ' AND table_schema = DATABASE()' +
+    ' AND table_type = ''BASE TABLE''',
     TdSQLdbMigrator.VersionTableExistsSql(dialectMySQL));
   AssertEquals('CREATE TABLE IF NOT EXISTS "schema_version" (version ' +
     'INTEGER PRIMARY KEY, name TEXT NOT NULL)',
