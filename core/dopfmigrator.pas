@@ -743,62 +743,70 @@ begin
   CheckEntry('PlanSchema');
   CheckDiffDialect('PlanSchema');
   Result := TStringList.Create;
-  ExistingNames := TStringList.Create;
-  ExistingTypes := TStringList.Create;
   try
-    // the whole plan is vetted before EnsureSchema executes anything:
-    // the defs render first (a non-plain table name, an empty column
-    // list, an unmapped column refuse here), then the existing schema
-    // is read and compared
-    for I := 0 to High(ATables) do
-    begin
-      Def := ATables[I];
-      CreateSql := TdCreateTableSql.Render(Def, dialectSQLite, False,
-        AFieldQuote);
-      if not TableExists(Def.Name) then
-        // the absence is checked - no IF NOT EXISTS on purpose: the
-        // statement is only built for a table the look did not find
-        Result.Add(CreateSql)
-      else
+    ExistingNames := TStringList.Create;
+    ExistingTypes := TStringList.Create;
+    try
+      // the whole plan is vetted before EnsureSchema executes anything:
+      // the defs render first (a non-plain table name, an empty column
+      // list, an unmapped column refuse here), then the existing schema
+      // is read and compared
+      for I := 0 to High(ATables) do
       begin
-        ExistingNames.Clear;
-        ExistingTypes.Clear;
-        ReadTableColumns(Def.Name, ExistingNames, ExistingTypes);
-        for J := 0 to High(Def.Columns) do
+        Def := ATables[I];
+        CreateSql := TdCreateTableSql.Render(Def, dialectSQLite, False,
+          AFieldQuote);
+        if not TableExists(Def.Name) then
+          // the absence is checked - no IF NOT EXISTS on purpose: the
+          // statement is only built for a table the look did not find
+          Result.Add(CreateSql)
+        else
         begin
-          At := ExistingNames.IndexOf(LowerCase(Def.Columns[J].Name));
-          if At < 0 then
-            // a bare column: SQLite refuses NOT NULL ADD COLUMN without
-            // a default on a non-empty table, and an added column that
-            // ignored its own NOT NULL would not converge - existing
-            // rows read NULL (zero values, HasValue=False at wrappers)
-            Result.Add('ALTER TABLE ' + Def.Name + ' ADD COLUMN ' +
-              AFieldQuote + LowerCase(Def.Columns[J].Name) + AFieldQuote +
-              ' ' + TdCreateTableSql.ColumnTypeSql(Def.Columns[J].Kind))
-          else
+          ExistingNames.Clear;
+          ExistingTypes.Clear;
+          ReadTableColumns(Def.Name, ExistingNames, ExistingTypes);
+          for J := 0 to High(Def.Columns) do
           begin
-            // the declared type decides how the read path reads the
-            // field back (AsDateTime on a REAL column is refused):
-            // a drift refuses with both declarations - SQLite cannot
-            // alter a column type, and a silent bypass would break the
-            // mapping (the comparison is case-insensitive, like the
-            // names')
-            Declared := ExistingTypes[At];
-            Wanted := UpperCase(TdCreateTableSql.ColumnTypeSql(
-              Def.Columns[J].Kind));
-            if Declared <> Wanted then
-              raise EdMigrator.CreateFmt(
-                'Column "%s" of table "%s" is declared "%s" in the ' +
-                'database but "%s" in the definition: SQLite cannot ' +
-                'alter a column type.',
-                [Def.Columns[J].Name, Def.Name, Declared, Wanted]);
+            At := ExistingNames.IndexOf(LowerCase(Def.Columns[J].Name));
+            if At < 0 then
+              // a bare column: SQLite refuses NOT NULL ADD COLUMN without
+              // a default on a non-empty table, and an added column that
+              // ignored its own NOT NULL would not converge - existing
+              // rows read NULL (zero values, HasValue=False at wrappers)
+              Result.Add('ALTER TABLE ' + Def.Name + ' ADD COLUMN ' +
+                AFieldQuote + LowerCase(Def.Columns[J].Name) + AFieldQuote +
+                ' ' + TdCreateTableSql.ColumnTypeSql(Def.Columns[J].Kind))
+            else
+            begin
+              // the declared type decides how the read path reads the
+              // field back (AsDateTime on a REAL column is refused):
+              // a drift refuses with both declarations - SQLite cannot
+              // alter a column type, and a silent bypass would break the
+              // mapping (the comparison is case-insensitive, like the
+              // names')
+              Declared := ExistingTypes[At];
+              Wanted := UpperCase(TdCreateTableSql.ColumnTypeSql(
+                Def.Columns[J].Kind));
+              if Declared <> Wanted then
+                raise EdMigrator.CreateFmt(
+                  'Column "%s" of table "%s" is declared "%s" in the ' +
+                  'database but "%s" in the definition: SQLite cannot ' +
+                  'alter a column type.',
+                  [Def.Columns[J].Name, Def.Name, Declared, Wanted]);
+            end;
           end;
         end;
       end;
+    finally
+      ExistingNames.Free;
+      ExistingTypes.Free;
     end;
-  finally
-    ExistingNames.Free;
-    ExistingTypes.Free;
+  except
+    // a refused plan answers nothing: the half-built list is freed
+    // instead of handed out - the caller cannot free what it did not
+    // get
+    Result.Free;
+    raise;
   end;
 end;
 
