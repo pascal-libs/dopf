@@ -47,6 +47,36 @@ procedure dSetParams(AObject: TObject; AParams: TParams;
 // True when the property is a nullable wrapper (dNullable): a published
 // property whose class inherits TdNullableValue
 function IsNullableProp(PI: PPropInfo): Boolean;
+
+type
+  // The SQL dialects the DDL rendering and the migrator speak; the
+  // classification of a connector type (dDialectOfConnector) is driver
+  // dependent and stays with its callers
+  TdSqlDialect = (dialectSQLite, dialectPostgres, dialectMySQL);
+
+  // The structural families the mapping carries the published properties
+  // through - what a CREATE TABLE renders a column from (TdColumnDef.Kind,
+  // TdCreateTableSql.Render); the per-dialect SQL type words are the
+  // rendering's business. The families follow the value mapping
+  // (dSetParams/dGetParams/dColumnTypeSql), the date/time family by the
+  // declared property name, the nullable wrappers through their declared
+  // Value type; a property the mapping does not carry answers ckNone -
+  // the builders refuse it by name
+  TdColumnKind = (
+    ckNone,                      // unmapped: no column type for the property
+    ckInteger,                   // 32-bit integers
+    ckBigInteger,                // Int64/QWord
+    ckBoolean,
+    ckFloat,                     // the plain floats (Single/Double/Currency)
+    ckDate, ckTime, ckTimestamp, // the date/time family
+    ckText                       // strings, chars, enumerations, sets
+  );
+
+// The structural kind a published property (or the Value type of a
+// nullable wrapper) is carried through - the structural companion of
+// dColumnTypeSql, kept in one dispatch with it
+function dColumnKindOf(PI: PPropInfo): TdColumnKind;
+
 // The SQLite column type the mapping carries the property through - the
 // same dispatch dSetParams/dGetParams write and read by: INTEGER for the
 // integer kinds and Boolean, TEXT for strings, chars, enumerations and
@@ -142,6 +172,40 @@ begin
   C := GetTypeData(PI^.PropType)^.ClassType;
   VI := GetPropInfo(PTypeInfo(C.ClassInfo), 'Value');
   Result := Assigned(VI) and NullableKindSupported(VI);
+end;
+
+function dColumnKindOf(PI: PPropInfo): TdColumnKind;
+var
+  C: TClass;
+  VI: PPropInfo;
+begin
+  // see the interface comment: one dispatch with dColumnTypeSql below -
+  // the same nullable-wrapper resolution, the same kind families
+  Result := ckNone;
+  if IsNullableProp(PI) then
+  begin
+    C := GetTypeData(PI^.PropType)^.ClassType;
+    VI := GetPropInfo(PTypeInfo(C.ClassInfo), 'Value');
+    if (not Assigned(VI)) or (not NullableKindSupported(VI)) then
+      Exit;
+    PI := VI;
+  end;
+  case PI^.PropType^.Kind of
+    tkInteger: Result := ckInteger;
+    tkInt64, tkQWord: Result := ckBigInteger;
+    tkBool: Result := ckBoolean;
+    tkFloat:
+      // the same name dispatch the value mapping reads the dates by: the
+      // declared column type decides the field kind of the result set
+      case PI^.PropType^.Name of
+        'TDate': Result := ckDate;
+        'TTime': Result := ckTime;
+        'TDateTime': Result := ckTimestamp;
+      else
+        Result := ckFloat;
+      end;
+    tkAString, tkChar, tkEnumeration, tkSet: Result := ckText;
+  end;
 end;
 
 function dColumnTypeSql(PI: PPropInfo): string;

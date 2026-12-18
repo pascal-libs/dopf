@@ -993,6 +993,62 @@ the abstract `TdSqlBuilder.Build` defaults it to True: a call through the
 base type renders the `IF NOT EXISTS` form, which is why the builders are
 used through their own types.
 
+### Foreign keys and mapping tables from the relations
+
+The relation declarations the loaders read build the schema's referential part too.
+`TdMetadataRegistry` resolves them into `TdTableDef`/`TdForeignKeyDef` structures
+(`core/dsqlbuilder.pas`), and `TdCreateTableSql.Render` — the one rendering point the
+`CREATE TABLE` builder uses itself — renders them (`tests/test_ddl.pas` pins the SQL):
+
+- `EntityForeignKeys(EntityClass)` answers one
+  `FOREIGN KEY (<local key property>) REFERENCES <target table>(<foreign key>)` per
+  `BelongsTo` declaration of the class' own map, in declaration order, without action
+  clauses — `NO ACTION` is the SQL default and the intended one: a parent with
+  children fails loudly instead of cascading or nulling silently. `HasMany`/`HasOne`
+  put their foreign key into the target table only through that target's own
+  `BelongsTo` — the set comes from the class' own declarations, deterministically; a
+  class without `BelongsTo` relations answers an empty array.
+- `LinkTableDef(OwnerClass, 'Tags')` answers the `CREATE TABLE` definition of the
+  mapping table behind a `BelongsToMany` relation: the two key columns `NOT NULL`
+  (their types from the key properties of each side — the owner's `ALocalKey`
+  property and the target's `id`, the column the loader joins on; a TEXT key carries
+  as `TEXT`, an unmapped one is refused by name), `PRIMARY KEY (a, b)` over both, and
+  two `FOREIGN KEY`s with `ON DELETE CASCADE` — a link row has no life of its own.
+  There is no `ON UPDATE` clause and no generated key: the pair is assigned by hand.
+
+The entity def itself carries no foreign keys — the class' own ones merge in by
+assignment, and the renders compose. From `tests/test_ddl.pas`:
+
+```pascal
+var
+  tbl: TFkPersonTable;
+  Def: TdTableDef;
+begin
+  tbl := TFkPersonTable.Create;
+  try
+    TFkPersonDdl.MakeTableDef(tbl, Def);
+    Def.ForeignKeys := TdMetadataRegistry.EntityForeignKeys(TFkPerson);
+    // CREATE TABLE fkperson (id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+    //   tagid INTEGER NOT NULL, code TEXT NOT NULL,
+    //   FOREIGN KEY (tagid) REFERENCES fk_tags (id))
+    Sql := TdCreateTableSql.Render(Def, dialectSQLite, False, '');
+```
+
+```pascal
+  Def := TdMetadataRegistry.LinkTableDef(TFkPerson, 'Tags');
+  // CREATE TABLE fkperson_tags (person_id INTEGER NOT NULL,
+  //   tag_id INTEGER NOT NULL, PRIMARY KEY (person_id, tag_id),
+  //   FOREIGN KEY (person_id) REFERENCES fkperson (id) ON DELETE CASCADE,
+  //   FOREIGN KEY (tag_id) REFERENCES fk_tags (id) ON DELETE CASCADE)
+  Sql := TdCreateTableSql.Render(Def, dialectSQLite, False, '');
+```
+
+The table names and the reference tables reach the statement unquoted — plain
+identifiers, refused by name otherwise — and `AFieldQuote` quotes the column names
+and lists, like everywhere. SQLite does not enforce foreign keys until the
+connection asks for it: `PRAGMA foreign_keys=ON` is the caller's explicit decision,
+the library does not silently change the connection state.
+
 ### Versioned migrations
 
 `TdSQLdbMigrator` (or the generic `TdGMigrator` over any broker pair) keeps a
@@ -1066,7 +1122,10 @@ KEY, name TEXT NOT NULL`) — and applies what the table does not list yet. From
 - No schema diff: changing a table means writing the `ALTER TABLE` (or
   drop-and-create) into a migration by hand — `CREATE TABLE` does not compare
   an existing schema.
-- Foreign keys and the mapping tables of the relations are not generated.
+- Foreign keys come from the class' own `BelongsTo` declarations and the
+  `BelongsToMany` link tables only: a `HasMany` without a counter-
+  `BelongsTo` on the target generates no foreign key, and the target side
+  of a link table is always `id`. No indexes are generated.
 - Concurrent migrations of several processes are not supported.
 - The migration operators carry no parameters, and the version names travel
   through the driver as raw strings — keep them ASCII.

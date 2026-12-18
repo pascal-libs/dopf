@@ -17,8 +17,9 @@ unit dOpfRelations;
 interface
 
 uses
-  // DB is public since the identity-map helpers take TFields parameters
-  dClasses, dOpf, Classes, SysUtils, DB, Contnrs, FGL, dUtils
+  // DB is public since the identity-map helpers take TFields parameters;
+  // dSqlBuilder for the CREATE TABLE defs the DDL resolvers answer
+  dClasses, dOpf, dSqlBuilder, Classes, SysUtils, DB, Contnrs, FGL, dUtils
   ;
 
 const
@@ -229,6 +230,29 @@ type
     class function MetadataFor(AClass: TClass): TdClassMetadata;
     // Shared relation map of AClass, a shortcut for MetadataFor(...).Relations
     class function RelationsOf(AClass: TClass): TdRelationList;
+    // The foreign keys of AClass' own table, from its BelongsTo
+    // (rtManyToOne) declarations in declaration order: one
+    //   FOREIGN KEY (<local key property>) REFERENCES <target table>(<foreign key>)
+    // per declaration, no action clauses (NO ACTION is the SQL default: a
+    // parent with children fails loudly instead of cascading or nulling
+    // silently). HasMany/HasOne put their foreign key into the TARGET
+    // table only through that target's own BelongsTo - the set is the
+    // class' own map, deterministically; a class without BelongsTo
+    // relations answers an empty array. The target table falls back to
+    // the class-to-table registry, like the loaders do
+    class function EntityForeignKeys(AClass: TClass): TdForeignKeyDefs;
+    // The CREATE TABLE def of the mapping table behind the BelongsToMany
+    // relation ARelationProperty of AOwnerClass: the two key columns NOT
+    // NULL (their types from the key properties of each side - the
+    // owner's ALocalKey property and the target's id - so a TEXT key
+    // carries, an unmapped one is refused by name), PRIMARY KEY (a, b)
+    // over both, and two foreign keys with ON DELETE CASCADE - a link
+    // row has no life of its own; the local column references the owner
+    // table's ALocalKey column, the target column the target's id, the
+    // column the loader joins on. Refuses with EdOpf when the relation
+    // is not a BelongsToMany one
+    class function LinkTableDef(AOwnerClass: TClass;
+      const ARelationProperty: string): TdTableDef;
     // The relation list currently being configured for AClass on the
     // calling thread, or nil outside a metadata build: HasMany & co.
     // called inside ConfigureRelations resolve to this list, so the
@@ -389,7 +413,7 @@ type
 implementation
 
 uses
-  TypInfo, Variants, dOpfTableRegistry, dSqlBuilder
+  TypInfo, Variants, dOpfTableRegistry
   ;
 
 var
@@ -817,6 +841,125 @@ begin
   finally
     Unlock;
   end;
+end;
+
+{ TdMetadataRegistry - the DDL resolvers }
+
+class function TdMetadataRegistry.EntityForeignKeys(
+  AClass: TClass): TdForeignKeyDefs;
+var
+  Relations: TdRelationList;
+  RelInfo: TdRelationInfo;
+  Target: string;
+  I, N: Integer;
+begin
+  Result := nil;
+  Relations := RelationsOf(AClass);
+  N := 0;
+  for I := 0 to Pred(Relations.Count) do
+  begin
+    RelInfo := Relations[I];
+    // only the BelongsTo declarations put a foreign key into THIS
+    // class' table: HasMany/HasOne address the target table through the
+    // target's own BelongsTo
+    if RelInfo.RelationType <> rtManyToOne then
+      Continue;
+    Target := RelInfo.TargetTableName;
+    if Target = '' then
+      Target := GetTableNameForClass(RelInfo.TargetClass);
+    if Target = '' then
+      raise EdOpf.CreateFmt(
+        'Foreign key of relation "%s" of class "%s" has no target table: ' +
+        'the target carries no declared table name and nothing is ' +
+        'registered for its class.',
+        [RelInfo.PropertyName, AClass.ClassName]);
+    SetLength(Result, N + 1);
+    // the reference property of THIS entity is the column, the foreign
+    // key names the target column the load matches - the names render
+    // lower case, like the columns of the CREATE TABLE do
+    Result[N].Columns := LowerCase(RelInfo.LocalKey);
+    Result[N].RefTable := Target;
+    Result[N].RefColumns := LowerCase(RelInfo.ForeignKey);
+    // no action clauses: NO ACTION is the SQL default, a parent with
+    // children fails loudly instead of cascading or nulling silently
+    Result[N].OnDelete := fkNoAction;
+    Result[N].OnUpdate := fkNoAction;
+    Inc(N);
+  end;
+end;
+
+class function TdMetadataRegistry.LinkTableDef(AOwnerClass: TClass;
+  const ARelationProperty: string): TdTableDef;
+var
+  RelInfo: TdRelationInfo;
+  LocalProp, TargetProp: PPropInfo;
+  Kind: TdColumnKind;
+begin
+  RelInfo := RelationsOf(AOwnerClass).FindByProperty(ARelationProperty);
+  if (RelInfo = nil) or (RelInfo.RelationType <> rtManyToMany) then
+    raise EdOpf.CreateFmt(
+      'Relation "%s" of class "%s" is not a BelongsToMany relation: ' +
+      'no mapping table to define.',
+      [ARelationProperty, AOwnerClass.ClassName]);
+
+  // the column types come from the key properties of each side (the
+  // nullable wrappers resolve through their declared Value type): a
+  // non-integer key carries as what it is (TEXT), an unmapped one is
+  // refused by name - the mapping cannot carry it into a column
+  LocalProp := GetPropInfo(AOwnerClass, RelInfo.LocalKey);
+  if LocalProp = nil then
+    raise EdOpf.CreateFmt(
+      'Local key property "%s" of class "%s" has no published property.',
+      [RelInfo.LocalKey, AOwnerClass.ClassName]);
+  Kind := dColumnKindOf(LocalProp);
+  if Kind = ckNone then
+    raise EdOpf.CreateFmt(
+      'Property "%s" has no column type mapping.', [RelInfo.LocalKey]);
+
+  // the target side joins on its id, the loader's rule - the property
+  // must exist to type the column from
+  TargetProp := GetPropInfo(RelInfo.TargetClass, dDefaultPrimaryKeyName);
+  if TargetProp = nil then
+    raise EdOpf.CreateFmt(
+      'Target class "%s" of relation "%s" publishes no "%s" property.',
+      [RelInfo.TargetClass.ClassName, RelInfo.PropertyName,
+       dDefaultPrimaryKeyName]);
+  Kind := dColumnKindOf(TargetProp);
+  if Kind = ckNone then
+    raise EdOpf.CreateFmt(
+      'Property "%s" of class "%s" has no column type mapping.',
+      [dDefaultPrimaryKeyName, RelInfo.TargetClass.ClassName]);
+
+  // the mapping table name is a plain identifier already - the
+  // declaration vetting refused anything else
+  Result.Name := RelInfo.MappingTable;
+  SetLength(Result.Columns, 2);
+  // the local column carries the owner key
+  Result.Columns[0].Name := LowerCase(RelInfo.LocalColumn);
+  Result.Columns[0].Kind := dColumnKindOf(LocalProp);
+  Result.Columns[0].NotNull := True;
+  Result.Columns[0].PkInline := False;
+  // the target column is the one the loader joins on (t.id)
+  Result.Columns[1].Name := LowerCase(RelInfo.ForeignKey);
+  Result.Columns[1].Kind := dColumnKindOf(TargetProp);
+  Result.Columns[1].NotNull := True;
+  Result.Columns[1].PkInline := False;
+  // the link row is identified by the pair, not by its own key
+  Result.PrimaryKeys := LowerCase(RelInfo.LocalColumn) + ',' +
+    LowerCase(RelInfo.ForeignKey);
+  // both foreign keys ON DELETE CASCADE: a link row has no life of its
+  // own - it dies with either side; ON UPDATE carries no clause
+  SetLength(Result.ForeignKeys, 2);
+  Result.ForeignKeys[0].Columns := LowerCase(RelInfo.LocalColumn);
+  Result.ForeignKeys[0].RefTable := GetTableNameForClass(AOwnerClass);
+  Result.ForeignKeys[0].RefColumns := LowerCase(RelInfo.LocalKey);
+  Result.ForeignKeys[0].OnDelete := fkCascade;
+  Result.ForeignKeys[0].OnUpdate := fkNoAction;
+  Result.ForeignKeys[1].Columns := LowerCase(RelInfo.ForeignKey);
+  Result.ForeignKeys[1].RefTable := RelInfo.TargetTableName;
+  Result.ForeignKeys[1].RefColumns := dDefaultPrimaryKeyName;
+  Result.ForeignKeys[1].OnDelete := fkCascade;
+  Result.ForeignKeys[1].OnUpdate := fkNoAction;
 end;
 
 { TdGRelationalOpf }

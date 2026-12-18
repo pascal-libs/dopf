@@ -5,7 +5,8 @@ unit test_ddl;
 interface
 
 uses
-  Classes, SysUtils, fpcunit, testregistry, dNullable, dSqlBuilder;
+  Classes, SysUtils, fpcunit, testregistry, dNullable, dUtils, dSqlBuilder,
+  dOpf, dOpfRelations;
 
 type
   TShade = (shLight, shDark);
@@ -119,6 +120,85 @@ type
 
   TWordDdl = specialize TdGCreateTableBuilder<TWordTable>;
 
+  { The relation fixtures of the DDL resolvers: TdMetadataRegistry reads
+    the foreign keys out of the BelongsTo declaration and the mapping
+    table out of the BelongsToMany one. Dedicated classes, so the class
+    metadata of the other suites stays untouched }
+
+  { TFkTag - the BelongsTo target, and the join target of the link table }
+  TFkTag = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+  end;
+
+  { TFkWord - a TEXT-key target: the link column carries what the keys
+    carry, strings included }
+  TFkWord = class(TdRelationalEntity)
+  private
+    FId: string;
+    FTitle: string;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: string read FId write FId;
+    property Title: string read FTitle write FTitle;
+  end;
+
+  { TFkNoId - a target without the id property the loader joins on }
+  TFkNoId = class(TdRelationalEntity)
+  private
+    FCode: string;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Code: string read FCode write FCode;
+  end;
+
+  { TFkBad - the refusals: a link keyed through an unmapped property, one
+    keyed through a missing property, one keyed to a target without id }
+  TFkBad = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FObj: TObject;
+    FCode: string;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Obj: TObject read FObj write FObj;
+    property Code: string read FCode write FCode;
+  end;
+
+  { TFkPerson - one BelongsTo (the person table's foreign key) and two
+    BelongsToMany relations (an integer-keyed and a TEXT-keyed link) }
+  TFkPerson = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+    FTagId: Int64;
+    FCode: string;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+    property TagId: Int64 read FTagId write FTagId;
+    property Code: string read FCode write FCode;
+  end;
+
+  TFkPersonTable = class(specialize TdGTable<TFkPerson>)
+  public
+    constructor Create; override;
+  end;
+
+  TFkPersonDdl = specialize TdGCreateTableBuilder<TFkPersonTable>;
+
   { TAnyNameTable - a table whose name the test sets: nothing from the
     constructor, so the empty name is reachable too }
   TAnyNameTable = class(specialize TdGTable<TWord>)
@@ -149,6 +229,13 @@ type
     procedure TestNilTable;
     procedure TestEmptyTableNameRejected;
     procedure TestTableNameMustBePlainIdentifier;
+    procedure TestMakeTableDefMatchesSql;
+    procedure TestRenderForeignKeyActions;
+    procedure TestRenderRefusesNonPlainNames;
+    procedure TestEntityForeignKeys;
+    procedure TestLinkTableDefSql;
+    procedure TestLinkTableDefTextKey;
+    procedure TestLinkTableDefRefusals;
   end;
 
 implementation
@@ -181,6 +268,45 @@ constructor TWordTable.Create;
 begin
   inherited Create;
   Name := 'word';
+end;
+
+{ The relation fixtures: only the person declares; the targets carry no
+  relations of their own }
+
+procedure TFkTag.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the person names this relation from its side
+end;
+
+procedure TFkWord.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare
+end;
+
+procedure TFkNoId.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare
+end;
+
+procedure TFkBad.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // the link keys the resolvers must refuse
+  BelongsToMany('Unmapped', TFkWord, 'fk_words', 'badlink', 'word_id', 'objcol', 'Obj');
+  BelongsToMany('Missing', TFkWord, 'fk_words', 'badlink2', 'word_id', 'col2', 'NoSuchProp');
+  BelongsToMany('NoTargetId', TFkNoId, 'fknoid', 'badlink3', 'code', 'col3', 'Id');
+end;
+
+procedure TFkPerson.ConfigureRelations(ARelations: TdRelationList);
+begin
+  BelongsTo('Tag', TFkTag, 'fk_tags', 'id', 'tagid');
+  BelongsToMany('Tags', TFkTag, 'fk_tags', 'fkperson_tags', 'tag_id', 'person_id', 'id');
+  BelongsToMany('Words', TFkWord, 'fk_words', 'fkperson_words', 'word_id', 'person_code', 'Code');
+end;
+
+constructor TFkPersonTable.Create;
+begin
+  inherited Create;
+  Name := 'fkperson';
 end;
 
 procedure TTestDdl.TestKitchenSinkSql;
@@ -657,6 +783,252 @@ begin
   finally
     Ddl.Free;
     table.Free;
+  end;
+end;
+
+procedure TTestDdl.TestMakeTableDefMatchesSql;
+var
+  table: TSinkTable;
+  Def: TdTableDef;
+  Cols: string;
+begin
+  // the def and the render answer exactly what Sql does: one path, no
+  // drift - and the def carries no foreign keys, the entity metadata
+  // knows no relations
+  table := TSinkTable.Create;
+  try
+    AssertTrue('MakeTableDef builds', TSinkDdl.MakeTableDef(table, Def));
+    AssertEquals('Table name carries', 'kitchen_sink', Def.Name);
+    AssertEquals('No foreign keys from the entity metadata', 0,
+      Length(Def.ForeignKeys));
+    AssertEquals('The render of the def is the Sql of the table',
+      TSinkDdl.Sql(table),
+      TdCreateTableSql.Render(Def, dialectSQLite, False, ''));
+    AssertTrue('MakeColumns builds', TSinkDdl.MakeColumns(table, Cols));
+    AssertEquals('RenderColumns is MakeColumns',
+      Cols, TdCreateTableSql.RenderColumns(Def, ''));
+  finally
+    table.Free;
+  end;
+end;
+
+procedure TTestDdl.TestRenderForeignKeyActions;
+var
+  Def: TdTableDef;
+begin
+  // the foreign keys render after the columns; fkNoAction carries no
+  // clause at all (NO ACTION is the SQL default), the other actions
+  // render their words on both ON DELETE and ON UPDATE
+  Def.Name := 'orders';
+  SetLength(Def.Columns, 3);
+  Def.Columns[0].Name := 'id';
+  Def.Columns[0].Kind := ckInteger;
+  Def.Columns[0].NotNull := False;
+  Def.Columns[0].PkInline := True;
+  Def.Columns[1].Name := 'person_id';
+  Def.Columns[1].Kind := ckInteger;
+  Def.Columns[1].NotNull := True;
+  Def.Columns[1].PkInline := False;
+  Def.Columns[2].Name := 'note';
+  Def.Columns[2].Kind := ckText;
+  Def.Columns[2].NotNull := False;
+  Def.Columns[2].PkInline := False;
+  Def.PrimaryKeys := '';
+  SetLength(Def.ForeignKeys, 3);
+  Def.ForeignKeys[0].Columns := 'person_id';
+  Def.ForeignKeys[0].RefTable := 'persons';
+  Def.ForeignKeys[0].RefColumns := 'id';
+  Def.ForeignKeys[0].OnDelete := fkNoAction;
+  Def.ForeignKeys[0].OnUpdate := fkNoAction;
+  Def.ForeignKeys[1].Columns := 'person_id';
+  Def.ForeignKeys[1].RefTable := 'persons';
+  Def.ForeignKeys[1].RefColumns := 'id';
+  Def.ForeignKeys[1].OnDelete := fkCascade;
+  Def.ForeignKeys[1].OnUpdate := fkSetNull;
+  Def.ForeignKeys[2].Columns := 'code,region';
+  Def.ForeignKeys[2].RefTable := 'regions';
+  Def.ForeignKeys[2].RefColumns := 'code,region';
+  Def.ForeignKeys[2].OnDelete := fkRestrict;
+  Def.ForeignKeys[2].OnUpdate := fkSetDefault;
+  AssertEquals(
+    'CREATE TABLE orders (`id` INTEGER PRIMARY KEY, `person_id` INTEGER NOT NULL, ' +
+    '`note` TEXT' +
+    ', FOREIGN KEY (`person_id`) REFERENCES persons (`id`)' +
+    ', FOREIGN KEY (`person_id`) REFERENCES persons (`id`) ON DELETE CASCADE ON UPDATE SET NULL' +
+    ', FOREIGN KEY (`code`, `region`) REFERENCES regions (`code`, `region`) ON DELETE RESTRICT ON UPDATE SET DEFAULT)',
+    TdCreateTableSql.Render(Def, dialectSQLite, False, '`'));
+end;
+
+procedure TTestDdl.TestRenderRefusesNonPlainNames;
+var
+  Def: TdTableDef;
+begin
+  // the table name and the reference tables reach the statement
+  // unquoted: the render applies the plain-identifier rule the entity
+  // path applies - same messages
+  Def.Name := 'bad table';
+  SetLength(Def.Columns, 1);
+  Def.Columns[0].Name := 'id';
+  Def.Columns[0].Kind := ckInteger;
+  Def.Columns[0].NotNull := False;
+  Def.Columns[0].PkInline := True;
+  Def.PrimaryKeys := '';
+  SetLength(Def.ForeignKeys, 0);
+  try
+    TdCreateTableSql.Render(Def, dialectSQLite, False, '');
+    Fail('Expected EdSqlBuilder for the table name');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Table name must be a plain identifier: "bad table".',
+        E.Message);
+  end;
+  Def.Name := 'orders';
+  SetLength(Def.ForeignKeys, 1);
+  Def.ForeignKeys[0].Columns := 'person_id';
+  Def.ForeignKeys[0].RefTable := 'main.persons';
+  Def.ForeignKeys[0].RefColumns := 'id';
+  Def.ForeignKeys[0].OnDelete := fkNoAction;
+  Def.ForeignKeys[0].OnUpdate := fkNoAction;
+  try
+    TdCreateTableSql.Render(Def, dialectSQLite, False, '');
+    Fail('Expected EdSqlBuilder for the reference table');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals(
+        'Foreign key reference table must be a plain identifier: "main.persons".',
+        E.Message);
+  end;
+  Def.ForeignKeys[0].RefTable := 'persons';
+  Def.ForeignKeys[0].Columns := '';
+  try
+    TdCreateTableSql.Render(Def, dialectSQLite, False, '');
+    Fail('Expected EdSqlBuilder for the empty column list');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Foreign key column list must not be empty.', E.Message);
+  end;
+end;
+
+procedure TTestDdl.TestEntityForeignKeys;
+var
+  FKs: TdForeignKeyDefs;
+  tbl: TFkPersonTable;
+  Def: TdTableDef;
+begin
+  // one FOREIGN KEY per BelongsTo declaration of the class' own map,
+  // no action clauses; the target without relations answers none
+  FKs := TdMetadataRegistry.EntityForeignKeys(TFkPerson);
+  AssertEquals('One foreign key of the one BelongsTo', 1, Length(FKs));
+  AssertEquals('The reference property is the column', 'tagid', FKs[0].Columns);
+  AssertEquals('The declared target table', 'fk_tags', FKs[0].RefTable);
+  AssertEquals('The matched target column', 'id', FKs[0].RefColumns);
+  AssertTrue('No ON DELETE clause', FKs[0].OnDelete = fkNoAction);
+  AssertTrue('No ON UPDATE clause', FKs[0].OnUpdate = fkNoAction);
+
+  AssertEquals('The target declares no foreign key', 0,
+    Length(TdMetadataRegistry.EntityForeignKeys(TFkTag)));
+
+  // the merge the schema assembly does: the entity def plus the class'
+  // own foreign keys, rendered through the one path
+  tbl := TFkPersonTable.Create;
+  try
+    AssertTrue('MakeTableDef builds', TFkPersonDdl.MakeTableDef(tbl, Def));
+    Def.ForeignKeys := TdMetadataRegistry.EntityForeignKeys(TFkPerson);
+    AssertEquals(
+      'CREATE TABLE fkperson (id INTEGER PRIMARY KEY, name TEXT NOT NULL, ' +
+      'tagid INTEGER NOT NULL, code TEXT NOT NULL' +
+      ', FOREIGN KEY (tagid) REFERENCES fk_tags (id))',
+      TdCreateTableSql.Render(Def, dialectSQLite, False, ''));
+  finally
+    tbl.Free;
+  end;
+end;
+
+procedure TTestDdl.TestLinkTableDefSql;
+var
+  Def: TdTableDef;
+begin
+  // the mapping table of the integer-keyed relation: the two key columns
+  // NOT NULL, PRIMARY KEY over both, two ON DELETE CASCADE foreign keys -
+  // the local column references the owner table's key, the target column
+  // the id the loader joins on
+  Def := TdMetadataRegistry.LinkTableDef(TFkPerson, 'Tags');
+  AssertEquals('The declared mapping table', 'fkperson_tags', Def.Name);
+  AssertEquals(
+    'CREATE TABLE fkperson_tags (person_id INTEGER NOT NULL, ' +
+    'tag_id INTEGER NOT NULL, PRIMARY KEY (person_id, tag_id)' +
+    ', FOREIGN KEY (person_id) REFERENCES fkperson (id) ON DELETE CASCADE' +
+    ', FOREIGN KEY (tag_id) REFERENCES fk_tags (id) ON DELETE CASCADE)',
+    TdCreateTableSql.Render(Def, dialectSQLite, False, ''));
+end;
+
+procedure TTestDdl.TestLinkTableDefTextKey;
+var
+  Def: TdTableDef;
+begin
+  // the TEXT-keyed link: the column types come from the key properties
+  // of each side, strings carry as TEXT - and the render quotes the
+  // columns with AFieldQuote
+  Def := TdMetadataRegistry.LinkTableDef(TFkPerson, 'Words');
+  AssertEquals('The declared mapping table', 'fkperson_words', Def.Name);
+  AssertTrue('The local column is TEXT', Def.Columns[0].Kind = ckText);
+  AssertTrue('The target column is TEXT', Def.Columns[1].Kind = ckText);
+  AssertEquals(
+    'CREATE TABLE fkperson_words (`person_code` TEXT NOT NULL, ' +
+    '`word_id` TEXT NOT NULL, PRIMARY KEY (`person_code`, `word_id`)' +
+    ', FOREIGN KEY (`person_code`) REFERENCES fkperson (`code`) ON DELETE CASCADE' +
+    ', FOREIGN KEY (`word_id`) REFERENCES fk_words (`id`) ON DELETE CASCADE)',
+    TdCreateTableSql.Render(Def, dialectSQLite, False, '`'));
+end;
+
+procedure TTestDdl.TestLinkTableDefRefusals;
+begin
+  // not a BelongsToMany relation at all
+  try
+    TdMetadataRegistry.LinkTableDef(TFkPerson, 'Tag');
+    Fail('Expected EdOpf for a BelongsTo relation');
+  except
+    on E: EdOpf do
+      AssertEquals(
+        'Relation "Tag" of class "TFkPerson" is not a BelongsToMany relation: ' +
+        'no mapping table to define.', E.Message);
+  end;
+  try
+    TdMetadataRegistry.LinkTableDef(TFkPerson, 'Missing');
+    Fail('Expected EdOpf for an unknown relation');
+  except
+    on E: EdOpf do
+      AssertEquals(
+        'Relation "Missing" of class "TFkPerson" is not a BelongsToMany relation: ' +
+        'no mapping table to define.', E.Message);
+  end;
+  // the local key names no published property
+  try
+    TdMetadataRegistry.LinkTableDef(TFkBad, 'Missing');
+    Fail('Expected EdOpf for a missing key property');
+  except
+    on E: EdOpf do
+      AssertEquals(
+        'Local key property "NoSuchProp" of class "TFkBad" has no published property.',
+        E.Message);
+  end;
+  // the local key is an unmapped property
+  try
+    TdMetadataRegistry.LinkTableDef(TFkBad, 'Unmapped');
+    Fail('Expected EdOpf for an unmapped key property');
+  except
+    on E: EdOpf do
+      AssertEquals('Property "Obj" has no column type mapping.', E.Message);
+  end;
+  // the target publishes no id: nothing to join on, nothing to type from
+  try
+    TdMetadataRegistry.LinkTableDef(TFkBad, 'NoTargetId');
+    Fail('Expected EdOpf for a target without id');
+  except
+    on E: EdOpf do
+      AssertEquals(
+        'Target class "TFkNoId" of relation "NoTargetId" publishes no "id" property.',
+        E.Message);
   end;
 end;
 
