@@ -6,7 +6,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, dOpf, dNullable, dSqlBuilder,
-  dOpfMigrator, dSQLdbBroker, sqlite3conn, pqconnection;
+  dOpfMigrator, dSQLdbBroker, sqlite3conn;
 
 type
   TShade = (shLight, shDark);
@@ -104,6 +104,21 @@ type
   TBadRollbackMigrator = class(specialize TdGMigrator<TBadRollbackConnection,
     TBadRollbackQuery>);
 
+  { TPgTypeBroker - reports the connector type of PostgreSQL without the
+    pqconnection unit: SQLdb only knows a driver whose unit is linked
+    in, and the dialect check reads the type string alone }
+  TPgTypeBroker = class(TdSQLdbConnectionBroker)
+  protected
+    function GetConnectorType: string; override;
+  end;
+
+  TPgTypeConnection = class(specialize TdGConnection<TPgTypeBroker,
+    TdLogger>);
+  TPgTypeQuery = class(specialize TdGQuery<TdSQLdbQueryBroker,
+    TPgTypeConnection>);
+  TPgTypeMigrator = class(specialize TdGMigrator<TPgTypeConnection,
+    TPgTypeQuery>);
+
   { TTestMigrator }
   TTestMigrator = class(TTestCase)
   private
@@ -127,10 +142,13 @@ type
     procedure TestRoundTripAllTypes;
     procedure TestRoundTripNulls;
     procedure TestMigrateUpOrderAndVersions;
+    procedure TestOperatorListsCopiedAtRegistration;
     procedure TestRepeatedMigrateUpRunsNothing;
     procedure TestFailedMigrationRollsBackAndReports;
     procedure TestFailedMigrationUndoesItsOwnDdl;
     procedure TestMigrateDown;
+    procedure TestMigrateDownTargets;
+    procedure TestMigrateDownWithoutVersionTableIsNoOp;
     procedure TestDownWithoutOperatorsRefuses;
     procedure TestEmptyDownOperatorsRefuse;
     procedure TestDownVetsWholeRangeFirst;
@@ -143,8 +161,11 @@ type
     procedure TestFailingRollbackKeepsOriginalError;
     procedure TestExplicitTransactionRefused;
     procedure TestNonSQLiteDialectRefused;
+    procedure TestDialectCheckIsBySubstring;
     procedure TestDuplicateNumberRefused;
+    procedure TestNonPositiveNumberRefused;
     procedure TestCustomVersionTableName;
+    procedure TestReservedWordVersionTableName;
     procedure TestVersionTableNameValidated;
     procedure TestEmptyDdlRefused;
   end;
@@ -191,6 +212,11 @@ begin
   if RollbackFails then
     raise EdConnection.Create('rollback exploded');
   inherited Rollback;
+end;
+
+function TPgTypeBroker.GetConnectorType: string;
+begin
+  Result := 'postgresql';
 end;
 
 procedure TTestMigrator.SetUp;
@@ -476,6 +502,41 @@ begin
   end;
 end;
 
+procedure TTestMigrator.TestOperatorListsCopiedAtRegistration;
+var
+  Mig: TdSQLdbMigrator;
+  Up1, Down1: TStringList;
+begin
+  // The lists are copied at registration and stay the migration's own:
+  // what the caller does with its objects afterwards - adding a line,
+  // clearing, freeing - does not reach the migrator, and nothing hands
+  // the copies out
+  Up1 := TStringList.Create;
+  Down1 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    Down1.Add('drop table t1');
+    Mig.RegisterMigration(1, 'one', Up1, Down1);
+    Up1.Add('create table t2 (id integer primary key)');
+    Up1.Clear;
+    Down1.Clear;
+    FreeAndNil(Up1);
+    FreeAndNil(Down1);
+    Mig.MigrateUp;
+    AssertTrue('the up list as it was at registration', TableExists('t1'));
+    AssertTrue('the line added afterwards did not reach the migrator',
+      not TableExists('t2'));
+    Mig.MigrateDown(0);
+    AssertTrue('the down list as it was at registration',
+      not TableExists('t1'));
+  finally
+    Mig.Free;
+    Up1.Free;
+    Down1.Free;
+  end;
+end;
+
 procedure TTestMigrator.TestRepeatedMigrateUpRunsNothing;
 var
   Mig: TCountingMigrator;
@@ -649,6 +710,73 @@ begin
     Down1.Free;
     Up2.Free;
     Down2.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestMigrateDownTargets;
+var
+  Mig: TdSQLdbMigrator;
+  Up1, Down1, Up2, Down2: TStringList;
+  Rows: TStringList;
+begin
+  // 0 is the base version: a negative target is refused. The newest
+  // applied version as the target, or one above it: nothing to undo,
+  // no error, nothing changes
+  Up1 := TStringList.Create;
+  Down1 := TStringList.Create;
+  Up2 := TStringList.Create;
+  Down2 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Rows := nil;
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    Down1.Add('drop table t1');
+    Up2.Add('create table t2 (id integer primary key)');
+    Down2.Add('drop table t2');
+    Mig.RegisterMigration(1, 'one', Up1, Down1);
+    Mig.RegisterMigration(2, 'two', Up2, Down2);
+    Mig.MigrateUp;
+    try
+      Mig.MigrateDown(-1);
+      Fail('Expected EdMigrator');
+    except
+      on E: EdMigrator do
+        AssertEquals('MigrateDown: the target version must be 0 or ' +
+          'higher - 0 is the base version, the one without migrations.',
+          E.Message);
+    end;
+    Mig.MigrateDown(2);
+    Mig.MigrateDown(99);
+    AssertTrue('t1 stays', TableExists('t1'));
+    AssertTrue('t2 stays', TableExists('t2'));
+    Rows := VersionRows('schema_version');
+    AssertEquals('both versions stay', 2, Rows.Count);
+  finally
+    Rows.Free;
+    Mig.Free;
+    Up1.Free;
+    Down1.Free;
+    Up2.Free;
+    Down2.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestMigrateDownWithoutVersionTableIsNoOp;
+var
+  Mig: TCountingMigrator;
+begin
+  // Nothing applied, nothing to undo: over a database without the
+  // version table MigrateDown is a no-op - no statement executed, no
+  // table created for it (MigrateUp is the one that creates the
+  // table). The existence look is a read, the only trace of the call
+  Mig := TCountingMigrator.Create(FCon);
+  try
+    Mig.MigrateDown(0);
+    AssertEquals('nothing executed', 0, TCountingBroker.ExecCount);
+    AssertTrue('no version table created', not TableExists('schema_version'));
+    AssertEquals('the schema stays empty', 0, TableCount);
+  finally
+    Mig.Free;
   end;
 end;
 
@@ -1168,17 +1296,18 @@ end;
 
 procedure TTestMigrator.TestNonSQLiteDialectRefused;
 var
-  Con: TdSQLdbConnector;
-  Mig: TdSQLdbMigrator;
+  Con: TPgTypeConnection;
+  Mig: TPgTypeMigrator;
 begin
-  // SQLite only: another connector type refuses before any statement
-  // (no connection is even opened)
-  Con := TdSQLdbConnector.Create(nil);
+  // SQLite only: a connection of another type refuses every entry
+  // point before any statement (no connection is even opened). The
+  // type comes from a broker double: SQLdb only knows a driver whose
+  // unit is linked in, and the tests must not pull in pqconnection
+  // for the sake of one string
+  Con := TPgTypeConnection.Create(nil);
   Mig := nil;
   try
-    // the registered name of the FPC PostgreSQL connection (pqconnection)
-    Con.Driver := 'postgresql';
-    Mig := TdSQLdbMigrator.Create(Con);
+    Mig := TPgTypeMigrator.Create(Con);
     try
       Mig.ExecuteDdl('create table t1 (id integer primary key)');
       Fail('Expected EdMigrator');
@@ -1194,9 +1323,42 @@ begin
     except
       on E: EdMigrator do ;
     end;
+    try
+      Mig.MigrateDown(0);
+      Fail('Expected EdMigrator');
+    except
+      on E: EdMigrator do ;
+    end;
   finally
     Mig.Free;
     Con.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestDialectCheckIsBySubstring;
+const
+  SQLiteTypes: array[0..2] of string = ('sqlite3', 'SQLite', 'not_sqlite');
+  OtherTypes: array[0..2] of string = ('postgresql', 'mysql', '');
+var
+  T: string;
+begin
+  // The classification is by substring, like LastInsertIdSql does:
+  // every spelling of SQLite passes - and so does a type that merely
+  // carries the word. The registered ConnectorType names are driver
+  // dependent, so nothing stricter is attempted; this is the contract
+  for T in SQLiteTypes do
+    TdSQLdbMigrator.CheckDialectSupported(T);
+  for T in OtherTypes do
+  begin
+    try
+      TdSQLdbMigrator.CheckDialectSupported(T);
+      Fail('Expected EdMigrator for "' + T + '"');
+    except
+      on E: EdMigrator do
+        AssertEquals(
+          'DDL and migrations support SQLite only (connector type "' +
+          T + '").', E.Message);
+    end;
   end;
 end;
 
@@ -1218,6 +1380,44 @@ begin
         AssertEquals('Migration 1 is already registered ("one").',
           E.Message);
     end;
+  finally
+    Mig.Free;
+    Up1.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestNonPositiveNumberRefused;
+const
+  BadNumbers: array[0..1] of Integer = (0, -1);
+var
+  Mig: TdSQLdbMigrator;
+  Up1: TStringList;
+  Number: Integer;
+begin
+  // 0 is the base version - the one MigrateDown(0) undoes down to -
+  // and nothing below it is a migration: a number that low would be
+  // applied but never undone. Refused at registration, nothing left
+  // registered
+  Up1 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    for Number in BadNumbers do
+    begin
+      try
+        Mig.RegisterMigration(Number, 'zero', Up1);
+        Fail('Expected EdMigrator');
+      except
+        on E: EdMigrator do
+          AssertEquals(
+            'Migration number must be 1 or higher: 0 is the base ' +
+            'version, the one without migrations (got ' +
+            IntToStr(Number) + ').', E.Message);
+      end;
+    end;
+    Mig.MigrateUp;
+    AssertTrue('nothing was registered', not TableExists('t1'));
+    AssertEquals('the version table alone', 1, TableCount);
   finally
     Mig.Free;
     Up1.Free;
@@ -1250,6 +1450,41 @@ begin
     Rows.Free;
     Mig.Free;
     Up1.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestReservedWordVersionTableName;
+var
+  Mig: TdSQLdbMigrator;
+  Up1, Down1: TStringList;
+  Rows: TStringList;
+begin
+  // The migrator quotes the version table name in its own SQL: a
+  // reserved word is a valid name, and the table is still found under
+  // the plain one
+  Up1 := TStringList.Create;
+  Down1 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Rows := nil;
+  try
+    Mig.VersionTableName := 'select';
+    Up1.Add('create table t1 (id integer primary key)');
+    Down1.Add('drop table t1');
+    Mig.RegisterMigration(1, 'one', Up1, Down1);
+    Mig.MigrateUp;
+    AssertTrue('the reserved-word table is created', TableExists('select'));
+    Rows := VersionRows('"select"');
+    AssertEquals('the version is recorded', 1, Rows.Count);
+    AssertEquals('the version is recorded', '1:one', Rows[0]);
+    FreeAndNil(Rows);
+    Mig.MigrateDown(0);
+    Rows := VersionRows('"select"');
+    AssertEquals('undone through the same table', 0, Rows.Count);
+  finally
+    Rows.Free;
+    Mig.Free;
+    Up1.Free;
+    Down1.Free;
   end;
 end;
 

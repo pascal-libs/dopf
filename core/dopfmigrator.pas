@@ -24,9 +24,11 @@ type
   { TdMigration - one registered migration: its number (the version it
     brings the schema to), a name that makes errors and the version table
     readable, the up operators and, optionally, the down ones. The lists
-    are copied at registration - the caller keeps and reuses its objects
-    (build one list, register it under several migrators). Blank lines
-    are readability, not operators: an up list without an operator is a
+    are copied at registration and stay the migration's own - nothing
+    hands them out, so nothing can change or free them behind the
+    migrator's back - and the caller keeps and reuses its objects (build
+    one list, register it under several migrators). Blank lines are
+    readability, not operators: an up list without an operator is a
     marker migration (it records its version and runs nothing), a down
     list without one cannot undo anything - MigrateDown refuses it like
     a missing one }
@@ -34,8 +36,7 @@ type
   private
     FNumber: Integer;
     FName: string;
-    // TStrings, not TStringList: a direct property read specifier needs
-    // the exact type (FPC), the lists live and die as TStringList anyway
+    // TStrings: assigned from whatever the caller hands in, freed here
     FUp: TStrings;
     FDown: TStrings;
   public
@@ -48,8 +49,6 @@ type
     function HasDown: Boolean;
     property Number: Integer read FNumber;
     property Name: string read FName;
-    property Up: TStrings read FUp;
-    property Down: TStrings read FDown;
   end;
 
   // Named specializations (FPC): inline specialize spellings would
@@ -61,26 +60,29 @@ type
     through the query T2 (the same statement path the OPFs use, no new
     way into the database). The version table (VersionTableName, default
     schema_version: columns version INTEGER PRIMARY KEY, name TEXT NOT
-    NULL; the name reaches the SQL unquoted, so it must be a plain
-    identifier) records every applied number; MigrateUp applies the
-    registered migrations the table does not list yet, each in its OWN
-    transaction - operators, then the version row, one COMMIT: a
-    migration that fails rolls back alone and the error names its number
-    and name, the younger ones stay applied. MigrateDown undoes down to
-    a version, only over migrations that carry down operators, and
-    vets the whole range before the first operator runs: a migration it
-    cannot undo refuses by number and name with nothing undone. A
-    rollback that fails itself never hides the error that caused it.
-    Every operator runs through the query and so under the transaction
-    contract of the connection: an explicit transaction of the caller is
-    refused (a rollback could not keep to the failed migration alone),
-    an implicit one a read left open is adopted and committed with the
-    migration's own work. Migration operators carry no parameters and
-    the migration names travel through the driver as raw strings - keep
-    them ASCII (UseUtf8 does not extend to them). SQLite only: the
-    dialect check refuses every other connector type with a named
-    error. Concurrent migrations of several processes are not supported
-    - like the README says, a limitation, not a task }
+    NULL; the name must be a plain identifier and reaches the SQL
+    quoted, so a reserved word is fine) records every applied number.
+    Numbers start at 1: 0 is the base version, the one without
+    migrations. MigrateUp applies the registered migrations the table
+    does not list yet, each in its OWN transaction - operators, then
+    the version row, one COMMIT: a migration that fails rolls back
+    alone and the error names its number and name, the younger ones
+    stay applied. MigrateDown undoes down to a version, only over
+    migrations that carry down operators, and vets the whole range
+    before the first operator runs: a migration it cannot undo refuses
+    by number and name with nothing undone; with nothing applied it is
+    a no-op that creates no table. A rollback that fails itself never
+    hides the error that caused it. Every operator runs through the
+    query and so under the transaction contract of the connection: an
+    explicit transaction of the caller is refused (a rollback could not
+    keep to the failed migration alone), an implicit one a read left
+    open is adopted and committed with the migration's own work.
+    Migration operators carry no parameters and the migration names
+    travel through the driver as raw strings - keep them ASCII (UseUtf8
+    does not extend to them). SQLite only: the dialect check refuses
+    every other connector type with a named error. Concurrent
+    migrations of several processes are not supported - like the README
+    says, a limitation, not a task }
   generic TdGMigrator<T1, T2> = class(TdComponent)
   private
     FConnection: T1;
@@ -90,6 +92,9 @@ type
     function GetUseUtf8: Boolean;
     procedure SetUseUtf8(const AValue: Boolean);
     procedure SetVersionTableName(const AValue: string);
+    // The version table name as the SQL quotes it: the name in force
+    // between double quotes, reserved words included
+    function QuotedVersionTable: string;
     // Executes one operator: no parameters - the migrations travel as
     // written
     procedure ExecStatement(const ASql: string);
@@ -100,9 +105,12 @@ type
     // The applied numbers, ascending (a SELECT - no Execute, so an
     // idempotent MigrateUp runs no statement at all)
     procedure ReadAppliedVersions(AVersions: TdVersionNumbers);
+    // True when the database holds the version table. The look is a
+    // SELECT against sqlite_master, so nothing is executed for it
+    function VersionTableExists: Boolean;
     // Creates the version table when it does not exist (its own
-    // transaction through ExecuteDdl); the existence look is a SELECT
-    // against sqlite_master, so a repeated MigrateUp executes nothing
+    // transaction through ExecuteDdl); a repeated MigrateUp executes
+    // nothing
     procedure EnsureVersionTable;
     // The shared entry discipline of MigrateUp/MigrateDown/ExecuteDdl:
     // the dialect check, and the refusal of an explicit caller
@@ -131,8 +139,11 @@ type
     // it, the historical behavior of the OPF constructors
     constructor Create(AConnection: T1); reintroduce;
     destructor Destroy; override;
-    // Copies AUp (and ADown when given) into a new TdMigration; a number
-    // already registered is refused - one migration per version
+    // Copies AUp (and ADown when given) into a new TdMigration; a
+    // number already registered is refused - one migration per version
+    // - and so is a number below 1: 0 is the base version, the one
+    // MigrateDown(0) undoes down to, and a migration numbered that low
+    // would be applied but never undone
     procedure RegisterMigration(ANumber: Integer; const AName: string;
       AUp: TStrings; ADown: TStrings = nil);
     // Applies every registered migration the version table does not list
@@ -146,7 +157,10 @@ type
     // through its own down operators and transaction. The whole range
     // is vetted before the first operator runs: a migration without
     // down operators, or an applied version nothing is registered for,
-    // refuses with its number and name, and nothing is undone
+    // refuses with its number and name, and nothing is undone. A target
+    // above the newest applied version undoes nothing, and so does a
+    // database without the version table - left as it is, no table is
+    // created for a no-op. A negative target is refused: 0 is the base
     procedure MigrateDown(const AToVersion: Integer);
     // One DDL statement under the migrator's own transaction - the path
     // of CreateTable and of one-off schema work. A blank statement is
@@ -161,11 +175,11 @@ type
     class procedure CheckDialectSupported(const AConnectorType: string);
     property Connection: T1 read FConnection;
     // The version table: name configurable, columns fixed (version
-    // INTEGER PRIMARY KEY, name TEXT NOT NULL). The name reaches the
-    // SQL unquoted, so only a plain identifier is taken - letters,
-    // digits and underscores, no digit first; anything else, an empty
-    // name included, is refused with EdMigrator and the name in force
-    // stays
+    // INTEGER PRIMARY KEY, name TEXT NOT NULL). Only a plain identifier
+    // is taken - letters, digits and underscores, no digit first;
+    // anything else, an empty name included, is refused with EdMigrator
+    // and the name in force stays. The migrator quotes the name in its
+    // own SQL, so a reserved word works
     property VersionTableName: string read FVersionTableName
       write SetVersionTableName;
     // The codec of the underlying query, like the OPFs expose it - the
@@ -249,10 +263,11 @@ procedure TdGMigrator.SetVersionTableName(const AValue: string);
 var
   I: Integer;
 begin
-  // the name reaches the SQL unquoted, four times over: only a plain
-  // identifier may, so a space, a quote or a semicolon is refused here
-  // instead of being executed - an empty name as well, which used to
-  // be ignored and left the previous name in force
+  // the name goes into the SQL four times over, quoted - and still a
+  // plain identifier only, it is data elsewhere (the sqlite_master look
+  // compares it unquoted): a space or a quote is refused here instead
+  // of confusing the two, an empty name as well, which used to be
+  // ignored and left the previous name in force
   if AValue = '' then
     raise EdMigrator.Create('VersionTableName must not be empty.');
   for I := 1 to Length(AValue) do
@@ -262,6 +277,14 @@ begin
         'VersionTableName "%s" is not a plain identifier: letters, ' +
         'digits and underscores only, no digit first.', [AValue]);
   FVersionTableName := LowerCase(AValue);
+end;
+
+function TdGMigrator.QuotedVersionTable: string;
+begin
+  // double quotes are SQLite's identifier quote: the name in force is a
+  // plain identifier already (SetVersionTableName), a reserved word
+  // included
+  Result := '"' + FVersionTableName + '"';
 end;
 
 class procedure TdGMigrator.CheckDialectSupported(
@@ -294,7 +317,7 @@ end;
 procedure TdGMigrator.InsertVersion(ANumber: Integer; const AName: string);
 begin
   FQuery.Close;
-  FQuery.SQL.Text := 'INSERT INTO ' + FVersionTableName +
+  FQuery.SQL.Text := 'INSERT INTO ' + QuotedVersionTable +
     ' (version, name) VALUES (:version, :name)';
   FQuery.Param('version').AsInteger := ANumber;
   FQuery.Param('name').AsString := AName;
@@ -304,7 +327,7 @@ end;
 procedure TdGMigrator.DeleteVersion(ANumber: Integer);
 begin
   FQuery.Close;
-  FQuery.SQL.Text := 'DELETE FROM ' + FVersionTableName +
+  FQuery.SQL.Text := 'DELETE FROM ' + QuotedVersionTable +
     ' WHERE version = :version';
   FQuery.Param('version').AsInteger := ANumber;
   FQuery.Execute;
@@ -314,7 +337,7 @@ procedure TdGMigrator.ReadAppliedVersions(
   AVersions: specialize TFPGList<Integer>);
 begin
   FQuery.Close;
-  FQuery.SQL.Text := 'SELECT version FROM ' + FVersionTableName +
+  FQuery.SQL.Text := 'SELECT version FROM ' + QuotedVersionTable +
     ' ORDER BY version';
   FQuery.Open;
   while not FQuery.EoF do
@@ -325,9 +348,7 @@ begin
   FQuery.Close;
 end;
 
-procedure TdGMigrator.EnsureVersionTable;
-var
-  Exists: Boolean;
+function TdGMigrator.VersionTableExists: Boolean;
 begin
   // the look is a SELECT: a migrator run over an up-to-date schema
   // executes no statement at all (MigrateUp twice runs the CREATE once)
@@ -336,10 +357,14 @@ begin
     ' AND name = :version_table';
   FQuery.Param('version_table').AsString := FVersionTableName;
   FQuery.Open;
-  Exists := not FQuery.IsEmpty;
+  Result := not FQuery.IsEmpty;
   FQuery.Close;
-  if not Exists then
-    ExecuteDdl('CREATE TABLE IF NOT EXISTS ' + FVersionTableName +
+end;
+
+procedure TdGMigrator.EnsureVersionTable;
+begin
+  if not VersionTableExists then
+    ExecuteDdl('CREATE TABLE IF NOT EXISTS ' + QuotedVersionTable +
       ' (version INTEGER PRIMARY KEY, name TEXT NOT NULL)');
 end;
 
@@ -360,9 +385,9 @@ var
   RollbackError: string;
 begin
   if ADown then
-    Statements := AMigration.Down
+    Statements := AMigration.FDown
   else
-    Statements := AMigration.Up;
+    Statements := AMigration.FUp;
   FConnection.StartTransaction;
   try
     // blank lines are readability, not operators: they never reach
@@ -400,6 +425,13 @@ var
   M: TdMigration;
   At: Integer;
 begin
+  // 0 is the base version - the one without migrations, the floor of
+  // MigrateDown - and nothing below it is a migration: a number that
+  // low would be applied but never undone
+  if ANumber <= 0 then
+    raise EdMigrator.CreateFmt(
+      'Migration number must be 1 or higher: 0 is the base version, ' +
+      'the one without migrations (got %d).', [ANumber]);
   if MigrationOf(ANumber) <> nil then
     raise EdMigrator.CreateFmt('Migration %d is already registered ("%s").',
       [ANumber, MigrationOf(ANumber).Name]);
@@ -460,11 +492,23 @@ end;
 procedure TdGMigrator.MigrateDown(const AToVersion: Integer);
 var
   Applied: TdVersionNumbers;
+  Undo: TdMigrationList;
   I: Integer;
 begin
   CheckEntry('MigrateDown');
-  EnsureVersionTable;
+  // 0 is the base version: there is nothing below it to undo down to
+  if AToVersion < 0 then
+    raise EdMigrator.Create('MigrateDown: the target version must be 0 or ' +
+      'higher - 0 is the base version, the one without migrations.');
+  // nothing applied, nothing to undo: a database without the version
+  // table is left as it is, no table is created for a no-op (MigrateUp
+  // is the one that creates it)
+  if not VersionTableExists then
+    Exit;
   Applied := TdVersionNumbers.Create;
+  // holds the vetted migrations in the order of the descent; not their
+  // owner - the registered list is
+  Undo := TdMigrationList.Create(False);
   try
     ReadAppliedVersions(Applied);
     // the whole range is vetted before the first down operator runs: a
@@ -472,14 +516,13 @@ begin
     // halfway, the newer ones already gone
     for I := Pred(Applied.Count) downto 0 do
       if Applied[I] > AToVersion then
-        UndoableMigration(Applied[I]);
-    // descending: undo the newest applied version first, stop below the
-    // target (the list is ascending); the vetting above has passed, so
-    // nothing refuses anymore on the way down
-    for I := Pred(Applied.Count) downto 0 do
-      if Applied[I] > AToVersion then
-        RunMigration(UndoableMigration(Applied[I]), True);
+        Undo.Add(UndoableMigration(Applied[I]));
+    // descending: the newest applied version first, stop below the
+    // target (the list is ascending) - Undo is in descent order already
+    for I := 0 to Pred(Undo.Count) do
+      RunMigration(Undo[I], True);
   finally
+    Undo.Free;
     Applied.Free;
   end;
 end;
