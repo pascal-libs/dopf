@@ -227,9 +227,12 @@ begin
   HasMany('Orders', TOrder, 'orders', 'person_id', 'id');
   HasOne('Profile', TProfile, 'profiles', 'person_id', 'id');
 
-  // BelongsToMany joins a mapping table; by the builder's convention its
-  // local column is named <ALocalKey>_id, so ALocalKey='id' means id_id
-  BelongsToMany('Tags', TTag, 'tags', 'person_tags', 'tag_id', 'id');
+  // BelongsToMany joins a mapping table; its columns are named by the
+  // declaration: AForeignKey is the column the target joins on
+  // (person_tags.tag_id), ALocalColumn the one carrying the owner key
+  // (person_tags.person_id), ALocalKey the key property of THIS entity
+  // whose value binds to ALocalColumn
+  BelongsToMany('Tags', TTag, 'tags', 'person_tags', 'tag_id', 'person_id', 'id');
 end;
 
 procedure TOrder.ConfigureRelations(ARelations: TdRelationList);
@@ -262,12 +265,24 @@ load joins the mapping table; the declaration above reads
 
 ```sql
 SELECT t.* FROM tags t INNER JOIN person_tags m ON t.id = m.tag_id
-WHERE m.id_id = :id_id ORDER BY t.id
+WHERE m.person_id = :person_id ORDER BY t.id
 ```
 
-the target joins on its `id` column, and the entity's local key value (`id`) is bound
-to the mapping table's `<ALocalKey>_id` column. Both statement shapes are pinned with
-golden strings by `TTestRelationSelectBuilder` (`tests/test_dopfrelations.pas`).
+the target joins on its `id` column, and the value of the entity's local key property
+(`id`) is bound to the mapping table's `ALocalColumn`. Every identifier of a
+BelongsToMany declaration is explicit — none is derived — and all of it is vetted at
+the declaration: `AMappingTable`, `AForeignKey`, `ALocalColumn`, `ALocalKey` and
+`ATargetTableName` travel the SQL unquoted and must be plain identifiers (letters,
+digits and underscores, no digit first), and `ALocalColumn` must differ from
+`AForeignKey` — the link table carries the owner key and the target key as two
+distinct columns; anything else raises `EdOpf` with the offending name. The other
+relation types vet what their own loads interpolate the same way: `AForeignKey` and
+`ALocalKey` must be plain identifiers on `HasOne`/`HasMany`/`BelongsTo` too (an empty
+one refuses at the declaration instead of breaking at the first load), a declared
+`ATargetTableName` travels the `FROM` unquoted and must be plain as well — an empty
+one keeps resolving through the table registry, as it always has. Both statement
+shapes are pinned with golden strings by `TTestRelationSelectBuilder`
+(`tests/test_dopfrelations.pas`).
 
 Every relation loads on demand only: an entity loads with none of its relations, and
 `TdRelationInfo.LoadStrategy` is stored metadata (`lsLazy` by default) that no loader
@@ -905,10 +920,16 @@ transaction whether you opened one or not.
 
 The same metadata the statements are built from can build the schema:
 `TdGCreateTableBuilder` renders the `CREATE TABLE` of a table, `TdSQLdbMigrator`
-runs versioned migrations and single DDL statements over the connection's usual
-query path. SQLite only — every other connector type is refused with a named
-error. The section is exercised by `tests/test_ddl.pas`,
-`tests/test_migrator.pas` and the `demos/ddl` demo.
+runs versioned migrations, single DDL statements and the schema diff over the
+connection's usual query path. Three dialects — SQLite, PostgreSQL and MySQL,
+classified by substring from the connector type (`dDialectOfConnector`); every
+other connector type is refused with a named error. The schema diff reads the
+existing schema through `PRAGMA table_info` and stays SQLite-only. The dialect
+behavior is pinned by golden strings and broker doubles in
+`tests/test_migrator.pas` — no live PostgreSQL/MySQL server is exercised. The
+section is exercised by `tests/test_ddl.pas`, `tests/test_migrator.pas`,
+`tests/test_schema_diff.pas`, the `demos/ddl` demo and the `demos/ddl_diff`
+demo.
 
 ### CREATE TABLE from the entity
 
@@ -916,25 +937,44 @@ The builder reads the table object the OPF uses: the columns are the published
 properties the INSERT path writes and reads — the same `IgnoredFields` /
 `WatchedFields` filter, but the primary keys stay in, a DDL without them is
 meaningless. The column types are the ones the value mapping carries
-(`dColumnTypeSql`):
+(`dColumnTypeSql`), per dialect:
 
-| Property | Column |
-|---|---|
-| `Integer`, `Int64`, `QWord`, `Boolean` | `INTEGER` |
-| `Double`, `Single`, `Currency` | `REAL` |
-| `TDateTime` / `TDate` / `TTime` | `timestamp` / `date` / `time` |
-| `string`, `Char` | `TEXT` |
-| enumerations, sets | `TEXT` (identifier lists, as the mapping writes them) |
-| `TdNullableInt` … `TdNullableTime` | the wrapped value's type, nullable |
+| Property | SQLite | PostgreSQL | MySQL |
+|---|---|---|---|
+| `Integer` | `INTEGER` | `INTEGER` | `INT` |
+| `Int64`, `QWord` | `INTEGER` | `BIGINT` | `BIGINT` |
+| `Boolean` | `INTEGER` | `BOOLEAN` | `BOOLEAN` |
+| `Double`, `Single`, `Currency` | `REAL` | `DOUBLE PRECISION` | `DOUBLE` |
+| `TDateTime` / `TDate` / `TTime` | `timestamp` / `date` / `time` | the same declared words | `DATETIME` / `DATE` / `TIME` |
+| `string`, `Char` | `TEXT` | `TEXT` | `TEXT` |
+| enumerations, sets | `TEXT` (identifier lists, as the mapping writes them) | `TEXT` | `TEXT` |
+| `TdNullableInt` … `TdNullableTime` | the wrapped value's type, nullable | the same | the same |
+
+The date/time family carries its declared words on SQLite and PostgreSQL — the
+declared type decides how the connection reads the fields back (`AsDateTime` on a
+`REAL` column is refused). MySQL takes `DATETIME` for the timestamp kind: its
+native `TIMESTAMP` carries UTC semantics and a 1970 floor. The driver binds the
+family with seconds precision on SQLite, so sub-second parts do not survive the
+round trip there (the tests pin that granularity).
 
 Ordinary properties are `NOT NULL` — since 4.0 only the nullable wrappers carry
-NULL —, the wrappers are nullable. A single integer primary key becomes the rowid
-alias (`id INTEGER PRIMARY KEY`), the only column shape the generated-key
-read-back of `Add` works over; a composite or non-integer key falls to a
+NULL —, the wrappers are nullable. A single integer primary key becomes the
+generated key, the only column shape the key read-back of `Add` works over, and
+each dialect spells its own: SQLite the rowid alias (`id INTEGER PRIMARY KEY`),
+PostgreSQL the SQL-standard identity (`id INTEGER|BIGINT GENERATED BY DEFAULT AS
+IDENTITY PRIMARY KEY` — `BY DEFAULT` admits a hand-assigned key, which
+`AIgnorePrimaryKeys` wants, and the broker reads the sequence with `lastval()`),
+MySQL `AUTO_INCREMENT` (`LAST_INSERT_ID()` is in the broker already). A composite
+or non-integer key falls to a
 `PRIMARY KEY (a, b)` table constraint and gets no generated key (composite keys
 are assigned by hand), and the columns of that constraint are `NOT NULL` whatever
 their kind — a nullable wrapper used as a key included, since SQLite lets a NULL
-pass a non-INTEGER `PRIMARY KEY` column. The filters never drop a primary key
+pass a non-INTEGER `PRIMARY KEY` column. The render keeps that contract on its own:
+`RenderColumns` forces the `NOT NULL` of the key members whatever the def says (a
+hand-built def that forgot the flag produces the documented shape all the same), and
+the members of the constraint are trimmed and must be named — `a,,b` is refused with
+`Primary key column list must not carry an empty name.` instead of rendering a
+broken constraint. The filters never drop a primary key
 column — the constraint or the rowid alias would name a missing column — and a
 key naming no published property is rejected with its name before the columns
 are rendered.
@@ -959,12 +999,6 @@ plain identifier: "..."`), by `Sql` and `Build` through one and the same
 check. For a nil table both answer an empty string — there is nothing to
 build, and `ExecuteDdl` refuses the blank statement.
 
-The date/time types decide how the SQLite connection reads the fields back: the
-family goes through the declared `date`/`time`/`timestamp` columns, because
-`AsDateTime` on a `REAL` column is refused; the driver binds the family with
-seconds precision, so sub-second parts do not survive the round trip (the tests
-pin that granularity).
-
 Usage, from `demos/ddl` (the demo compiles these lines):
 
 ```pascal
@@ -985,16 +1019,154 @@ the abstract `TdSqlBuilder.Build` defaults it to True: a call through the
 base type renders the `IF NOT EXISTS` form, which is why the builders are
 used through their own types.
 
+### Foreign keys and mapping tables from the relations
+
+The relation declarations the loaders read build the schema's referential part too.
+`TdMetadataRegistry` resolves them into `TdTableDef`/`TdForeignKeyDef` structures
+(`core/dsqlbuilder.pas`), and `TdCreateTableSql.Render` — the one rendering point the
+`CREATE TABLE` builder uses itself — renders them (`tests/test_ddl.pas` pins the SQL):
+
+- `EntityForeignKeys(EntityClass)` answers one
+  `FOREIGN KEY (<local key property>) REFERENCES <target table>(<foreign key>)` per
+  `BelongsTo` declaration of the class' own map, in declaration order, without action
+  clauses — `NO ACTION` is the SQL default and the intended one: a parent with
+  children fails loudly instead of cascading or nulling silently. `HasMany`/`HasOne`
+  put their foreign key into the target table only through that target's own
+  `BelongsTo` — the set comes from the class' own declarations, deterministically; a
+  class without `BelongsTo` relations answers an empty array.
+- `LinkTableDef(OwnerClass, 'Tags')` answers the `CREATE TABLE` definition of the
+  mapping table behind a `BelongsToMany` relation: the two key columns `NOT NULL`
+  (their types from the key properties of each side — the owner's `ALocalKey`
+  property and the target's `id`, the column the loader joins on; a TEXT key carries
+  as `TEXT`, an unmapped one is refused by name), `PRIMARY KEY (a, b)` over both, and
+  two `FOREIGN KEY`s with `ON DELETE CASCADE` — a link row has no life of its own.
+  There is no `ON UPDATE` clause and no generated key: the pair is assigned by hand.
+  The owner table the first foreign key references: pass the name the entity's own
+  `CREATE TABLE` carries as the third argument (`LinkTableDef(OwnerClass, 'Tags',
+  'persons')`) — an empty name resolves through the class-to-table registry
+  (`RegisterEntityTable`), like every relation load does; a schema built under
+  neither the registry's name nor the class-name fallback must pass the name, or the
+  foreign key points at the fallback and the enforced key fails on the first row.
+
+The entity def itself carries no foreign keys — the class' own ones merge in by
+assignment, and the renders compose. From `tests/test_ddl.pas`:
+
+```pascal
+var
+  tbl: TFkPersonTable;
+  Def: TdTableDef;
+begin
+  tbl := TFkPersonTable.Create;
+  try
+    TFkPersonDdl.MakeTableDef(tbl, Def);
+    Def.ForeignKeys := TdMetadataRegistry.EntityForeignKeys(TFkPerson);
+    // CREATE TABLE fkperson (id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+    //   tagid INTEGER NOT NULL, code TEXT NOT NULL,
+    //   FOREIGN KEY (tagid) REFERENCES fk_tags (id))
+    Sql := TdCreateTableSql.Render(Def, dialectSQLite, False, '');
+```
+
+```pascal
+  Def := TdMetadataRegistry.LinkTableDef(TFkPerson, 'Tags');
+  // CREATE TABLE fkperson_tags (person_id INTEGER NOT NULL,
+  //   tag_id INTEGER NOT NULL, PRIMARY KEY (person_id, tag_id),
+  //   FOREIGN KEY (person_id) REFERENCES fkperson (id) ON DELETE CASCADE,
+  //   FOREIGN KEY (tag_id) REFERENCES fk_tags (id) ON DELETE CASCADE)
+  Sql := TdCreateTableSql.Render(Def, dialectSQLite, False, '');
+```
+
+The table names and the reference tables reach the statement unquoted — plain
+identifiers, refused by name otherwise — and `AFieldQuote` quotes the column names
+and lists, like everywhere. SQLite does not enforce foreign keys until the
+connection asks for it: `PRAGMA foreign_keys=ON` is the caller's explicit decision,
+the library does not silently change the connection state — and within a
+transaction the pragma is a no-op, so the SQLite3 connection takes it as a
+connect-time param (`foreign_keys=ON`), which `demos/ddl_diff` sets before
+`Connect` and then shows both a refused link row and the cascade.
+
+### Schema diff
+
+`EnsureSchema` compares the defs with the existing schema and executes what is
+missing — the entry point is the migrator itself, which owns the connection, the
+query and the statement discipline. The defs come from the builder and the
+resolvers of the section above. From `demos/ddl_diff`:
+
+```pascal
+  SetLength(Defs, 3);
+  // the person table with its own foreign keys merged in
+  TPersonDdl.MakeTableDef(ptbl, Defs[0]);
+  Defs[0].ForeignKeys := TdMetadataRegistry.EntityForeignKeys(TPerson);
+  TTagDdl.MakeTableDef(ttbl, Defs[1]);
+  // the mapping table of the BelongsToMany relation - the owner table
+  // named explicitly, the same name the def above carries
+  Defs[2] := TdMetadataRegistry.LinkTableDef(TPerson, 'Tags', ptbl.Name);
+  Plan := mig.PlanSchema(Defs);
+  for I := 0 to Pred(Plan.Count) do
+    WriteLn('  ', Plan[I]);
+  mig.EnsureSchema(Defs);
+```
+
+- The whole plan is vetted before the first statement executes (the discipline of
+  `MigrateDown`): the defs render first — a non-plain table name, an empty column
+  list or an unmapped column refuse before anything runs — then the existing
+  schema is read and compared, and only then does the execution start. A bad def
+  anywhere in the list stops everything, a good table before it is not created
+  either.
+- Compared is the presence of the tables and of the columns — name and declared
+  type. The names compare case-insensitively; the declared types are equal when
+  they read the same way back: the SQLite affinity classes match (`INTEGER`
+  accepts the database's `INT`, `TINYINT`, `BIGINT`, `TEXT` its `varchar(100)`
+  and `CLOB`, `REAL` its `DOUBLE`), while the date/time family travels together
+  — `datetime` passes for the def's `timestamp`, a `NUMERIC` column does not
+  although its affinity class is the same one (the field kind of the result set
+  keys on the declared word itself, `AsDateTime` on a non-date column refuses).
+  Deliberately not compared: `NOT NULL`/`PRIMARY KEY` and the other constraints
+  (they do not ALTER), and the extra columns the database may carry beyond what
+  the entity maps.
+- A missing table is created, without `IF NOT EXISTS` — the absence is checked. A
+  missing column arrives as a bare `ALTER TABLE <t> ADD COLUMN <name> <type>` —
+  no `NOT NULL`, which SQLite refuses without a default on a non-empty table. The
+  rows written before the diff read the added column as NULL: zero values for the
+  ordinary properties, `HasValue=False` for the nullable wrappers.
+  `tests/test_schema_diff.pas` pins the ALTER goldens, the NULL reads, the
+  type-mismatch refusal, the affinity acceptance and the idempotence through the
+  statement counter.
+- A column that is there under a declared type that reads differently refuses the
+  whole run with both declarations — SQLite cannot alter a column type, and a
+  silent bypass would break the mapping of the read path:
+  `Column "Rate" of table "diffperson" is declared "INTEGER" in the database but "REAL" in the definition: SQLite cannot alter a column type.`
+- The defs are compared with the database, not with themselves: two defs of the
+  same table in one list plan two `CREATE TABLE` statements, and the second one
+  fails at execution. Pass every table once.
+- Each statement runs through `ExecuteDdl` with its own transaction: a failing
+  one stops the run, the statements before it stay applied.
+- The diff is the one part that stays SQLite-only: it reads the schema through
+  `PRAGMA table_info`, so a PostgreSQL or MySQL connection is refused with its
+  dialect name before the first statement —
+  `"EnsureSchema" reads the schema through PRAGMA table_info and supports SQLite only (dialect "postgresql").`
+- Reading the schema is a SELECT (`PRAGMA table_info`), so `PlanSchema` and an
+  up-to-date `EnsureSchema` execute no statement at all — the call is idempotent,
+  and the second diff of an unchanged schema runs nothing.
+- `PlanSchema(ATables)` answers the same statements without executing them — a
+  `TStringList` the caller frees; for review and logs.
+
 ### Versioned migrations
 
 `TdSQLdbMigrator` (or the generic `TdGMigrator` over any broker pair) keeps a
 version table — `schema_version` by default, the name configurable through
 `VersionTableName` (a plain identifier: letters, digits and underscores, no
 digit first, folded to lower case; anything else, an empty name included, is
-refused with `EdMigrator`; the migrator quotes the name in its own SQL, so a
-reserved word is a valid name), the columns fixed (`version INTEGER PRIMARY
-KEY, name TEXT NOT NULL`) — and applies what the table does not list yet. From
-`demos/ddl`:
+refused with `EdMigrator`; the migrator quotes the name in its own SQL the
+dialect's way — double quotes, MySQL backticks — so a reserved word is a valid
+name), the columns fixed (`version INTEGER PRIMARY KEY, name TEXT NOT NULL` on
+SQLite and PostgreSQL, `version INT PRIMARY KEY` on MySQL — the versions are
+inserted explicitly, no generated key) — and applies what the table does not
+list yet. The table's presence is looked up per dialect too: `sqlite_master` at
+home, `information_schema.tables` on the servers — bound to the database in force
+(`current_schema()` on PostgreSQL, `DATABASE()` on MySQL) and to real tables, so
+another schema's same-named table or a view answers nothing
+(`tests/test_migrator.pas` pins the SQL and DDL of all three, and
+`MigrateUp` over a PostgreSQL broker double). From `demos/ddl`:
 
 ```pascal
   mig := TdSQLdbMigrator.Create(con);
@@ -1054,11 +1226,18 @@ KEY, name TEXT NOT NULL`) — and applies what the table does not list yet. From
 
 ### What this is not
 
-- SQLite only — no PG/MySQL dialects.
-- No schema diff: changing a table means writing the `ALTER TABLE` (or
-  drop-and-create) into a migration by hand — `CREATE TABLE` does not compare
-  an existing schema.
-- Foreign keys and the mapping tables of the relations are not generated.
+- The schema diff is SQLite-only — PostgreSQL and MySQL are refused with their
+  name (`PRAGMA table_info` speaks SQLite); no live PostgreSQL/MySQL server is
+  exercised anywhere in the DDL section — the dialect behavior is pinned by
+  golden strings and broker doubles.
+- The schema diff is additive and idempotent: no indexes, no `NOT NULL`/`PRIMARY
+  KEY` drifts of existing tables, no other constraints are compared or generated;
+  destructive `ALTER`s, column renames and data migration are not done — write
+  those into a migration by hand.
+- Foreign keys come from the class' own `BelongsTo` declarations and the
+  `BelongsToMany` link tables only: a `HasMany` without a counter-
+  `BelongsTo` on the target generates no foreign key, and the target side
+  of a link table is always `id`. No indexes are generated.
 - Concurrent migrations of several processes are not supported.
 - The migration operators carry no parameters, and the version names travel
   through the driver as raw strings — keep them ASCII.
@@ -1123,9 +1302,12 @@ criteria-pagination refusal.
   statements — the select of `Get`/`Find`/`List`, insert, update, delete — and the
   criteria renderer quote every field name with `FieldQuote` (empty by default); set
   `Opf.FieldQuote := '"'` (or `` ` `` for MySQL), changing it rebuilds the cached
-  statements of the OPF. Table names are never quoted, and the relation loaders —
-  lazy, batch and eager — build their SQL without `FieldQuote`: a reserved word in a
-  relation's table or key column is not helped by it.
+  statements of the OPF. Table names are never quoted — so a plain-looking reserved
+  word passes the identifier check and still breaks the statement: a table named
+  `order` is refused by nothing, the `CREATE TABLE` (and every `SELECT` after it)
+  fails at the server. Pick another name. The relation loaders — lazy, batch and
+  eager — build their SQL without `FieldQuote`: a reserved word in a relation's
+  table or key column is not helped by it either.
 - **A write raises `EdQuery` about a missing transaction.** Strict transactions is the
   default since 4.0 — open an explicit one with `StartTransaction` or
   `RunInTransaction` (see Transactions).
@@ -1146,3 +1328,11 @@ criteria-pagination refusal.
   commit, or commit through `Apply` outside a scope.
 - **A search the criteria API cannot express.** Keep the explicit SQL in the
   `Search`/`List` overloads that take it — `Find` takes criteria only.
+- **`EnsureSchema` refuses my existing database over a declared type.** The diff
+  compares declared types the way they read back: the SQLite affinity classes
+  match (`INTEGER` accepts `INT`/`TINYINT`/`BIGINT`, `TEXT` accepts
+  `varchar(100)`/`CLOB`, `REAL` accepts `DOUBLE`/`FLOAT`) and the date/time
+  words travel together. What refuses is a column whose affinity differs (an
+  `INTEGER` def over a `TEXT` column, a `NUMERIC` column under a `timestamp`
+  def) — SQLite cannot alter a column type, so recreate the table with the
+  column types the def carries.

@@ -354,9 +354,9 @@ end;
 procedure TEagerMember.ConfigureRelations({%H-}ARelations: TdRelationList);
 begin
   // declared to prove the eager JOIN refuses a BelongsToMany relation;
-  // the mapping table's local column follows the TdRelationSelectBuilder
-  // convention (<localkey>_id), hence membertags.id_id
-  BelongsToMany('Tags', TEagerTag, 'tags', 'membertags', 'tagid', 'id');
+  // the mapping table's local column is named by the declaration, hence
+  // membertags.id_id
+  BelongsToMany('Tags', TEagerTag, 'tags', 'membertags', 'tagid', 'id_id', 'id');
 end;
 
 { TEagerDoc }
@@ -563,9 +563,8 @@ begin
   Exec('create table tags (id integer primary key, name varchar(100))');
   // Column names match the published property names exactly (case apart):
   // the field mapping resolves property by column name. The mapping
-  // table's local column follows the TdRelationSelectBuilder convention
-  // (<localkey>_id, see JoinParamName); with LocalKey='id' that column is
-  // id_id (quirky naming is stage-10 metadata debt).
+  // table's local column is the id_id the declaration spells out (the
+  // quirky name is kept on purpose - the declaration now names it).
   Exec('create table membertags (id_id integer, tagid integer, primary key (id_id, tagid))');
   Exec('create table edocs (id varchar(20) primary key, title varchar(100))');
   Exec('create table edocs_lines (id integer primary key, docid varchar(20))');

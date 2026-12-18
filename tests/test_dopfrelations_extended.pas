@@ -220,7 +220,9 @@ begin
   HasMany('Posts', TTestPost, 'posts', 'user_id', 'id');
   HasMany('Comments', TTestComment, 'comments', 'user_id', 'id');
   HasOne('Profile', TTestProfile, 'profiles', 'user_id', 'id');
-  BelongsToMany('Tags', TTestTag, 'tags', 'user_tags', 'tag_id', 'user_id');
+  // the mapping table's local column is named by the declaration:
+  // user_tags.user_id carries the id property's value
+  BelongsToMany('Tags', TTestTag, 'tags', 'user_tags', 'tag_id', 'user_id', 'id');
 end;
 
 { TTestPost }
@@ -229,7 +231,8 @@ procedure TTestPost.ConfigureRelations(aRelations: TdRelationList);
 begin
   BelongsTo('User', TTestUser, 'users', 'id', 'user_id');
   HasMany('Comments', TTestComment, 'comments', 'post_id', 'id');
-  BelongsToMany('Tags', TTestTag, 'tags', 'post_tags', 'tag_id', 'post_id');
+  // post_tags.post_id carries the id property's value
+  BelongsToMany('Tags', TTestTag, 'tags', 'post_tags', 'tag_id', 'post_id', 'id');
 end;
 
 { TTestComment }
@@ -244,8 +247,10 @@ end;
 
 procedure TTestTag.ConfigureRelations(aRelations: TdRelationList);
 begin
-  BelongsToMany('Users', TTestUser, 'users', 'user_tags', 'user_id', 'tag_id');
-  BelongsToMany('Posts', TTestPost, 'posts', 'post_tags', 'post_id', 'tag_id');
+  // the reciprocal sides: user_tags.tag_id / post_tags.tag_id carry the
+  // tag's id property's value
+  BelongsToMany('Users', TTestUser, 'users', 'user_tags', 'user_id', 'tag_id', 'id');
+  BelongsToMany('Posts', TTestPost, 'posts', 'post_tags', 'post_id', 'tag_id', 'id');
 end;
 
 { TTestProfile }
@@ -753,18 +758,29 @@ end;
 procedure TTestEdgeCases.TestNullForeignKeys;
 var
   Entity: TEdgeEntity;
-  InvalidRelation: TdRelationInfo;
+  Raised: Boolean;
 begin
   Entity := TEdgeEntity.Create;
   try
     Entity.GetRelations.Clear;
 
-    // Create relation with empty foreign key
-    InvalidRelation := TdRelationInfo.Create('InvalidRelation', TTestPost, 'posts', rtOneToMany, '');
-    Entity.GetRelations.Add(InvalidRelation);
-
-    AssertEquals('Should have empty foreign key', '', InvalidRelation.ForeignKey);
-    AssertNotNull('Should still find the relation', Entity.GetRelations.FindByProperty('InvalidRelation'));
+    // an empty foreign key is refused at the declaration now: the load
+    // interpolates it into the SELECT unquoted - WHERE <FK> = <value> -
+    // and a degenerate relation would break at the first load instead
+    // (the declaration vetting of TdRelationInfo.Create)
+    Raised := False;
+    try
+      TdRelationInfo.Create('InvalidRelation', TTestPost, 'posts',
+        rtOneToMany, '');
+      Fail('Expected EdOpf for an empty foreign key');
+    except
+      on E: EdOpf do
+      begin
+        Raised := True;
+        AssertEquals('Foreign key must not be empty.', E.Message);
+      end;
+    end;
+    AssertTrue('The empty foreign key must be refused', Raised);
   finally
     Entity.Free;
   end;
@@ -773,18 +789,28 @@ end;
 procedure TTestEdgeCases.TestInvalidRelationConfiguration;
 var
   Entity: TEdgeEntity;
-  InvalidRelation: TdRelationInfo;
+  Raised: Boolean;
 begin
   Entity := TEdgeEntity.Create;
   try
     Entity.GetRelations.Clear;
 
-    // Create ManyToMany relation without mapping table
-    InvalidRelation := TdRelationInfo.Create('InvalidManyToMany', TTestTag, 'tags', rtManyToMany, 'tag_id');
-    Entity.GetRelations.Add(InvalidRelation);
-
-    AssertEquals('Should have empty mapping table', '', InvalidRelation.MappingTable);
-    AssertEquals('Should still be ManyToMany type', Ord(rtManyToMany), Ord(InvalidRelation.RelationType));
+    // Create ManyToMany relation without mapping table: refused at the
+    // declaration now - the link table is what the load joins, an unnamed
+    // one would break at the first load instead (the declaration vetting
+    // of TdRelationInfo.Create)
+    Raised := False;
+    try
+      Entity.GetRelations.Add(TdRelationInfo.Create('InvalidManyToMany', TTestTag, 'tags',
+        rtManyToMany, 'tag_id'));
+    except
+      on E: EdOpf do
+      begin
+        Raised := True;
+        AssertEquals('Mapping table must not be empty.', E.Message);
+      end;
+    end;
+    AssertTrue('ManyToMany without a mapping table must be refused', Raised);
   finally
     Entity.Free;
   end;

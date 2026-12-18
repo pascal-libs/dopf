@@ -16,7 +16,7 @@ unit dOpfMigrator;
 interface
 
 uses
-  Classes, SysUtils, FGL, dClasses;
+  Classes, SysUtils, FGL, dClasses, dUtils, dSqlBuilder;
 
 type
   EdMigrator = class(EdException);
@@ -79,16 +79,26 @@ type
     open is adopted and committed with the migration's own work.
     Migration operators carry no parameters and the migration names
     travel through the driver as raw strings - keep them ASCII (UseUtf8
-    does not extend to them). SQLite only: the dialect check refuses
-    every other connector type with a named error. Concurrent
-    migrations of several processes are not supported - like the README
-    says, a limitation, not a task }
+    does not extend to them). The dialect resolves from the connector
+    type once per entry point (by substring, like LastInsertIdSql does):
+    SQLite, PostgreSQL and MySQL are supported - the version table
+    speaks each dialect's SQL (see the class functions), and every
+    migration runs the same way; live PostgreSQL/MySQL servers are not
+    exercised, the dialect behavior is pinned by golden strings and
+    broker doubles in tests/test_migrator.pas. The schema diff is the
+    exception: it reads the schema through PRAGMA table_info and
+    supports SQLite only, other dialects are refused with their name.
+    Concurrent migrations of several processes are not supported - like
+    the README says, a limitation, not a task }
   generic TdGMigrator<T1, T2> = class(TdComponent)
   private
     FConnection: T1;
     FQuery: T2;
     FMigrations: TdMigrationList; // sorted by number
     FVersionTableName: string;
+    // The dialect the entry points speak, resolved by CheckEntry from
+    // the connector type
+    FDialect: TdSqlDialect;
     function GetUseUtf8: Boolean;
     procedure SetUseUtf8(const AValue: Boolean);
     procedure SetVersionTableName(const AValue: string);
@@ -134,6 +144,41 @@ type
     // list is missing or carries no operator, is refused by number and
     // name
     function UndoableMigration(ANumber: Integer): TdMigration;
+    // True when the database holds the table (a SELECT - nothing
+    // executes)
+    function TableExists(const ATableName: string): Boolean;
+    // The columns of an existing table: lower case names and their
+    // declared types upper case, in the table's own order. The pragma's
+    // table name is embedded - a plain identifier the def render has
+    // already enforced
+    procedure ReadTableColumns(const ATableName: string;
+      ANames, ATypes: TStringList);
+    // The schema diff refuses every dialect but SQLite: the read goes
+    // through PRAGMA table_info
+    procedure CheckDiffDialect(const AMethod: string);
+    // The SQLite affinity class of a declared column word, by the
+    // engine's own rules: a word carrying INT anywhere goes INTEGER,
+    // CHAR/CLOB/TEXT go TEXT, BLOB or an empty word go BLOB,
+    // REAL/FLOA/DOUB go REAL, everything else NUMERIC - answered as the
+    // class' own common word ('INTEGER', 'TEXT', ...)
+    class function AffinityClassOf(const AWord: string): string; static;
+    // True for the words the SQLite connection maps onto the date/time
+    // field kinds - TIMESTAMP, DATETIME, DATE, TIME and their tails, by
+    // the same prefix rule the connection itself uses: a word that
+    // merely contains DATE/TIME without starting with one
+    // (smalldatetime) does not map and must not pass
+    class function IsDateFamilyWord(const AWord: string): Boolean; static;
+    // True when the two declared column words read the same way back.
+    // The date/time family travels together - the field kind of the
+    // result set keys on the declared word itself (AsDateTime on a REAL
+    // column is refused), so datetime passes for the def's timestamp,
+    // while a NUMERIC column does not although its affinity class is
+    // the same one. Outside the family the affinity classes decide:
+    // SQLite stores and reads an INTEGER word the same whatever it
+    // spells (INT, TINYINT, BIGINT), a TEXT word alike (varchar(100),
+    // CLOB), a REAL word alike (DOUBLE)
+    class function SameDeclaredType(
+      const ADeclared, AWanted: string): Boolean; static;
   public
     // The connection stays the component owner: the migrator dies with
     // it, the historical behavior of the OPF constructors
@@ -169,10 +214,59 @@ type
     // failing migration is the one wrapped into EdMigrator with its
     // number and name)
     procedure ExecuteDdl(const ASql: string);
-    // Refuses every connector type but sqlite: the DDL and the version
-    // table speak SQLite (the classification is by substring, like
-    // LastInsertIdSql does - the registered types are driver dependent)
+    // The schema diff: every table the database misses is created, every
+    // missing column of an existing table is added - nothing else is
+    // compared or changed. The whole plan is vetted before the first
+    // statement executes (the discipline of MigrateDown): the defs
+    // render first (a non-plain table name, an empty column list and an
+    // unmapped column are refused before anything runs), then the
+    // existing schema is read. A column that is there under a declared
+    // type that reads differently is refused with both declarations -
+    // SQLite cannot alter a column type, and a silent bypass would
+    // break the mapping of the read path. Each statement runs through
+    // ExecuteDdl with its
+    // own transaction: a failing one stops the run, the statements
+    // before it stay applied. Nothing to do - nothing executes (the
+    // schema look is a SELECT, an up-to-date schema runs no statement at
+    // all, so the call is idempotent). The diff is additive and
+    // idempotent by design, NOT NULL/PK drifts and extra columns of the
+    // database are deliberately not compared: constraints do not ALTER,
+    // and a table may carry more than the entity maps. An added column
+    // is bare - SQLite refuses a NOT NULL ADD COLUMN without a default
+    // on a non-empty table - so existing rows read NULL: zero values for
+    // the ordinary properties, HasValue=False for the wrappers. SQLite
+    // only (the dialect check applies)
+    procedure EnsureSchema(const ATables: array of TdTableDef;
+      const AFieldQuote: String = '');
+    // The same diff without executing: the statements EnsureSchema would
+    // run, in its order - a TStringList the caller frees. Reads the
+    // schema the same way (a SELECT), executes nothing
+    function PlanSchema(const ATables: array of TdTableDef;
+      const AFieldQuote: String = ''): TStringList;
+    // Refuses every connector type but the three supported dialects:
+    // the classification is by substring into SQLite, PostgreSQL and
+    // MySQL (like LastInsertIdSql does - the registered types are
+    // driver dependent), anything else raises with its name
     class procedure CheckDialectSupported(const AConnectorType: string);
+    // The SELECT that answers the version table's presence, per dialect
+    // - the look is a SELECT, nothing executes (golden-tested): SQLite
+    // looks into sqlite_master, PostgreSQL and MySQL into
+    // information_schema.tables bound to the database in force (the
+    // current schema on PostgreSQL, DATABASE() on MySQL) and to real
+    // tables - a same-named table of another schema or a view answers
+    // nothing
+    class function VersionTableExistsSql(const ADialect: TdSqlDialect): string;
+    // The CREATE TABLE of the version table, per dialect: the name
+    // quoted the dialect's way (double quotes, MySQL backticks), the
+    // version INTEGER/INT PRIMARY KEY - the versions are inserted
+    // explicitly, no generated key - and name TEXT NOT NULL
+    class function VersionTableDdl(const ADialect: TdSqlDialect;
+      const ATableName: string): string;
+    // The name as the dialect's SQL quotes it: double quotes on SQLite
+    // and PostgreSQL, backticks on MySQL - the name in force is a plain
+    // identifier already, a reserved word included
+    class function QuotedIdentifier(const AName: string;
+      const ADialect: TdSqlDialect): string;
     property Connection: T1 read FConnection;
     // The version table: name configurable, columns fixed (version
     // INTEGER PRIMARY KEY, name TEXT NOT NULL). Only a plain identifier
@@ -260,40 +354,99 @@ begin
 end;
 
 procedure TdGMigrator.SetVersionTableName(const AValue: string);
-var
-  I: Integer;
 begin
   // the name goes into the SQL four times over, quoted - and still a
   // plain identifier only, it is data elsewhere (the sqlite_master look
   // compares it unquoted): a space or a quote is refused here instead
   // of confusing the two, an empty name as well, which used to be
-  // ignored and left the previous name in force
+  // ignored and left the previous name in force. The rule itself is
+  // the one of the library (dIsPlainIdentifier), the message stays
+  // this layer's
   if AValue = '' then
     raise EdMigrator.Create('VersionTableName must not be empty.');
-  for I := 1 to Length(AValue) do
-    if not (AValue[I] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) or
-      ((I = 1) and (AValue[I] in ['0'..'9'])) then
-      raise EdMigrator.CreateFmt(
-        'VersionTableName "%s" is not a plain identifier: letters, ' +
-        'digits and underscores only, no digit first.', [AValue]);
+  if not dUtils.dIsPlainIdentifier(AValue) then
+    raise EdMigrator.CreateFmt(
+      'VersionTableName "%s" is not a plain identifier: letters, ' +
+      'digits and underscores only, no digit first.', [AValue]);
   FVersionTableName := LowerCase(AValue);
 end;
 
 function TdGMigrator.QuotedVersionTable: string;
 begin
-  // double quotes are SQLite's identifier quote: the name in force is a
-  // plain identifier already (SetVersionTableName), a reserved word
-  // included
-  Result := '"' + FVersionTableName + '"';
+  // the name in force is a plain identifier already (SetVersionTableName),
+  // a reserved word included
+  Result := QuotedIdentifier(FVersionTableName, FDialect);
+end;
+
+class function TdGMigrator.QuotedIdentifier(const AName: string;
+  const ADialect: TdSqlDialect): string;
+begin
+  // double quotes are SQLite's and PostgreSQL's identifier quote,
+  // backticks MySQL's
+  if ADialect = dialectMySQL then
+    Result := '`' + AName + '`'
+  else
+    Result := '"' + AName + '"';
 end;
 
 class procedure TdGMigrator.CheckDialectSupported(
   const AConnectorType: string);
+var
+  D: TdSqlDialect;
 begin
-  if Pos('sqlite', LowerCase(AConnectorType)) = 0 then
+  if not dDialectOfConnector(AConnectorType, D) then
     raise EdMigrator.CreateFmt(
-      'DDL and migrations support SQLite only (connector type "%s").',
-      [AConnectorType]);
+      'DDL and migrations support SQLite, PostgreSQL and MySQL only ' +
+      '(connector type "%s").', [AConnectorType]);
+end;
+
+class function TdGMigrator.VersionTableExistsSql(
+  const ADialect: TdSqlDialect): string;
+begin
+  // the look is a SELECT in every dialect: a migrator run over an
+  // up-to-date schema executes no statement at all. The table name
+  // travels as the :version_table parameter. The server looks are
+  // scoped to the database in force and to real tables: another
+  // schema's same-named table, a view included, must not pass for the
+  // version table - the CREATE of EnsureVersionTable lands in the
+  // default schema, the look answers that schema alone
+  case ADialect of
+    dialectSQLite:
+      Result := 'SELECT name FROM sqlite_master WHERE type = ''table''' +
+        ' AND name = :version_table';
+    dialectPostgres:
+      // current_schema() - and BASE TABLE, information_schema carries
+      // the views in the same listing
+      Result := 'SELECT table_name FROM information_schema.tables' +
+        ' WHERE table_name = :version_table' +
+        ' AND table_schema = current_schema()' +
+        ' AND table_type = ''BASE TABLE''';
+    dialectMySQL:
+      // DATABASE() - and BASE TABLE, information_schema carries the
+      // views in the same listing
+      Result := 'SELECT table_name FROM information_schema.tables' +
+        ' WHERE table_name = :version_table' +
+        ' AND table_schema = DATABASE()' +
+        ' AND table_type = ''BASE TABLE''';
+  else
+    Result := '';
+  end;
+end;
+
+class function TdGMigrator.VersionTableDdl(const ADialect: TdSqlDialect;
+  const ATableName: string): string;
+begin
+  // the versions are inserted explicitly (InsertVersion), so the key
+  // carries no generation clause on any dialect; MySQL takes INT and
+  // quotes its identifiers with backticks
+  if ADialect = dialectMySQL then
+    Result := 'CREATE TABLE IF NOT EXISTS ' +
+      QuotedIdentifier(ATableName, ADialect) +
+      ' (version INT PRIMARY KEY, name TEXT NOT NULL)'
+  else
+    Result := 'CREATE TABLE IF NOT EXISTS ' +
+      QuotedIdentifier(ATableName, ADialect) +
+      ' (version INTEGER PRIMARY KEY, name TEXT NOT NULL)';
 end;
 
 procedure TdGMigrator.CheckEntry(const AMethod: string);
@@ -301,10 +454,24 @@ begin
   if FConnection = nil then
     raise EdMigrator.CreateFmt('"%s" requires a connection.', [AMethod]);
   CheckDialectSupported(FConnection.ConnectorType);
+  // the dialect in force until the next entry: the version table SQL
+  // and the quoting follow it
+  dDialectOfConnector(FConnection.ConnectorType, FDialect);
   if FConnection.InTransaction and FConnection.ExplicitTransaction then
     raise EdMigrator.CreateFmt('"%s" must not run inside an explicit ' +
       'transaction: every migration commits its own transaction, a ' +
       'rollback could not keep to the failed one alone.', [AMethod]);
+end;
+
+procedure TdGMigrator.CheckDiffDialect(const AMethod: string);
+begin
+  // the schema read goes through PRAGMA table_info: SQLite only, the
+  // other dialects are refused with their name
+  if FDialect <> dialectSQLite then
+    raise EdMigrator.CreateFmt(
+      '"%s" reads the schema through PRAGMA table_info and supports ' +
+      'SQLite only (dialect "%s").',
+      [AMethod, dSqlDialectName(FDialect)]);
 end;
 
 procedure TdGMigrator.ExecStatement(const ASql: string);
@@ -348,24 +515,55 @@ begin
   FQuery.Close;
 end;
 
-function TdGMigrator.VersionTableExists: Boolean;
+function TdGMigrator.TableExists(const ATableName: string): Boolean;
 begin
   // the look is a SELECT: a migrator run over an up-to-date schema
   // executes no statement at all (MigrateUp twice runs the CREATE once)
   FQuery.Close;
   FQuery.SQL.Text := 'SELECT name FROM sqlite_master WHERE type = ''table''' +
-    ' AND name = :version_table';
+    ' AND name = :table_name';
+  FQuery.Param('table_name').AsString := ATableName;
+  FQuery.Open;
+  Result := not FQuery.IsEmpty;
+  FQuery.Close;
+end;
+
+function TdGMigrator.VersionTableExists: Boolean;
+begin
+  // the look is a SELECT (VersionTableExistsSql of the dialect in
+  // force): a migrator run over an up-to-date schema executes no
+  // statement at all (MigrateUp twice runs the CREATE once)
+  FQuery.Close;
+  FQuery.SQL.Text := VersionTableExistsSql(FDialect);
   FQuery.Param('version_table').AsString := FVersionTableName;
   FQuery.Open;
   Result := not FQuery.IsEmpty;
   FQuery.Close;
 end;
 
+procedure TdGMigrator.ReadTableColumns(const ATableName: string;
+  ANames, ATypes: TStringList);
+begin
+  // PRAGMA table_info answers the columns the table carries: their
+  // names in the declared case and their declared types. The name is
+  // embedded into the pragma - it is a plain identifier, the def render
+  // refuses anything else before any statement is built
+  FQuery.Close;
+  FQuery.SQL.Text := 'PRAGMA table_info(' + ATableName + ')';
+  FQuery.Open;
+  while not FQuery.EoF do
+  begin
+    ANames.Add(LowerCase(FQuery.Field('name').AsString));
+    ATypes.Add(UpperCase(Trim(FQuery.Field('type').AsString)));
+    FQuery.Next;
+  end;
+  FQuery.Close;
+end;
+
 procedure TdGMigrator.EnsureVersionTable;
 begin
   if not VersionTableExists then
-    ExecuteDdl('CREATE TABLE IF NOT EXISTS ' + QuotedVersionTable +
-      ' (version INTEGER PRIMARY KEY, name TEXT NOT NULL)');
+    ExecuteDdl(VersionTableDdl(FDialect, FVersionTableName));
 end;
 
 function TdGMigrator.MigrationOf(ANumber: Integer): TdMigration;
@@ -551,6 +749,149 @@ begin
       raise EdMigrator.CreateFmt('ExecuteDdl failed: %s (the rollback ' +
         'failed too: %s)', [E.Message, RollbackError]);
     end;
+  end;
+end;
+
+{ TdGMigrator - the schema diff }
+
+class function TdGMigrator.AffinityClassOf(const AWord: string): string;
+var
+  U: string;
+begin
+  U := UpperCase(Trim(AWord));
+  if U = '' then
+    Exit('BLOB');
+  if Pos('INT', U) > 0 then
+    Exit('INTEGER');
+  if (Pos('CHAR', U) > 0) or (Pos('CLOB', U) > 0) or (Pos('TEXT', U) > 0) then
+    Exit('TEXT');
+  if Pos('BLOB', U) > 0 then
+    Exit('BLOB');
+  if (Pos('REAL', U) > 0) or (Pos('FLOA', U) > 0) or (Pos('DOUB', U) > 0) then
+    Exit('REAL');
+  Result := 'NUMERIC';
+end;
+
+class function TdGMigrator.IsDateFamilyWord(const AWord: string): Boolean;
+var
+  U: string;
+begin
+  U := UpperCase(Trim(AWord));
+  Result := (Pos('DATE', U) = 1) or (Pos('TIME', U) = 1);
+end;
+
+class function TdGMigrator.SameDeclaredType(
+  const ADeclared, AWanted: string): Boolean;
+begin
+  if IsDateFamilyWord(ADeclared) <> IsDateFamilyWord(AWanted) then
+    Exit(False);
+  if IsDateFamilyWord(ADeclared) then
+    Exit(True);
+  Result := AffinityClassOf(ADeclared) = AffinityClassOf(AWanted);
+end;
+
+function TdGMigrator.PlanSchema(const ATables: array of TdTableDef;
+  const AFieldQuote: String): TStringList;
+var
+  Def: TdTableDef;
+  CreateSql: string;
+  ExistingNames, ExistingTypes: TStringList;
+  I, J, At: Integer;
+  Declared, Wanted: string;
+begin
+  CheckEntry('PlanSchema');
+  CheckDiffDialect('PlanSchema');
+  Result := TStringList.Create;
+  try
+    ExistingNames := TStringList.Create;
+    ExistingTypes := TStringList.Create;
+    try
+      // the whole plan is vetted before EnsureSchema executes anything:
+      // the defs render first (a non-plain table name, an empty column
+      // list, an unmapped column refuse here), then the existing schema
+      // is read and compared
+      for I := 0 to High(ATables) do
+      begin
+        Def := ATables[I];
+        CreateSql := TdCreateTableSql.Render(Def, dialectSQLite, False,
+          AFieldQuote);
+        if not TableExists(Def.Name) then
+          // the absence is checked - no IF NOT EXISTS on purpose: the
+          // statement is only built for a table the look did not find
+          Result.Add(CreateSql)
+        else
+        begin
+          ExistingNames.Clear;
+          ExistingTypes.Clear;
+          ReadTableColumns(Def.Name, ExistingNames, ExistingTypes);
+          for J := 0 to High(Def.Columns) do
+          begin
+            At := ExistingNames.IndexOf(LowerCase(Def.Columns[J].Name));
+            if At < 0 then
+              // a bare column: SQLite refuses NOT NULL ADD COLUMN without
+              // a default on a non-empty table, and an added column that
+              // ignored its own NOT NULL would not converge - existing
+              // rows read NULL (zero values, HasValue=False at wrappers)
+              Result.Add('ALTER TABLE ' + Def.Name + ' ADD COLUMN ' +
+                AFieldQuote + LowerCase(Def.Columns[J].Name) + AFieldQuote +
+                ' ' + TdCreateTableSql.ColumnTypeSql(Def.Columns[J].Kind))
+            else
+            begin
+              // the declared type decides how the read path reads the
+              // field back (AsDateTime on a REAL column is refused): the
+              // two words are equal when they read the same way - the
+              // SQLite affinity classes match (an INTEGER column reads
+              // the def's INTEGER, TINYINT, BIGINT alike, TEXT accepts
+              // the database's varchar(100)), and the date/time family
+              // travels together, its field kind keying on the declared
+              // word itself. A drift refuses with both declarations -
+              // SQLite cannot alter a column type, and a silent bypass
+              // would break the mapping (the comparison is
+              // case-insensitive, like the names')
+              Declared := ExistingTypes[At];
+              Wanted := UpperCase(TdCreateTableSql.ColumnTypeSql(
+                Def.Columns[J].Kind));
+              if not SameDeclaredType(Declared, Wanted) then
+                raise EdMigrator.CreateFmt(
+                  'Column "%s" of table "%s" is declared "%s" in the ' +
+                  'database but "%s" in the definition: SQLite cannot ' +
+                  'alter a column type.',
+                  [Def.Columns[J].Name, Def.Name, Declared, Wanted]);
+            end;
+          end;
+        end;
+      end;
+    finally
+      ExistingNames.Free;
+      ExistingTypes.Free;
+    end;
+  except
+    // a refused plan answers nothing: the half-built list is freed
+    // instead of handed out - the caller cannot free what it did not
+    // get
+    Result.Free;
+    raise;
+  end;
+end;
+
+procedure TdGMigrator.EnsureSchema(const ATables: array of TdTableDef;
+  const AFieldQuote: String);
+var
+  Statements: TStringList;
+  I: Integer;
+begin
+  CheckEntry('EnsureSchema');
+  CheckDiffDialect('EnsureSchema');
+  // PlanSchema vets everything - the renders and the schema reads -
+  // before the first statement executes; each statement runs through
+  // ExecuteDdl with its own transaction, a failing one stops the run and
+  // the statements before it stay applied
+  Statements := PlanSchema(ATables, AFieldQuote);
+  try
+    for I := 0 to Pred(Statements.Count) do
+      ExecuteDdl(Statements[I]);
+  finally
+    Statements.Free;
   end;
 end;
 

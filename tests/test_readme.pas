@@ -47,12 +47,13 @@ begin
   R := Relations.FindByProperty('Tags');
   AssertNotNull('Tags declared', R);
   AssertTrue(
-    'BelongsToMany(''Tags'', TTag, ''tags'', ''person_tags'', ''tag_id'', ''id'')',
+    'BelongsToMany(''Tags'', TTag, ''tags'', ''person_tags'', ''tag_id'', ''person_id'', ''id'')',
     (R.RelationType = rtManyToMany) and
     (R.TargetClass = readme_relations.TTag) and
     SameText(R.TargetTableName, 'tags') and
     SameText(R.MappingTable, 'person_tags') and
-    SameText(R.ForeignKey, 'tag_id') and SameText(R.LocalKey, 'id'));
+    SameText(R.ForeignKey, 'tag_id') and
+    SameText(R.LocalColumn, 'person_id') and SameText(R.LocalKey, 'id'));
 
   Relations := TdMetadataRegistry.RelationsOf(readme_relations.TOrder);
   AssertEquals('the order declares one relation', 1, Relations.Count);

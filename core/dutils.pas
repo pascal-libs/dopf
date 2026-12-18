@@ -47,6 +47,70 @@ procedure dSetParams(AObject: TObject; AParams: TParams;
 // True when the property is a nullable wrapper (dNullable): a published
 // property whose class inherits TdNullableValue
 function IsNullableProp(PI: PPropInfo): Boolean;
+
+type
+  // The SQL dialects the DDL rendering and the migrator speak; the
+  // classification of a connector type (dDialectOfConnector) is driver
+  // dependent and stays with its callers
+  TdSqlDialect = (dialectSQLite, dialectPostgres, dialectMySQL);
+
+  // The structural families the mapping carries the published properties
+  // through - what a CREATE TABLE renders a column from (TdColumnDef.Kind,
+  // TdCreateTableSql.Render); the per-dialect SQL type words are the
+  // rendering's business. The families follow the value mapping
+  // (dSetParams/dGetParams/dColumnTypeSql), the date/time family by the
+  // declared property name, the nullable wrappers through their declared
+  // Value type; a property the mapping does not carry answers ckNone -
+  // the builders refuse it by name
+  TdColumnKind = (
+    ckNone,                      // unmapped: no column type for the property
+    ckInteger,                   // 32-bit integers
+    ckBigInteger,                // Int64/QWord
+    ckBoolean,
+    ckFloat,                     // the plain floats (Single/Double/Currency)
+    ckDate, ckTime, ckTimestamp, // the date/time family
+    ckText                       // strings, chars, enumerations, sets
+  );
+
+// The structural kind a published property (or the Value type of a
+// nullable wrapper) is carried through - the structural companion of
+// dColumnTypeSql, kept in one dispatch with it
+function dColumnKindOf(PI: PPropInfo): TdColumnKind;
+
+// The column type word of a structural kind in a dialect's SQL. The
+// integer kinds: INTEGER (SQLite, both - its rowid alias speaks
+// INTEGER), INTEGER/BIGINT (PostgreSQL: Int64/QWord become BIGINT),
+// INT/BIGINT (MySQL). Boolean: INTEGER | BOOLEAN | BOOLEAN. The floats:
+// REAL | DOUBLE PRECISION | DOUBLE. The date/time family carries its
+// declared date/time/timestamp columns on SQLite and PostgreSQL - the
+// declared types decide how the connection reads the fields back - and
+// DATE/TIME/DATETIME on MySQL (its TIMESTAMP carries UTC semantics and
+// a 1970 floor). Strings, chars, enumerations and sets are TEXT on all
+// three. ckNone answers '' - the callers refuse it by name
+function dColumnTypeSql(AKind: TdColumnKind;
+  const ADialect: TdSqlDialect): string;
+
+// Classifies a connector type by substring into a dialect, the way
+// LastInsertIdSql does (the registered ConnectorType names of fcl-db
+// are driver dependent, MySQL even carries the server version). True
+// and ADialect when the type is known - 'sqlite', 'postgres' (the
+// registered name is 'postgresql'), 'mysql'/'mariadb' - False for
+// anything else
+function dDialectOfConnector(const AConnectorType: string;
+  out ADialect: TdSqlDialect): Boolean;
+
+// The dialect's own word for error messages: 'sqlite', 'postgresql',
+// 'mysql'
+function dSqlDialectName(const ADialect: TdSqlDialect): string;
+
+// True when AName is a plain SQL identifier: a letter or an underscore
+// first, then letters, digits and underscores, nothing else - an empty
+// name included out. The one rule every identifier that reaches the SQL
+// unquoted travels by; the validators raise their own exception classes
+// over it (the builders' EdSqlBuilder, the declarations' EdOpf), the
+// rule itself lives here alone, so the sites cannot drift apart
+function dIsPlainIdentifier(const AName: string): Boolean;
+
 // The SQLite column type the mapping carries the property through - the
 // same dispatch dSetParams/dGetParams write and read by: INTEGER for the
 // integer kinds and Boolean, TEXT for strings, chars, enumerations and
@@ -142,6 +206,142 @@ begin
   C := GetTypeData(PI^.PropType)^.ClassType;
   VI := GetPropInfo(PTypeInfo(C.ClassInfo), 'Value');
   Result := Assigned(VI) and NullableKindSupported(VI);
+end;
+
+function dColumnKindOf(PI: PPropInfo): TdColumnKind;
+var
+  C: TClass;
+  VI: PPropInfo;
+begin
+  // see the interface comment: one dispatch with dColumnTypeSql below -
+  // the same nullable-wrapper resolution, the same kind families
+  Result := ckNone;
+  if IsNullableProp(PI) then
+  begin
+    C := GetTypeData(PI^.PropType)^.ClassType;
+    VI := GetPropInfo(PTypeInfo(C.ClassInfo), 'Value');
+    if (not Assigned(VI)) or (not NullableKindSupported(VI)) then
+      Exit;
+    PI := VI;
+  end;
+  case PI^.PropType^.Kind of
+    tkInteger: Result := ckInteger;
+    tkInt64, tkQWord: Result := ckBigInteger;
+    tkBool: Result := ckBoolean;
+    tkFloat:
+      // the same name dispatch the value mapping reads the dates by: the
+      // declared column type decides the field kind of the result set
+      case PI^.PropType^.Name of
+        'TDate': Result := ckDate;
+        'TTime': Result := ckTime;
+        'TDateTime': Result := ckTimestamp;
+      else
+        Result := ckFloat;
+      end;
+    tkAString, tkChar, tkEnumeration, tkSet: Result := ckText;
+  end;
+end;
+
+function dColumnTypeSql(AKind: TdColumnKind;
+  const ADialect: TdSqlDialect): string;
+begin
+  // see the interface comment: the per-dialect words of the structural
+  // kinds; ckNone has no word anywhere
+  if AKind = ckNone then
+    Exit('');
+  case AKind of
+    ckInteger:
+      case ADialect of
+        dialectSQLite, dialectPostgres: Result := 'INTEGER';
+        dialectMySQL: Result := 'INT';
+      end;
+    ckBigInteger:
+      case ADialect of
+        dialectSQLite: Result := 'INTEGER';
+        dialectPostgres, dialectMySQL: Result := 'BIGINT';
+      end;
+    ckBoolean:
+      case ADialect of
+        dialectSQLite: Result := 'INTEGER';
+        dialectPostgres, dialectMySQL: Result := 'BOOLEAN';
+      end;
+    ckFloat:
+      case ADialect of
+        dialectSQLite: Result := 'REAL';
+        dialectPostgres: Result := 'DOUBLE PRECISION';
+        dialectMySQL: Result := 'DOUBLE';
+      end;
+    ckDate:
+      case ADialect of
+        dialectMySQL: Result := 'DATE';
+      else
+        Result := 'date';
+      end;
+    ckTime:
+      case ADialect of
+        dialectMySQL: Result := 'TIME';
+      else
+        Result := 'time';
+      end;
+    ckTimestamp:
+      case ADialect of
+        dialectMySQL: Result := 'DATETIME';
+      else
+        Result := 'timestamp';
+      end;
+    ckText: Result := 'TEXT';
+  else
+    Result := '';
+  end;
+end;
+
+function dDialectOfConnector(const AConnectorType: string;
+  out ADialect: TdSqlDialect): Boolean;
+var
+  T: string;
+begin
+  T := LowerCase(AConnectorType);
+  if Pos('sqlite', T) > 0 then
+  begin
+    ADialect := dialectSQLite;
+    Exit(True);
+  end;
+  if Pos('postgres', T) > 0 then
+  begin
+    ADialect := dialectPostgres;
+    Exit(True);
+  end;
+  if (Pos('mysql', T) > 0) or (Pos('mariadb', T) > 0) then
+  begin
+    ADialect := dialectMySQL;
+    Exit(True);
+  end;
+  Result := False;
+end;
+
+function dSqlDialectName(const ADialect: TdSqlDialect): string;
+begin
+  case ADialect of
+    dialectSQLite: Result := 'sqlite';
+    dialectPostgres: Result := 'postgresql';
+    dialectMySQL: Result := 'mysql';
+  else
+    Result := '';
+  end;
+end;
+
+function dIsPlainIdentifier(const AName: string): Boolean;
+var
+  I: Integer;
+begin
+  if AName = '' then
+    Exit(False);
+  if not (AName[1] in ['A'..'Z', 'a'..'z', '_']) then
+    Exit(False);
+  for I := 2 to Length(AName) do
+    if not (AName[I] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) then
+      Exit(False);
+  Result := True;
 end;
 
 function dColumnTypeSql(PI: PPropInfo): string;

@@ -17,8 +17,9 @@ unit dOpfRelations;
 interface
 
 uses
-  // DB is public since the identity-map helpers take TFields parameters
-  dClasses, dOpf, Classes, SysUtils, DB, Contnrs, FGL, dUtils
+  // DB is public since the identity-map helpers take TFields parameters;
+  // dSqlBuilder for the CREATE TABLE defs the DDL resolvers answer
+  dClasses, dOpf, dSqlBuilder, Classes, SysUtils, DB, Contnrs, FGL, dUtils
   ;
 
 const
@@ -43,13 +44,26 @@ type
     FLocalKey: string;
     FLoadStrategy: TdLoadStrategy;
     FTargetTableName: string;
+    FLocalColumn: string; // For Many-to-Many: the mapping table's local column
   public
+    // ALocalColumn (Many-to-Many) names the mapping table's column that
+    // carries the owner key - the last parameter, after the link table
+    // itself. A declaration is vetted here, every type over what its own
+    // loads interpolate unquoted: AForeignKey and ALocalKey on all of
+    // them (a HasMany load reads WHERE <AForeignKey> = <LocalKey value>),
+    // the whole link-table set - AMappingTable, AForeignKey, ALocalColumn,
+    // ALocalKey and ATargetTableName - on a many-to-many; the link table
+    // carries the owner key and the target key as two distinct columns,
+    // so ALocalColumn and AForeignKey must differ too. The names must be
+    // plain identifiers, refused with EdOpf and the offending name; a
+    // many-to-many's target table must be named, other types may leave it
+    // to the table registry (an empty name resolves as it always has)
     constructor Create(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
       ARelationType: TdRelationType; const AForeignKey: string; const ALocalKey: string = 'id';
-      const AMappingTable: string = '');
+      const AMappingTable: string = ''; const ALocalColumn: string = '');
     // True when AOther declares the same relation: equal type, target
-    // class, table, keys and mapping table. The load strategy is a
-    // setting, not part of the declaration.
+    // class, table, keys, mapping table and local column. The load
+    // strategy is a setting, not part of the declaration.
     function IsSameDeclaration(AOther: TdRelationInfo): Boolean;
     property RelationType: TdRelationType read FRelationType;
     property PropertyName: string read FPropertyName;
@@ -58,6 +72,7 @@ type
     property ForeignKey: string read FForeignKey;
     property LocalKey: string read FLocalKey;
     property MappingTable: string read FMappingTable;
+    property LocalColumn: string read FLocalColumn;
     property LoadStrategy: TdLoadStrategy read FLoadStrategy write FLoadStrategy;
   end;
 
@@ -136,13 +151,18 @@ type
     procedure BelongsTo(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
       const AForeignKey: string; const ALocalKey: string = 'id');
     // The mapping table joins target rows (m.<AForeignKey> = target.id) to
-    // this entity; its local column follows the TdRelationSelectBuilder
-    // convention <ALocalKey>_id, so ALocalKey='id' means a column named
-    // id_id. The load reads
+    // this entity. ALocalColumn names the mapping table's column that
+    // carries the owner key, ALocalKey the key property of THIS entity
+    // whose value binds to it - every identifier of the declaration is
+    // explicit, none is derived. All of them travel the relation SQL
+    // unquoted and must be plain identifiers, ALocalColumn and AForeignKey
+    // must be distinct (two columns of the link table) - anything else
+    // raises EdOpf with the offending name (see TdRelationInfo.Create).
+    // The load reads
     //   SELECT t.* FROM <target> t JOIN <mapping> m
-    //     ON t.id = m.<AForeignKey> WHERE m.<ALocalKey>_id = <LocalKey value>
+    //     ON t.id = m.<AForeignKey> WHERE m.<ALocalColumn> = <LocalKey value>
     procedure BelongsToMany(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
-      const AMappingTable, AForeignKey, ALocalKey: string);
+      const AMappingTable, AForeignKey, ALocalColumn, ALocalKey: string);
   end;
 
   { TdRelationalEntityClass - class reference used by the lazy metadata
@@ -215,6 +235,37 @@ type
     class function MetadataFor(AClass: TClass): TdClassMetadata;
     // Shared relation map of AClass, a shortcut for MetadataFor(...).Relations
     class function RelationsOf(AClass: TClass): TdRelationList;
+    // The foreign keys of AClass' own table, from its BelongsTo
+    // (rtManyToOne) declarations in declaration order: one
+    //   FOREIGN KEY (<local key property>) REFERENCES <target table>(<foreign key>)
+    // per declaration, no action clauses (NO ACTION is the SQL default: a
+    // parent with children fails loudly instead of cascading or nulling
+    // silently). HasMany/HasOne put their foreign key into the TARGET
+    // table only through that target's own BelongsTo - the set is the
+    // class' own map, deterministically; a class without BelongsTo
+    // relations answers an empty array. The target table falls back to
+    // the class-to-table registry, like the loaders do
+    class function EntityForeignKeys(AClass: TClass): TdForeignKeyDefs;
+    // The CREATE TABLE def of the mapping table behind the BelongsToMany
+    // relation ARelationProperty of AOwnerClass: the two key columns NOT
+    // NULL (their types from the key properties of each side - the
+    // owner's ALocalKey property and the target's id - so a TEXT key
+    // carries, an unmapped one is refused by name), PRIMARY KEY (a, b)
+    // over both, and two foreign keys with ON DELETE CASCADE - a link
+    // row has no life of its own; the local column references the owner
+    // table's ALocalKey column, the target column the target's id, the
+    // column the loader joins on. The owner table's name: the caller's
+    // explicit AOwnerTableName - the name the entity's own CREATE TABLE
+    // carries - wins, an empty one resolves through the class-to-table
+    // registry exactly like every relation load does (RegisterEntityTable
+    // for a custom name, the class-name fallback otherwise; a def the
+    // registry does not know about must pass its name here, or the
+    // foreign key points at the fallback name and the enforced key fails
+    // on the first row). Refuses with EdOpf when the relation is not a
+    // BelongsToMany one
+    class function LinkTableDef(AOwnerClass: TClass;
+      const ARelationProperty: string;
+      const AOwnerTableName: string = ''): TdTableDef;
     // The relation list currently being configured for AClass on the
     // calling thread, or nil outside a metadata build: HasMany & co.
     // called inside ConfigureRelations resolve to this list, so the
@@ -375,7 +426,7 @@ type
 implementation
 
 uses
-  TypInfo, Variants, dOpfTableRegistry, dSqlBuilder
+  TypInfo, Variants, dOpfTableRegistry
   ;
 
 var
@@ -404,9 +455,57 @@ threadvar
 
 { TdRelationInfo }
 
-constructor TdRelationInfo.Create(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
-  ARelationType: TdRelationType; const AForeignKey: string; const ALocalKey: string; const AMappingTable: string);
+// The rule of the relation identifiers: the one plain-identifier rule
+// of the library (dIsPlainIdentifier) - a letter or an underscore first,
+// then letters, digits and underscores. The names reach the relation SQL
+// unquoted, so anything else - an empty name included - would end the
+// name and start something else; this layer raises its EdOpf over the
+// shared rule
+procedure CheckLinkIdentifier(const AName, AWhat: string);
 begin
+  if Trim(AName) = '' then
+    raise EdOpf.Create(AWhat + ' must not be empty.');
+  if not dUtils.dIsPlainIdentifier(AName) then
+    raise EdOpf.CreateFmt('%s "%s" is not a plain identifier: letters, ' +
+      'digits and underscores only, no digit first.', [AWhat, AName]);
+end;
+
+constructor TdRelationInfo.Create(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
+  ARelationType: TdRelationType; const AForeignKey: string; const ALocalKey: string; const AMappingTable: string;
+  const ALocalColumn: string);
+begin
+  // the declaration is vetted before anything is stored: the relation
+  // SQL is built from these names on every load, and a bad name must be
+  // refused where the relation is declared, not at the first load.
+  // Every relation type vets what its own loads interpolate unquoted:
+  // the foreign key and the local key on all of them, the whole
+  // link-table set on a many-to-many; a declared target table name
+  // travels the FROM the same way (an empty one resolves through the
+  // table registry, as it always has)
+  if ARelationType = rtManyToMany then
+  begin
+    CheckLinkIdentifier(AMappingTable, 'Mapping table');
+    CheckLinkIdentifier(AForeignKey, 'Foreign key');
+    CheckLinkIdentifier(ALocalColumn, 'Local column');
+    CheckLinkIdentifier(ATargetTableName, 'Target table name');
+    CheckLinkIdentifier(ALocalKey, 'Local key');
+    // the link table carries the owner key and the target key as its
+    // two columns and its primary key pair: the same name twice would
+    // render one column twice, PRIMARY KEY (x, x) - the declaration is
+    // a bug, refused here
+    if SameText(ALocalColumn, AForeignKey) then
+      raise EdOpf.CreateFmt(
+        'Local column "%s" and foreign key "%s" must differ: the link ' +
+        'table carries the owner key and the target key as two distinct ' +
+        'columns.', [ALocalColumn, AForeignKey]);
+  end
+  else
+  begin
+    CheckLinkIdentifier(AForeignKey, 'Foreign key');
+    CheckLinkIdentifier(ALocalKey, 'Local key');
+    if Trim(ATargetTableName) <> '' then
+      CheckLinkIdentifier(ATargetTableName, 'Target table name');
+  end;
   inherited Create;
   FPropertyName := APropertyName;
   FTargetClass := ATargetClass;
@@ -415,6 +514,7 @@ begin
   FForeignKey := AForeignKey;
   FLocalKey := ALocalKey;
   FMappingTable := AMappingTable;
+  FLocalColumn := ALocalColumn;
   FLoadStrategy := lsLazy; // Lazy loading by default
 end;
 
@@ -423,7 +523,7 @@ begin
   Result := (AOther <> nil) and (FRelationType = AOther.FRelationType) and
     (FTargetClass = AOther.FTargetClass) and SameText(FTargetTableName, AOther.FTargetTableName) and
     SameText(FForeignKey, AOther.FForeignKey) and SameText(FLocalKey, AOther.FLocalKey) and
-    SameText(FMappingTable, AOther.FMappingTable);
+    SameText(FMappingTable, AOther.FMappingTable) and SameText(FLocalColumn, AOther.FLocalColumn);
 end;
 
 { TdRelationList }
@@ -593,10 +693,10 @@ begin
 end;
 
 procedure TdRelationalEntity.BelongsToMany(const APropertyName: string; ATargetClass: TClass;
-  const ATargetTableName: string; const AMappingTable, AForeignKey, ALocalKey: string);
+  const ATargetTableName: string; const AMappingTable, AForeignKey, ALocalColumn, ALocalKey: string);
 begin
-  RegisterRelation(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtManyToMany, AForeignKey,
-    ALocalKey, AMappingTable));
+  RegisterRelation(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtManyToMany,
+    AForeignKey, ALocalKey, AMappingTable, ALocalColumn));
 end;
 
 { TdClassMetadata }
@@ -769,6 +869,134 @@ begin
   finally
     Unlock;
   end;
+end;
+
+{ TdMetadataRegistry - the DDL resolvers }
+
+class function TdMetadataRegistry.EntityForeignKeys(
+  AClass: TClass): TdForeignKeyDefs;
+var
+  Relations: TdRelationList;
+  RelInfo: TdRelationInfo;
+  Target: string;
+  I, N: Integer;
+begin
+  Result := nil;
+  Relations := RelationsOf(AClass);
+  N := 0;
+  for I := 0 to Pred(Relations.Count) do
+  begin
+    RelInfo := Relations[I];
+    // only the BelongsTo declarations put a foreign key into THIS
+    // class' table: HasMany/HasOne address the target table through the
+    // target's own BelongsTo
+    if RelInfo.RelationType <> rtManyToOne then
+      Continue;
+    Target := RelInfo.TargetTableName;
+    if Target = '' then
+      Target := GetTableNameForClass(RelInfo.TargetClass);
+    if Target = '' then
+      raise EdOpf.CreateFmt(
+        'Foreign key of relation "%s" of class "%s" has no target table: ' +
+        'the target carries no declared table name and nothing is ' +
+        'registered for its class.',
+        [RelInfo.PropertyName, AClass.ClassName]);
+    SetLength(Result, N + 1);
+    // the reference property of THIS entity is the column, the foreign
+    // key names the target column the load matches - the names render
+    // lower case, like the columns of the CREATE TABLE do
+    Result[N].Columns := LowerCase(RelInfo.LocalKey);
+    Result[N].RefTable := Target;
+    Result[N].RefColumns := LowerCase(RelInfo.ForeignKey);
+    // no action clauses: NO ACTION is the SQL default, a parent with
+    // children fails loudly instead of cascading or nulling silently
+    Result[N].OnDelete := fkNoAction;
+    Result[N].OnUpdate := fkNoAction;
+    Inc(N);
+  end;
+end;
+
+class function TdMetadataRegistry.LinkTableDef(AOwnerClass: TClass;
+  const ARelationProperty: string;
+  const AOwnerTableName: string): TdTableDef;
+var
+  RelInfo: TdRelationInfo;
+  LocalProp, TargetProp: PPropInfo;
+  Kind: TdColumnKind;
+  OwnerTable: string;
+begin
+  RelInfo := RelationsOf(AOwnerClass).FindByProperty(ARelationProperty);
+  if (RelInfo = nil) or (RelInfo.RelationType <> rtManyToMany) then
+    raise EdOpf.CreateFmt(
+      'Relation "%s" of class "%s" is not a BelongsToMany relation: ' +
+      'no mapping table to define.',
+      [ARelationProperty, AOwnerClass.ClassName]);
+
+  // the column types come from the key properties of each side (the
+  // nullable wrappers resolve through their declared Value type): a
+  // non-integer key carries as what it is (TEXT), an unmapped one is
+  // refused by name - the mapping cannot carry it into a column
+  LocalProp := GetPropInfo(AOwnerClass, RelInfo.LocalKey);
+  if LocalProp = nil then
+    raise EdOpf.CreateFmt(
+      'Local key property "%s" of class "%s" has no published property.',
+      [RelInfo.LocalKey, AOwnerClass.ClassName]);
+  Kind := dColumnKindOf(LocalProp);
+  if Kind = ckNone then
+    raise EdOpf.CreateFmt(
+      'Property "%s" has no column type mapping.', [RelInfo.LocalKey]);
+
+  // the target side joins on its id, the loader's rule - the property
+  // must exist to type the column from
+  TargetProp := GetPropInfo(RelInfo.TargetClass, dDefaultPrimaryKeyName);
+  if TargetProp = nil then
+    raise EdOpf.CreateFmt(
+      'Target class "%s" of relation "%s" publishes no "%s" property.',
+      [RelInfo.TargetClass.ClassName, RelInfo.PropertyName,
+       dDefaultPrimaryKeyName]);
+  Kind := dColumnKindOf(TargetProp);
+  if Kind = ckNone then
+    raise EdOpf.CreateFmt(
+      'Property "%s" of class "%s" has no column type mapping.',
+      [dDefaultPrimaryKeyName, RelInfo.TargetClass.ClassName]);
+
+  // the mapping table name is a plain identifier already - the
+  // declaration vetting refused anything else
+  Result.Name := RelInfo.MappingTable;
+  SetLength(Result.Columns, 2);
+  // the local column carries the owner key
+  Result.Columns[0].Name := LowerCase(RelInfo.LocalColumn);
+  Result.Columns[0].Kind := dColumnKindOf(LocalProp);
+  Result.Columns[0].NotNull := True;
+  Result.Columns[0].PkInline := False;
+  // the target column is the one the loader joins on (t.id)
+  Result.Columns[1].Name := LowerCase(RelInfo.ForeignKey);
+  Result.Columns[1].Kind := dColumnKindOf(TargetProp);
+  Result.Columns[1].NotNull := True;
+  Result.Columns[1].PkInline := False;
+  // the link row is identified by the pair, not by its own key
+  Result.PrimaryKeys := LowerCase(RelInfo.LocalColumn) + ',' +
+    LowerCase(RelInfo.ForeignKey);
+  // both foreign keys ON DELETE CASCADE: a link row has no life of its
+  // own - it dies with either side; ON UPDATE carries no clause
+  SetLength(Result.ForeignKeys, 2);
+  Result.ForeignKeys[0].Columns := LowerCase(RelInfo.LocalColumn);
+  // the owner table's name: the caller's explicit word - the name the
+  // entity's own CREATE TABLE carries - wins, the registry resolves an
+  // empty one like every relation load does
+  if Trim(AOwnerTableName) <> '' then
+    OwnerTable := AOwnerTableName
+  else
+    OwnerTable := GetTableNameForClass(AOwnerClass);
+  Result.ForeignKeys[0].RefTable := OwnerTable;
+  Result.ForeignKeys[0].RefColumns := LowerCase(RelInfo.LocalKey);
+  Result.ForeignKeys[0].OnDelete := fkCascade;
+  Result.ForeignKeys[0].OnUpdate := fkNoAction;
+  Result.ForeignKeys[1].Columns := LowerCase(RelInfo.ForeignKey);
+  Result.ForeignKeys[1].RefTable := RelInfo.TargetTableName;
+  Result.ForeignKeys[1].RefColumns := dDefaultPrimaryKeyName;
+  Result.ForeignKeys[1].OnDelete := fkCascade;
+  Result.ForeignKeys[1].OnUpdate := fkNoAction;
 end;
 
 { TdGRelationalOpf }
@@ -966,10 +1194,11 @@ begin
 
       rtManyToMany:
         begin
-          // Для Many-to-Many
+          // Для Many-to-Many: the declaration names the mapping table's
+          // local column, and the bound parameter carries its name
           ConditionSQL := TdRelationSelectBuilder.BuildJoinSelect(TargetTableName, RelInfo.MappingTable,
-            RelInfo.ForeignKey, RelInfo.LocalKey);
-          ParamName := TdRelationSelectBuilder.JoinParamName(RelInfo.LocalKey);
+            RelInfo.ForeignKey, RelInfo.LocalColumn);
+          ParamName := RelInfo.LocalColumn;
 
           TempQuery.SQL.Text := ConditionSQL;
           TempQuery.Params.CreateParam(ftUnknown, ParamName, ptInput);
@@ -1272,8 +1501,8 @@ begin
             rtManyToMany:
               begin
                 TempQuery.SQL.Text := TdRelationSelectBuilder.BuildJoinSelectIn(TargetTableName,
-                  RelInfo.MappingTable, RelInfo.ForeignKey, RelInfo.LocalKey, ChunkSize);
-                LocalColumn := TdRelationSelectBuilder.JoinParamName(RelInfo.LocalKey);
+                  RelInfo.MappingTable, RelInfo.ForeignKey, RelInfo.LocalColumn, ChunkSize);
+                LocalColumn := RelInfo.LocalColumn;
                 for I := ChunkStart to ChunkStart + ChunkSize - 1 do
                   TempQuery.Params.CreateParam(ftUnknown,
                     TdRelationSelectBuilder.SelectInParamName(LocalColumn, I - ChunkStart),

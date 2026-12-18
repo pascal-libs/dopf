@@ -129,6 +129,86 @@ type
       const AIgnoreProperties: Boolean = True; AFieldQuote: String = ''); override;
   end;
 
+  { The structural parts of a CREATE TABLE. TdCreateTableSql renders the
+    statement from them - the one rendering point of the family; the defs
+    are built from the entity metadata (TdGCreateTableBuilder.MakeTableDef)
+    and from the relation metadata (TdMetadataRegistry of dOpfRelations:
+    the foreign keys of the BelongsTo declarations, the mapping tables of
+    the BelongsToMany ones). A def is plain data: its table names are
+    never quoted and must be plain identifiers (the rule of the criteria
+    field names - the render refuses anything else), its column names are
+    rendered lower case and quoted by AFieldQuote }
+
+  { One column: its name (the property name, rendered lower case), its
+    structural kind (TdColumnKind - the SQL type word is the rendering's
+    business), NOT NULL when the mapping cannot carry NULL into it, and
+    PkInline: the single integer key, the column shape the generated-key
+    read-back of Add works over (SQLite assigns it as the rowid alias) -
+    never NOT NULL, a NULL insert is how SQLite hands the key out }
+  TdColumnDef = record
+    Name: string;
+    Kind: TdColumnKind;
+    NotNull: Boolean;
+    PkInline: Boolean;
+  end;
+
+  TdColumnDefs = array of TdColumnDef;
+
+  { The referential action of one foreign key; fkNoAction renders no
+    clause at all - NO ACTION is the SQL default, a parent with children
+    fails loudly instead of cascading or nulling silently }
+  TdForeignKeyAction = (fkNoAction, fkRestrict, fkCascade, fkSetNull, fkSetDefault);
+
+  { One foreign key of the table: comma-separated column lists without
+    spaces (quoted by AFieldQuote at the render), the referenced table
+    (plain identifier, never quoted) and its columns }
+  TdForeignKeyDef = record
+    Columns: string;
+    RefTable: string;
+    RefColumns: string;
+    OnDelete: TdForeignKeyAction;
+    OnUpdate: TdForeignKeyAction;
+  end;
+
+  TdForeignKeyDefs = array of TdForeignKeyDef;
+
+  TdTableDef = record
+    Name: string;
+    Columns: TdColumnDefs;
+    // The members of the PRIMARY KEY (a, b) table constraint,
+    // comma-separated, in the constraint's own order; empty when the
+    // table has no key or the single key is inlined (PkInline)
+    PrimaryKeys: string;
+    ForeignKeys: TdForeignKeyDefs;
+  end;
+
+  { TdCreateTableSql - the one rendering point of CREATE TABLE }
+
+  TdCreateTableSql = class(TdObject)
+  public
+    // The SQL type words of the structural kinds in the SQLite dialect -
+    // the dColumnTypeSql family's map; ckNone answers '' - the builders
+    // refuse it by name first. Public since the schema diff renders the
+    // bare ADD COLUMN words of its ALTER TABLE from it: the column a
+    // diff adds must carry the type words the CREATE of the same def
+    // would have (the diff is SQLite only)
+    class function ColumnTypeSql(AKind: TdColumnKind): string;
+    // The column list with the PRIMARY KEY table constraint - the text
+    // TdGCreateTableBuilder.MakeColumns has always answered: lower case
+    // quoted names, the inlined key as the dialect's generated key
+    // without NOT NULL, the members of the constraint NOT NULL whatever
+    // their kind
+    class function RenderColumns(const ADef: TdTableDef;
+      const ADialect: TdSqlDialect; const AFieldQuote: String): string;
+    // CREATE TABLE [IF NOT EXISTS] <name> (<columns>, <PRIMARY KEY>,
+    // <FOREIGN KEY ...>); the foreign keys render after the columns, each
+    // fkNoAction carrying no action clause. The table name and the
+    // reference tables reach the statement unquoted: they must be plain
+    // identifiers, and an empty column list is refused
+    class function Render(const ADef: TdTableDef; const ADialect: TdSqlDialect;
+      const AIfNotExists: Boolean; const AFieldQuote: String): string;
+  end;
+
   { TdGCreateTableBuilder }
 
   { CREATE TABLE from the table metadata. The columns are the published
@@ -156,23 +236,21 @@ type
     plain identifier (the rule of the criteria field names: a letter or
     an underscore first, then letters, digits and underscores): a space,
     a quote or a semicolon would end the name and start something else,
-    and is refused by name on both paths, Sql and Build. AFieldQuote
-    quotes the column names as with the other builders }
+    and is refused by name on both paths, Sql and Build, through the
+    render's one check. AFieldQuote quotes the column names as with the
+    other builders }
 
   generic TdGCreateTableBuilder<T> = class(specialize TdGSqlBuilder<T>)
-  private
-    // The name check of both paths - the class function Sql has no
-    // instance to run the family's CheckTableName on - and stricter
-    // than the family's: the name reaches the statement unquoted
-    class procedure CheckName(ATable: T);
-    // The columns, the name check and the rendering of one statement:
-    // the single path of Sql and Build. False when there is nothing to
-    // build (ATable nil, or without a property list)
-    class function Statement(ATable: T; out ASql: string;
-      const AIfNotExists: Boolean; const AFieldQuote: String): Boolean;
   public
     class function MakeColumns(ATable: T; out AColumns: string;
       const AFieldQuote: String = ''): Boolean; virtual;
+    // The structural def of the CREATE TABLE: the same checks MakeColumns
+    // has always made (the key rules over the INSERT filter, the unmapped
+    // refusal by name, the rowid alias for the single integer key), the
+    // rendering left to TdCreateTableSql. False when there is nothing to
+    // build (ATable nil, or without a property list) - Sql and Build
+    // answer an empty string for it
+    class function MakeTableDef(ATable: T; out ADef: TdTableDef): Boolean; virtual;
     // '' when ATable is nil or carries no property list - and Build
     // answers the same: there is nothing to build (ExecuteDdl refuses
     // the blank statement)
@@ -386,19 +464,24 @@ type
   { TdRelationSelectBuilder - SELECT builder for relation queries }
 
   TdRelationSelectBuilder = class(TdObject)
+  private
+    // The local column of the mapping table reaches the join SQL
+    // unquoted, and the bound parameter carries its name: a plain
+    // identifier only, the rule of the criteria field names - a space,
+    // a quote or a semicolon would end the name and start something else
+    class procedure CheckPlainIdentifier(const AName, AWhat: string);
   public
     class function BuildSelect(const ATargetTable, AKeyColumn: string;
       const AOrderById: Boolean = False): string;
-    class function BuildJoinSelect(const ATargetTable, AMappingTable, AForeignKey, ALocalKey: string): string;
+    class function BuildJoinSelect(const ATargetTable, AMappingTable, AForeignKey, ALocalColumn: string): string;
     class function SelectParamName(const AKeyColumn: string): string;
-    class function JoinParamName(const ALocalKey: string): string;
     // Batch variants: an IN (...) list with <AParamCount> individually named
     // placeholders (see SelectInParamName) instead of a single parameter.
     class function SelectInParamName(const AKeyColumn: string; const AIndex: Integer): string;
     class function BuildSelectIn(const ATargetTable, AKeyColumn: string;
       const AParamCount: Integer; const AOrderById: Boolean = False): string;
     class function BuildJoinSelectIn(const ATargetTable, AMappingTable, AForeignKey,
-      ALocalKey: string; const AParamCount: Integer): string;
+      ALocalColumn: string; const AParamCount: Integer): string;
     // Eager variants: the parents and their children of one query, the
     // child columns aliased per relation (see TdEagerJoinLeg). The parent
     // columns are emitted table-qualified (a joined child table may carry
@@ -688,12 +771,178 @@ begin
   end;
 end;
 
+{ TdCreateTableSql }
+
+class function TdCreateTableSql.ColumnTypeSql(AKind: TdColumnKind): string;
+begin
+  // the SQLite map: the declared date/time types decide how the
+  // connection reads the fields back, so they stay declared words
+  Result := dUtils.dColumnTypeSql(AKind, dialectSQLite);
+end;
+
+class function TdCreateTableSql.RenderColumns(const ADef: TdTableDef;
+  const ADialect: TdSqlDialect; const AFieldQuote: String): string;
+var
+  I, P: Integer;
+  C: TdColumnDef;
+  Rest, Key, Keys, ColType: string;
+  PrimaryKeys: TStringList;
+begin
+  if Length(ADef.Columns) = 0 then
+    raise EdSqlBuilder.Create('Column list must not be empty.');
+  // the key members are vetted here once: trimmed, lowercased, each
+  // named - a 'a,,b' string is a def bug and is refused, and the table
+  // constraint quotes this vetted list, not the raw declaration
+  PrimaryKeys := TStringList.Create;
+  try
+    Rest := ADef.PrimaryKeys;
+    while Rest <> '' do
+    begin
+      P := Pos(',', Rest);
+      if P = 0 then
+        P := Length(Rest) + 1;
+      Key := Trim(Copy(Rest, 1, P - 1));
+      Delete(Rest, 1, P);
+      if Key = '' then
+        raise EdSqlBuilder.Create(
+          'Primary key column list must not carry an empty name.');
+      PrimaryKeys.Add(LowerCase(Key));
+    end;
+    Result := '';
+    for I := 0 to High(ADef.Columns) do
+    begin
+      C := ADef.Columns[I];
+      if Result <> '' then
+        Result += ', ';
+      ColType := dUtils.dColumnTypeSql(C.Kind, ADialect);
+      // an unmapped kind has no word in any dialect: refused by name -
+      // the INSERT of this table would fail on the unbound parameter
+      if ColType = '' then
+        raise EdSqlBuilder.CreateFmt(
+          'Column "%s" has no column type mapping.', [C.Name]);
+      Result += AFieldQuote + LowerCase(C.Name) + AFieldQuote + ' ' + ColType;
+      // only the rowid alias carries the key inline - the only column
+      // shape without NOT NULL: a NULL insert is how the server hands
+      // the key out. Each dialect spells its generated key its own way:
+      // the SQLite rowid alias, the SQL-standard identity of PostgreSQL
+      // (BY DEFAULT admits a hand-assigned key, like AIgnorePrimaryKeys,
+      // and the broker's lastval() reads the sequence), MySQL's
+      // AUTO_INCREMENT (LAST_INSERT_ID() is in the broker already)
+      if C.PkInline then
+        case ADialect of
+          dialectSQLite: Result += ' PRIMARY KEY';
+          dialectPostgres: Result += ' GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY';
+          dialectMySQL: Result += ' AUTO_INCREMENT PRIMARY KEY';
+        end
+      // a key member is NOT NULL whatever the def says: SQLite implies
+      // nothing on the table constraint (a NULL passes a non-INTEGER
+      // PRIMARY KEY column), so a def that forgot it renders the
+      // documented shape all the same
+      else if C.NotNull or (PrimaryKeys.IndexOf(LowerCase(C.Name)) > -1) then
+        Result += ' NOT NULL';
+    end;
+    if PrimaryKeys.Count > 0 then
+    begin
+      // the table constraint over the key members, in the order the def
+      // carries them; SQLite does not imply NOT NULL on it (the rowid
+      // alias does not either) - the NOT NULL of the key columns is
+      // forced in the loop above, def's word or not
+      Keys := '';
+      for I := 0 to Pred(PrimaryKeys.Count) do
+      begin
+        if Keys <> '' then
+          Keys += ', ';
+        Keys += AFieldQuote + PrimaryKeys[I] + AFieldQuote;
+      end;
+      Result += ', PRIMARY KEY (' + Keys + ')';
+    end;
+  finally
+    PrimaryKeys.Free;
+  end;
+end;
+
+class function TdCreateTableSql.Render(const ADef: TdTableDef;
+  const ADialect: TdSqlDialect; const AIfNotExists: Boolean;
+  const AFieldQuote: String): string;
+var
+  I: Integer;
+  FK: TdForeignKeyDef;
+
+  // the identifiers reach the statement unquoted: the one
+  // plain-identifier rule of the library (dIsPlainIdentifier), the rule
+  // the entity path has always applied to the table name - this render
+  // raises EdSqlBuilder over it
+  procedure CheckPlainName(const AName, AWhat: string);
+  begin
+    if Trim(AName) = '' then
+      raise EdSqlBuilder.Create(AWhat + ' must not be empty.');
+    if not dUtils.dIsPlainIdentifier(AName) then
+      raise EdSqlBuilder.CreateFmt('%s must be a plain identifier: "%s".',
+        [AWhat, AName]);
+  end;
+
+  // quotes a comma-separated column list
+  function QuotedList(const AColumns: string): string;
+  var
+    Rest, Col: string;
+    P: Integer;
+  begin
+    Result := '';
+    Rest := AColumns;
+    while Rest <> '' do
+    begin
+      P := Pos(',', Rest);
+      if P = 0 then
+        P := Length(Rest) + 1;
+      Col := Trim(Copy(Rest, 1, P - 1));
+      Delete(Rest, 1, P);
+      if Col = '' then
+        raise EdSqlBuilder.Create('Foreign key column list must not be empty.');
+      if Result <> '' then
+        Result += ', ';
+      Result += AFieldQuote + LowerCase(Col) + AFieldQuote;
+    end;
+    if Result = '' then
+      raise EdSqlBuilder.Create('Foreign key column list must not be empty.');
+  end;
+
+  // fkNoAction is the SQL default: no clause at all
+  function ActionClause(const AKind: string; AAction: TdForeignKeyAction): string;
+  begin
+    case AAction of
+      fkRestrict: Result := ' ' + AKind + ' RESTRICT';
+      fkCascade: Result := ' ' + AKind + ' CASCADE';
+      fkSetNull: Result := ' ' + AKind + ' SET NULL';
+      fkSetDefault: Result := ' ' + AKind + ' SET DEFAULT';
+    else
+      Result := '';
+    end;
+  end;
+
+begin
+  CheckPlainName(ADef.Name, 'Table name');
+  Result := RenderColumns(ADef, ADialect, AFieldQuote);
+  for I := 0 to High(ADef.ForeignKeys) do
+  begin
+    FK := ADef.ForeignKeys[I];
+    CheckPlainName(FK.RefTable, 'Foreign key reference table');
+    Result += ', FOREIGN KEY (' + QuotedList(FK.Columns) + ') REFERENCES ' +
+      FK.RefTable + ' (' + QuotedList(FK.RefColumns) + ')' +
+      ActionClause('ON DELETE', FK.OnDelete) + ActionClause('ON UPDATE', FK.OnUpdate);
+  end;
+  if AIfNotExists then
+    Result := 'CREATE TABLE IF NOT EXISTS ' + ADef.Name + ' (' + Result + ')'
+  else
+    Result := 'CREATE TABLE ' + ADef.Name + ' (' + Result + ')';
+end;
+
 { TdGCreateTableBuilder }
 
-class function TdGCreateTableBuilder.MakeColumns(ATable: T;
-  out AColumns: string; const AFieldQuote: String): Boolean;
+class function TdGCreateTableBuilder.MakeTableDef(ATable: T;
+  out ADef: TdTableDef): Boolean;
 var
-  N, ColType, Q, Constraint: string;
+  N, Constraint: string;
+  Col: TdColumnDef;
   I, J: Integer;
   IsKey, Found: Boolean;
   // the single primary key was inlined as the rowid alias: a key the
@@ -725,11 +974,12 @@ var
   end;
 
 begin
-  AColumns := '';
-  KeyInlined := False;
   Result := (ATable <> nil) and Assigned(ATable.PropList);
   if not Result then
     Exit;
+  KeyInlined := False;
+  ADef := Default(TdTableDef);
+  ADef.Name := ATable.Name;
   // the keys stay in whatever the filters do (the constraint or the
   // rowid alias would name a missing column otherwise) - that promise
   // rests on every key naming a published property: one naming nothing
@@ -770,99 +1020,86 @@ begin
     // an unmapped property is a rejection, not a skip: the INSERT of
     // this table lists the column and would fail on the unbound
     // parameter - the DDL says so before the first row is written
-    ColType := dUtils.dColumnTypeSql(ATable.PropList^[I]);
-    if ColType = '' then
+    if dUtils.dColumnTypeSql(ATable.PropList^[I]) = '' then
       raise EdSqlBuilder.CreateFmt(
         'Property "%s" has no column type mapping.', [N]);
-    Q := AFieldQuote + LowerCase(N) + AFieldQuote;
-    if AColumns <> '' then
-      AColumns += ', ';
+    SetLength(ADef.Columns, Length(ADef.Columns) + 1);
+    Col.Name := N;
+    Col.Kind := dColumnKindOf(ATable.PropList^[I]);
     // only a plain integer single key becomes the rowid alias - the
-    // column shape the generated-key read-back of Add reads (a nullable
-    // wrapper carries its kind as tkClass and never inlines)
-    if InlinesRowidAlias(I) then
+    // column shape the generated-key read-back of Add reads (a
+    // nullable wrapper carries its kind as tkClass and never inlines);
+    // it carries no NOT NULL: a NULL insert is how SQLite assigns it
+    Col.PkInline := InlinesRowidAlias(I);
+    if Col.PkInline then
     begin
-      AColumns += Q + ' ' + ColType + ' PRIMARY KEY';
       KeyInlined := True;
+      Col.NotNull := False;
     end
     // a key of the table constraint is NOT NULL whatever its kind: the
     // constraint implies nothing in SQLite (a NULL passes a non-INTEGER
     // PRIMARY KEY column), so a nullable wrapper as a key gets it too
     else if IsKey or not dUtils.IsNullableProp(ATable.PropList^[I]) then
-      AColumns += Q + ' ' + ColType + ' NOT NULL'
+      Col.NotNull := True
     else
-      AColumns += Q + ' ' + ColType;
+      Col.NotNull := False;
+    ADef.Columns[High(ADef.Columns)] := Col;
   end;
   // AParams is built in lockstep with AFields in the family: one check
   // covers both. Here the columns are the whole statement body
-  if AColumns = '' then
+  if Length(ADef.Columns) = 0 then
     raise EdSqlBuilder.Create('Column list must not be empty.');
   if (ATable.PrimaryKeys.Count > 0) and not KeyInlined then
   begin
-    // composite or non-integer key: the table constraint. SQLite does
-    // not imply NOT NULL on it (the rowid alias does not either), so
-    // the key columns carry their own NOT NULL from the loop above
+    // composite or non-integer key: the table constraint, in the
+    // PrimaryKeys' own order
     Constraint := '';
     for I := 0 to Pred(ATable.PrimaryKeys.Count) do
     begin
       if Constraint <> '' then
-        Constraint += ', ';
-      Constraint += AFieldQuote + LowerCase(ATable.PrimaryKeys[I]) +
-        AFieldQuote;
+        Constraint += ',';
+      Constraint += LowerCase(ATable.PrimaryKeys[I]);
     end;
-    AColumns += ', PRIMARY KEY (' + Constraint + ')';
+    ADef.PrimaryKeys := Constraint;
   end;
+  // the entity metadata knows no relations: the foreign keys come from
+  // the class' own BelongsTo declarations and the mapping tables from
+  // TdMetadataRegistry (dOpfRelations), merged into the def by the caller
 end;
 
-class procedure TdGCreateTableBuilder.CheckName(ATable: T);
+class function TdGCreateTableBuilder.MakeColumns(ATable: T;
+  out AColumns: string; const AFieldQuote: String): Boolean;
 var
-  N: string;
-  I: Integer;
+  Def: TdTableDef;
 begin
-  if Trim(ATable.Name) = '' then
-    raise EdSqlBuilder.Create('Table name must not be empty.');
-  // a plain identifier only, the rule of the criteria field names: the
-  // name reaches the statement unquoted, so a space, a quote or a
-  // semicolon would end the name and start something else - the table
-  // the builder creates must be a table the statements address
-  N := ATable.Name;
-  if not (N[1] in ['A'..'Z', 'a'..'z', '_']) then
-    raise EdSqlBuilder.CreateFmt(
-      'Table name must be a plain identifier: "%s".', [N]);
-  for I := 2 to Length(N) do
-    if not (N[I] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) then
-      raise EdSqlBuilder.CreateFmt(
-        'Table name must be a plain identifier: "%s".', [N]);
-end;
-
-class function TdGCreateTableBuilder.Statement(ATable: T; out ASql: string;
-  const AIfNotExists: Boolean; const AFieldQuote: String): Boolean;
-var
-  CS: string;
-begin
-  Result := MakeColumns(ATable, CS, AFieldQuote);
+  // the entity-path column text is the SQLite dialect's - the shape the
+  // value mapping and the generated-key read-back are written against
+  Result := MakeTableDef(ATable, Def);
   if not Result then
     Exit;
-  CheckName(ATable);
-  if AIfNotExists then
-    ASql := 'CREATE TABLE IF NOT EXISTS ' + ATable.Name + ' (' + CS + ')'
-  else
-    ASql := 'CREATE TABLE ' + ATable.Name + ' (' + CS + ')';
+  AColumns := TdCreateTableSql.RenderColumns(Def, dialectSQLite, AFieldQuote);
 end;
 
 class function TdGCreateTableBuilder.Sql(ATable: T;
   const AFieldQuote: String): string;
+var
+  Def: TdTableDef;
 begin
-  if not Statement(ATable, Result, False, AFieldQuote) then
+  if MakeTableDef(ATable, Def) then
+    Result := TdCreateTableSql.Render(Def, dialectSQLite, False, AFieldQuote)
+  else
     Result := '';
 end;
 
 procedure TdGCreateTableBuilder.Build(out ASql: string;
   const AIfNotExists: Boolean; AFieldQuote: String);
+var
+  Def: TdTableDef;
 begin
   // with nothing to build ASql stays what an out parameter starts as:
   // empty, the same answer Sql gives for a nil table
-  Statement(FTable, ASql, AIfNotExists, AFieldQuote);
+  if MakeTableDef(FTable, Def) then
+    ASql := TdCreateTableSql.Render(Def, dialectSQLite, AIfNotExists, AFieldQuote);
 end;
 
 { TdRelationSelectBuilder }
@@ -872,38 +1109,44 @@ begin
   Result := AKeyColumn;
 end;
 
-class function TdRelationSelectBuilder.JoinParamName(const ALocalKey: string): string;
+class procedure TdRelationSelectBuilder.CheckPlainIdentifier(const AName, AWhat: string);
 begin
-  // The mapping table holds the local side under <localkey>_id (core convention).
-  Result := ALocalKey + '_id';
+  // the one plain-identifier rule of the library (dIsPlainIdentifier);
+  // this layer raises EdSqlBuilder over it, the declaration layer its
+  // EdOpf - the rule cannot drift apart, the messages stay per layer
+  if Trim(AName) = '' then
+    raise EdSqlBuilder.Create(AWhat + ' must not be empty.');
+  if not dUtils.dIsPlainIdentifier(AName) then
+    raise EdSqlBuilder.CreateFmt('%s "%s" must be a plain identifier.', [AWhat, AName]);
 end;
 
 class function TdRelationSelectBuilder.BuildSelect(const ATargetTable, AKeyColumn: string;
   const AOrderById: Boolean): string;
 begin
-  if Trim(ATargetTable) = '' then
-    raise EdSqlBuilder.Create('Table name must not be empty.');
-  if Trim(AKeyColumn) = '' then
-    raise EdSqlBuilder.Create('Key column must not be empty.');
+  // both reach the SELECT unquoted - the plain-identifier rule for the
+  // table and the key column alike, an empty name refusing as before
+  CheckPlainIdentifier(ATargetTable, 'Table name');
+  CheckPlainIdentifier(AKeyColumn, 'Key column');
   Result := 'SELECT * FROM ' + ATargetTable + ' WHERE ' + AKeyColumn + ' = :' + AKeyColumn;
   if AOrderById then
     Result := Result + ' ORDER BY id';
 end;
 
 class function TdRelationSelectBuilder.BuildJoinSelect(const ATargetTable, AMappingTable, AForeignKey,
-  ALocalKey: string): string;
+  ALocalColumn: string): string;
 begin
-  if Trim(ATargetTable) = '' then
-    raise EdSqlBuilder.Create('Table name must not be empty.');
-  if Trim(AMappingTable) = '' then
-    raise EdSqlBuilder.Create('Mapping table must not be empty.');
-  if Trim(AForeignKey) = '' then
-    raise EdSqlBuilder.Create('Foreign key must not be empty.');
-  if Trim(ALocalKey) = '' then
-    raise EdSqlBuilder.Create('Local key must not be empty.');
+  // every one of the four reaches the SELECT unquoted: all travel the
+  // plain-identifier rule (an empty name refuses the same way it always
+  // has). The mapping table's local column is named by the relation
+  // declaration (TdRelationInfo.LocalColumn) and the bound parameter
+  // carries its name, like SelectParamName does
+  CheckPlainIdentifier(ATargetTable, 'Table name');
+  CheckPlainIdentifier(AMappingTable, 'Mapping table');
+  CheckPlainIdentifier(AForeignKey, 'Foreign key');
+  CheckPlainIdentifier(ALocalColumn, 'Local column');
   Result := 'SELECT t.* FROM ' + ATargetTable + ' t INNER JOIN ' + AMappingTable + ' m ' +
-    'ON t.id = m.' + AForeignKey + ' WHERE m.' + JoinParamName(ALocalKey) +
-    ' = :' + JoinParamName(ALocalKey) + ' ORDER BY t.id';
+    'ON t.id = m.' + AForeignKey + ' WHERE m.' + ALocalColumn +
+    ' = :' + ALocalColumn + ' ORDER BY t.id';
 end;
 
 class function TdRelationSelectBuilder.SelectInParamName(const AKeyColumn: string;
@@ -917,10 +1160,10 @@ class function TdRelationSelectBuilder.BuildSelectIn(const ATargetTable, AKeyCol
 var
   I: Integer;
 begin
-  if Trim(ATargetTable) = '' then
-    raise EdSqlBuilder.Create('Table name must not be empty.');
-  if Trim(AKeyColumn) = '' then
-    raise EdSqlBuilder.Create('Key column must not be empty.');
+  // both reach the SELECT unquoted - the plain-identifier rule for the
+  // table and the key column alike, an empty name refusing as before
+  CheckPlainIdentifier(ATargetTable, 'Table name');
+  CheckPlainIdentifier(AKeyColumn, 'Key column');
   if AParamCount < 1 then
     raise EdSqlBuilder.Create('Param count must be positive.');
   Result := 'SELECT * FROM ' + ATargetTable + ' WHERE ' + AKeyColumn + ' IN (:' +
@@ -933,33 +1176,29 @@ begin
 end;
 
 class function TdRelationSelectBuilder.BuildJoinSelectIn(const ATargetTable, AMappingTable,
-  AForeignKey, ALocalKey: string; const AParamCount: Integer): string;
+  AForeignKey, ALocalColumn: string; const AParamCount: Integer): string;
 var
   I: Integer;
-  LocalColumn: string;
 begin
-  if Trim(ATargetTable) = '' then
-    raise EdSqlBuilder.Create('Table name must not be empty.');
-  if Trim(AMappingTable) = '' then
-    raise EdSqlBuilder.Create('Mapping table must not be empty.');
-  if Trim(AForeignKey) = '' then
-    raise EdSqlBuilder.Create('Foreign key must not be empty.');
-  if Trim(ALocalKey) = '' then
-    raise EdSqlBuilder.Create('Local key must not be empty.');
   if AParamCount < 1 then
     raise EdSqlBuilder.Create('Param count must be positive.');
-  // Same mapping-table convention as BuildJoinSelect: the local side lives
-  // under <localkey>_id. That column is carried through the result as the
+  // every one of the four reaches the SELECT unquoted: all travel the
+  // plain-identifier rule (an empty name refuses the same way it always
+  // has). Same mapping-table column as BuildJoinSelect, named by the
+  // relation declaration. That column is carried through the result as the
   // FIRST field under the dBatchOwnerKeyField name, so the batch loader can
   // group rows by owner with a plain FindField even when the target table
   // has a column of the same name (t.* cannot shadow an earlier column).
-  LocalColumn := JoinParamName(ALocalKey);
-  Result := 'SELECT m.' + LocalColumn + ' AS ' + dBatchOwnerKeyField +
+  CheckPlainIdentifier(ATargetTable, 'Table name');
+  CheckPlainIdentifier(AMappingTable, 'Mapping table');
+  CheckPlainIdentifier(AForeignKey, 'Foreign key');
+  CheckPlainIdentifier(ALocalColumn, 'Local column');
+  Result := 'SELECT m.' + ALocalColumn + ' AS ' + dBatchOwnerKeyField +
     ', t.* FROM ' + ATargetTable + ' t INNER JOIN ' + AMappingTable + ' m ' +
-    'ON t.id = m.' + AForeignKey + ' WHERE m.' + LocalColumn + ' IN (:' +
-    SelectInParamName(LocalColumn, 0);
+    'ON t.id = m.' + AForeignKey + ' WHERE m.' + ALocalColumn + ' IN (:' +
+    SelectInParamName(ALocalColumn, 0);
   for I := 1 to Pred(AParamCount) do
-    Result := Result + ',:' + SelectInParamName(LocalColumn, I);
+    Result := Result + ',:' + SelectInParamName(ALocalColumn, I);
   Result := Result + ') ORDER BY t.id';
 end;
 
@@ -1178,21 +1417,16 @@ begin
 end;
 
 class procedure TdCriteria.ValidateField(const AField: string);
-var
-  I: Integer;
 begin
   if AField = '' then
     raise EdSqlBuilder.Create('Criteria field name must not be empty.');
   // a plain identifier only: the name reaches the SQL text quoted, so a
   // quote, space or dot would either break the statement or break out of
-  // the column context
-  if not (AField[1] in ['A'..'Z', 'a'..'z', '_']) then
+  // the column context - the one rule of the library
+  // (dIsPlainIdentifier), the message stays this layer's
+  if not dUtils.dIsPlainIdentifier(AField) then
     raise EdSqlBuilder.CreateFmt(
       'Criteria field name must be a plain identifier: "%s".', [AField]);
-  for I := 2 to Length(AField) do
-    if not (AField[I] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) then
-      raise EdSqlBuilder.CreateFmt(
-        'Criteria field name must be a plain identifier: "%s".', [AField]);
 end;
 
 class procedure TdCriteria.ValidateValue(const AValue: Variant);

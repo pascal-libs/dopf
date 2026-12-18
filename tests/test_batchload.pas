@@ -215,10 +215,10 @@ end;
 
 procedure TBLUser.ConfigureRelations({%H-}ARelations: TdRelationList);
 begin
-  // LocalKey names the entity's key property; the mapping table's local
-  // column follows the TdRelationSelectBuilder convention (<localkey>_id),
-  // hence user_tags.id_id (the quirky naming is stage-10 metadata debt).
-  BelongsToMany('Tags', TBLTag, 'tags', 'user_tags', 'tagid', 'id');
+  // The mapping table's local column is named by the declaration: the
+  // id property's value travels as m.id_id (the quirky column name is
+  // kept on purpose - now the declaration spells it out).
+  BelongsToMany('Tags', TBLTag, 'tags', 'user_tags', 'tagid', 'id_id', 'id');
 end;
 
 { TBLTag }
@@ -260,7 +260,7 @@ end;
 
 procedure TBLUserEx.ConfigureRelations({%H-}ARelations: TdRelationList);
 begin
-  BelongsToMany('Tags', TBLTagEx, 'tags', 'user_tags', 'tagid', 'id');
+  BelongsToMany('Tags', TBLTagEx, 'tags', 'user_tags', 'tagid', 'id_id', 'id');
 end;
 
 { TTestBatchLoad }
@@ -387,9 +387,8 @@ begin
   // Column names match the published property names exactly (case apart):
   // the field mapping resolves property by column name, so person_id-style
   // snake_case columns would never fill PersonId. The mapping table's local
-  // column follows the TdRelationSelectBuilder convention (<localkey>_id,
-  // see JoinParamName); with LocalKey='id' that column is id_id (quirky
-  // naming is stage-10 metadata debt).
+  // column is the id_id the declarations spell out (the quirky name is
+  // kept on purpose - the declaration now names it).
   Exec('create table user_tags (id_id integer, tagid integer, ' +
     'primary key (id_id, tagid))');
   Exec('create table strdocs (id varchar(20) primary key, title varchar(100))');
