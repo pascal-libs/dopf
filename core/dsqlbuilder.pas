@@ -185,12 +185,13 @@ type
   { TdCreateTableSql - the one rendering point of CREATE TABLE }
 
   TdCreateTableSql = class(TdObject)
-  private
-    // The SQL type words of the structural kinds - the dColumnTypeSql
-    // family's map; ckNone never reaches here, the builders refuse it by
-    // name first
-    class function ColumnTypeSql(AKind: TdColumnKind): string;
   public
+    // The SQL type words of the structural kinds - the dColumnTypeSql
+    // family's map; ckNone answers '' - the builders refuse it by name
+    // first. Public since the schema diff renders the bare ADD COLUMN
+    // words of its ALTER TABLE from it: the column a diff adds must
+    // carry the type words the CREATE of the same def would have
+    class function ColumnTypeSql(AKind: TdColumnKind): string;
     // The column list with the PRIMARY KEY table constraint - the text
     // TdGCreateTableBuilder.MakeColumns has always answered: lower case
     // quoted names, the inlined key as "... PRIMARY KEY" without NOT

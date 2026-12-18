@@ -16,7 +16,7 @@ unit dOpfMigrator;
 interface
 
 uses
-  Classes, SysUtils, FGL, dClasses;
+  Classes, SysUtils, FGL, dClasses, dUtils, dSqlBuilder;
 
 type
   EdMigrator = class(EdException);
@@ -134,6 +134,15 @@ type
     // list is missing or carries no operator, is refused by number and
     // name
     function UndoableMigration(ANumber: Integer): TdMigration;
+    // True when the database holds the table (a SELECT against
+    // sqlite_master - nothing executes)
+    function TableExists(const ATableName: string): Boolean;
+    // The columns of an existing table: lower case names and their
+    // declared types upper case, in the table's own order. The pragma's
+    // table name is embedded - a plain identifier the def render has
+    // already enforced
+    procedure ReadTableColumns(const ATableName: string;
+      ANames, ATypes: TStringList);
   public
     // The connection stays the component owner: the migrator dies with
     // it, the historical behavior of the OPF constructors
@@ -169,6 +178,34 @@ type
     // failing migration is the one wrapped into EdMigrator with its
     // number and name)
     procedure ExecuteDdl(const ASql: string);
+    // The schema diff: every table the database misses is created, every
+    // missing column of an existing table is added - nothing else is
+    // compared or changed. The whole plan is vetted before the first
+    // statement executes (the discipline of MigrateDown): the defs
+    // render first (a non-plain table name, an empty column list and an
+    // unmapped column are refused before anything runs), then the
+    // existing schema is read. A column that is there under another
+    // declared type is refused with both declarations - SQLite cannot
+    // alter a column type, and a silent bypass would break the mapping
+    // of the read path. Each statement runs through ExecuteDdl with its
+    // own transaction: a failing one stops the run, the statements
+    // before it stay applied. Nothing to do - nothing executes (the
+    // schema look is a SELECT, an up-to-date schema runs no statement at
+    // all, so the call is idempotent). The diff is additive and
+    // idempotent by design, NOT NULL/PK drifts and extra columns of the
+    // database are deliberately not compared: constraints do not ALTER,
+    // and a table may carry more than the entity maps. An added column
+    // is bare - SQLite refuses a NOT NULL ADD COLUMN without a default
+    // on a non-empty table - so existing rows read NULL: zero values for
+    // the ordinary properties, HasValue=False for the wrappers. SQLite
+    // only (the dialect check applies)
+    procedure EnsureSchema(const ATables: array of TdTableDef;
+      const AFieldQuote: String = '');
+    // The same diff without executing: the statements EnsureSchema would
+    // run, in its order - a TStringList the caller frees. Reads the
+    // schema the same way (a SELECT), executes nothing
+    function PlanSchema(const ATables: array of TdTableDef;
+      const AFieldQuote: String = ''): TStringList;
     // Refuses every connector type but sqlite: the DDL and the version
     // table speak SQLite (the classification is by substring, like
     // LastInsertIdSql does - the registered types are driver dependent)
@@ -348,16 +385,40 @@ begin
   FQuery.Close;
 end;
 
-function TdGMigrator.VersionTableExists: Boolean;
+function TdGMigrator.TableExists(const ATableName: string): Boolean;
 begin
   // the look is a SELECT: a migrator run over an up-to-date schema
   // executes no statement at all (MigrateUp twice runs the CREATE once)
   FQuery.Close;
   FQuery.SQL.Text := 'SELECT name FROM sqlite_master WHERE type = ''table''' +
-    ' AND name = :version_table';
-  FQuery.Param('version_table').AsString := FVersionTableName;
+    ' AND name = :table_name';
+  FQuery.Param('table_name').AsString := ATableName;
   FQuery.Open;
   Result := not FQuery.IsEmpty;
+  FQuery.Close;
+end;
+
+function TdGMigrator.VersionTableExists: Boolean;
+begin
+  Result := TableExists(FVersionTableName);
+end;
+
+procedure TdGMigrator.ReadTableColumns(const ATableName: string;
+  ANames, ATypes: TStringList);
+begin
+  // PRAGMA table_info answers the columns the table carries: their
+  // names in the declared case and their declared types. The name is
+  // embedded into the pragma - it is a plain identifier, the def render
+  // refuses anything else before any statement is built
+  FQuery.Close;
+  FQuery.SQL.Text := 'PRAGMA table_info(' + ATableName + ')';
+  FQuery.Open;
+  while not FQuery.EoF do
+  begin
+    ANames.Add(LowerCase(FQuery.Field('name').AsString));
+    ATypes.Add(UpperCase(Trim(FQuery.Field('type').AsString)));
+    FQuery.Next;
+  end;
   FQuery.Close;
 end;
 
@@ -551,6 +612,98 @@ begin
       raise EdMigrator.CreateFmt('ExecuteDdl failed: %s (the rollback ' +
         'failed too: %s)', [E.Message, RollbackError]);
     end;
+  end;
+end;
+
+{ TdGMigrator - the schema diff }
+
+function TdGMigrator.PlanSchema(const ATables: array of TdTableDef;
+  const AFieldQuote: String): TStringList;
+var
+  Def: TdTableDef;
+  CreateSql: string;
+  ExistingNames, ExistingTypes: TStringList;
+  I, J, At: Integer;
+  Declared, Wanted: string;
+begin
+  CheckEntry('PlanSchema');
+  Result := TStringList.Create;
+  ExistingNames := TStringList.Create;
+  ExistingTypes := TStringList.Create;
+  try
+    // the whole plan is vetted before EnsureSchema executes anything:
+    // the defs render first (a non-plain table name, an empty column
+    // list, an unmapped column refuse here), then the existing schema
+    // is read and compared
+    for I := 0 to High(ATables) do
+    begin
+      Def := ATables[I];
+      CreateSql := TdCreateTableSql.Render(Def, dialectSQLite, False,
+        AFieldQuote);
+      if not TableExists(Def.Name) then
+        // the absence is checked - no IF NOT EXISTS on purpose: the
+        // statement is only built for a table the look did not find
+        Result.Add(CreateSql)
+      else
+      begin
+        ExistingNames.Clear;
+        ExistingTypes.Clear;
+        ReadTableColumns(Def.Name, ExistingNames, ExistingTypes);
+        for J := 0 to High(Def.Columns) do
+        begin
+          At := ExistingNames.IndexOf(LowerCase(Def.Columns[J].Name));
+          if At < 0 then
+            // a bare column: SQLite refuses NOT NULL ADD COLUMN without
+            // a default on a non-empty table, and an added column that
+            // ignored its own NOT NULL would not converge - existing
+            // rows read NULL (zero values, HasValue=False at wrappers)
+            Result.Add('ALTER TABLE ' + Def.Name + ' ADD COLUMN ' +
+              AFieldQuote + LowerCase(Def.Columns[J].Name) + AFieldQuote +
+              ' ' + TdCreateTableSql.ColumnTypeSql(Def.Columns[J].Kind))
+          else
+          begin
+            // the declared type decides how the read path reads the
+            // field back (AsDateTime on a REAL column is refused):
+            // a drift refuses with both declarations - SQLite cannot
+            // alter a column type, and a silent bypass would break the
+            // mapping (the comparison is case-insensitive, like the
+            // names')
+            Declared := ExistingTypes[At];
+            Wanted := UpperCase(TdCreateTableSql.ColumnTypeSql(
+              Def.Columns[J].Kind));
+            if Declared <> Wanted then
+              raise EdMigrator.CreateFmt(
+                'Column "%s" of table "%s" is declared "%s" in the ' +
+                'database but "%s" in the definition: SQLite cannot ' +
+                'alter a column type.',
+                [Def.Columns[J].Name, Def.Name, Declared, Wanted]);
+          end;
+        end;
+      end;
+    end;
+  finally
+    ExistingNames.Free;
+    ExistingTypes.Free;
+  end;
+end;
+
+procedure TdGMigrator.EnsureSchema(const ATables: array of TdTableDef;
+  const AFieldQuote: String);
+var
+  Statements: TStringList;
+  I: Integer;
+begin
+  CheckEntry('EnsureSchema');
+  // PlanSchema vets everything - the renders and the schema reads -
+  // before the first statement executes; each statement runs through
+  // ExecuteDdl with its own transaction, a failing one stops the run and
+  // the statements before it stay applied
+  Statements := PlanSchema(ATables, AFieldQuote);
+  try
+    for I := 0 to Pred(Statements.Count) do
+      ExecuteDdl(Statements[I]);
+  finally
+    Statements.Free;
   end;
 end;
 

@@ -913,10 +913,11 @@ transaction whether you opened one or not.
 
 The same metadata the statements are built from can build the schema:
 `TdGCreateTableBuilder` renders the `CREATE TABLE` of a table, `TdSQLdbMigrator`
-runs versioned migrations and single DDL statements over the connection's usual
-query path. SQLite only — every other connector type is refused with a named
-error. The section is exercised by `tests/test_ddl.pas`,
-`tests/test_migrator.pas` and the `demos/ddl` demo.
+runs versioned migrations, single DDL statements and the schema diff over the
+connection's usual query path. SQLite only — every other connector type is
+refused with a named error. The section is exercised by `tests/test_ddl.pas`,
+`tests/test_migrator.pas`, `tests/test_schema_diff.pas`, the `demos/ddl` demo
+and the `demos/ddl_diff` demo.
 
 ### CREATE TABLE from the entity
 
@@ -1047,7 +1048,60 @@ The table names and the reference tables reach the statement unquoted — plain
 identifiers, refused by name otherwise — and `AFieldQuote` quotes the column names
 and lists, like everywhere. SQLite does not enforce foreign keys until the
 connection asks for it: `PRAGMA foreign_keys=ON` is the caller's explicit decision,
-the library does not silently change the connection state.
+the library does not silently change the connection state — and within a
+transaction the pragma is a no-op, so the SQLite3 connection takes it as a
+connect-time param (`foreign_keys=ON`), which `demos/ddl_diff` sets before
+`Connect` and then shows both a refused link row and the cascade.
+
+### Schema diff
+
+`EnsureSchema` compares the defs with the existing schema and executes what is
+missing — the entry point is the migrator itself, which owns the connection, the
+query and the statement discipline. The defs come from the builder and the
+resolvers of the section above. From `demos/ddl_diff`:
+
+```pascal
+  SetLength(Defs, 3);
+  // the person table with its own foreign keys merged in
+  TPersonDdl.MakeTableDef(ptbl, Defs[0]);
+  Defs[0].ForeignKeys := TdMetadataRegistry.EntityForeignKeys(TPerson);
+  TTagDdl.MakeTableDef(ttbl, Defs[1]);
+  // the mapping table of the BelongsToMany relation
+  Defs[2] := TdMetadataRegistry.LinkTableDef(TPerson, 'Tags');
+  Plan := mig.PlanSchema(Defs);
+  for I := 0 to Pred(Plan.Count) do
+    WriteLn('  ', Plan[I]);
+  mig.EnsureSchema(Defs);
+```
+
+- The whole plan is vetted before the first statement executes (the discipline of
+  `MigrateDown`): the defs render first — a non-plain table name, an empty column
+  list or an unmapped column refuse before anything runs — then the existing
+  schema is read and compared, and only then does the execution start. A bad def
+  anywhere in the list stops everything, a good table before it is not created
+  either.
+- Compared is the presence of the tables and of the columns — name and declared
+  type, case-insensitive. Deliberately not compared: `NOT NULL`/`PRIMARY KEY` and
+  the other constraints (they do not ALTER), and the extra columns the database
+  may carry beyond what the entity maps.
+- A missing table is created, without `IF NOT EXISTS` — the absence is checked. A
+  missing column arrives as a bare `ALTER TABLE <t> ADD COLUMN <name> <type>` —
+  no `NOT NULL`, which SQLite refuses without a default on a non-empty table. The
+  rows written before the diff read the added column as NULL: zero values for the
+  ordinary properties, `HasValue=False` for the nullable wrappers.
+  `tests/test_schema_diff.pas` pins the ALTER goldens, the NULL reads, the
+  type-mismatch refusal and the idempotence through the statement counter.
+- A column that is there under another declared type refuses the whole run with
+  both declarations — SQLite cannot alter a column type, and a silent bypass
+  would break the mapping of the read path:
+  `Column "Rate" of table "diffperson" is declared "INTEGER" in the database but "REAL" in the definition: SQLite cannot alter a column type.`
+- Each statement runs through `ExecuteDdl` with its own transaction: a failing
+  one stops the run, the statements before it stay applied.
+- Reading the schema is a SELECT (`PRAGMA table_info`), so `PlanSchema` and an
+  up-to-date `EnsureSchema` execute no statement at all — the call is idempotent,
+  and the second diff of an unchanged schema runs nothing.
+- `PlanSchema(ATables)` answers the same statements without executing them — a
+  `TStringList` the caller frees; for review and logs.
 
 ### Versioned migrations
 
@@ -1119,9 +1173,10 @@ KEY, name TEXT NOT NULL`) — and applies what the table does not list yet. From
 ### What this is not
 
 - SQLite only — no PG/MySQL dialects.
-- No schema diff: changing a table means writing the `ALTER TABLE` (or
-  drop-and-create) into a migration by hand — `CREATE TABLE` does not compare
-  an existing schema.
+- The schema diff is additive and idempotent: no indexes, no `NOT NULL`/`PRIMARY
+  KEY` drifts of existing tables, no other constraints are compared or generated;
+  destructive `ALTER`s, column renames and data migration are not done — write
+  those into a migration by hand.
 - Foreign keys come from the class' own `BelongsTo` declarations and the
   `BelongsToMany` link tables only: a `HasMany` without a counter-
   `BelongsTo` on the target generates no foreign key, and the target side
