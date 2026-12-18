@@ -932,13 +932,24 @@ NULL —, the wrappers are nullable. A single integer primary key becomes the ro
 alias (`id INTEGER PRIMARY KEY`), the only column shape the generated-key
 read-back of `Add` works over; a composite or non-integer key falls to a
 `PRIMARY KEY (a, b)` table constraint and gets no generated key (composite keys
-are assigned by hand). The filters never drop a primary key column — the
-constraint or the rowid alias would name a missing column — and a key naming no
-published property is rejected with its name before the columns are rendered. A
-property the mapping does not carry is rejected with its
-name instead of failing later on the unbound parameter. `AFieldQuote` quotes the
-column names like in every builder — the table name is never quoted (see the
-FAQ), so a table the builder creates is a table the statements address.
+are assigned by hand), and the columns of that constraint are `NOT NULL` whatever
+their kind — a nullable wrapper used as a key included, since SQLite lets a NULL
+pass a non-INTEGER `PRIMARY KEY` column. The filters never drop a primary key
+column — the constraint or the rowid alias would name a missing column — and a
+key naming no published property is rejected with its name before the columns
+are rendered.
+
+A key the filters exclude is admitted only as the rowid alias: SQLite assigns
+that one itself, and the INSERT path leaves it out on purpose — that is the
+generated-key case. A composite or non-integer key that `IgnoredFields` names,
+or that a non-empty `WatchedFields` does not, is rejected with its name
+(`Primary key column "..." is excluded by IgnoredFields/WatchedFields`): the
+INSERT path would leave the column `NOT NULL` without a value, and `Add` could
+not insert a row into the table the builder made. A property the mapping does
+not carry is rejected with its name instead of failing later on the unbound
+parameter. `AFieldQuote` quotes the column names like in every builder — the
+table name is never quoted (see the FAQ), so a table the builder creates is a
+table the statements address.
 
 The date/time types decide how the SQLite connection reads the fields back: the
 family goes through the declared `date`/`time`/`timestamp` columns, because
@@ -966,7 +977,9 @@ EXISTS` form through its Boolean argument.
 
 `TdSQLdbMigrator` (or the generic `TdGMigrator` over any broker pair) keeps a
 version table — `schema_version` by default, the name configurable through
-`VersionTableName`, the columns fixed (`version INTEGER PRIMARY KEY, name TEXT
+`VersionTableName` (a plain identifier: letters, digits and underscores, no digit
+first, folded to lower case; anything else, an empty name included, is refused
+with `EdMigrator`), the columns fixed (`version INTEGER PRIMARY KEY, name TEXT
 NOT NULL`) — and applies what the table does not list yet. From `demos/ddl`:
 
 ```pascal
@@ -980,17 +993,33 @@ NOT NULL`) — and applies what the table does not list yet. From `demos/ddl`:
   mig.MigrateUp;
 ```
 
-- The operator lists are copied at registration. `MigrateUp` applies the
-  pending migrations ascending by number — the registration order does not
-  matter, gaps between the numbers are allowed, a second registration of one
-  number is refused.
+- The operator lists are copied at registration. Blank lines in them are
+  readability, not operators: they are never sent to the database. An up list
+  without an operator is a marker migration — it records its version and runs
+  nothing. A down list without an operator cannot undo anything, and
+  `MigrateDown` refuses it like a missing one.
+- `MigrateUp` applies the pending migrations ascending by number — the
+  registration order does not matter, gaps between the numbers are allowed, a
+  second registration of one number is refused. The order is by number, not by
+  time: a number registered below an already applied one (2 after {1, 3}) runs
+  at the next `MigrateUp`. Applied versions no registered migration answers for
+  are left alone — `MigrateDown` is the one that refuses them.
 - Every migration runs in its own transaction: the operators, then the version
-  row, one COMMIT. A failing migration rolls back alone and raises
+  row, one COMMIT. A failing migration rolls back alone — a table an earlier
+  operator of the same migration created goes with it — and raises
   `Migration <n> "<name>" failed: <reason>`; the younger ones stay applied,
   and after a fix `MigrateUp` applies the corrected migration and the rest.
 - `MigrateDown(AToVersion)` undoes the applied migrations above `AToVersion`,
-  descending, through their down operators and transactions; a migration
-  without down operators is refused with its number and name.
+  descending, through their down operators and transactions. The whole range is
+  vetted before the first down operator runs: a migration without down
+  operators (`Migration <n> "<name>" has no down operators to undo it.`) or an
+  applied version nothing is registered for (`Applied migration <n> is not
+  registered.`) refuses with its number and name, and nothing is undone — the
+  descent never stops halfway.
+- The errors keep their types: a failing migration raises `EdMigrator` with
+  its number and name, a failing `ExecuteDdl` passes the driver's exception
+  through as it is. A rollback that fails itself never hides the original
+  error: the reason leads, and the rollback failure is reported alongside it.
 - `MigrateUp` over an up-to-date schema executes no statement at all: the
   version look is a SELECT (the counting test in `tests/test_migrator.pas`
   runs the second call against the statement counter).
@@ -999,7 +1028,8 @@ NOT NULL`) — and applies what the table does not list yet. From `demos/ddl`:
   a rollback could not keep to the failed one alone —, an implicit transaction
   a read left open is adopted and committed with the migration's work.
 - `ExecuteDdl(ASql)` runs one statement under the same discipline; that is the
-  path the `CREATE TABLE` above takes.
+  path the `CREATE TABLE` above takes. A blank statement is refused before the
+  database is touched.
 
 ### What this is not
 
