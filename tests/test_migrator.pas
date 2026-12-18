@@ -88,6 +88,22 @@ type
   TCountingQuery = specialize TdGQuery<TCountingBroker, TdSQLdbConnector>;
   TCountingMigrator = specialize TdGMigrator<TdSQLdbConnector, TCountingQuery>;
 
+  { TBadRollbackBroker - the SQLdb connection broker with a Rollback
+    that raises on demand: the rollback after a failed statement must
+    not hide the error that caused it }
+  TBadRollbackBroker = class(TdSQLdbConnectionBroker)
+  public
+    class var RollbackFails: Boolean;
+    procedure Rollback; override;
+  end;
+
+  TBadRollbackConnection = class(specialize TdGConnection<TBadRollbackBroker,
+    TdLogger>);
+  TBadRollbackQuery = class(specialize TdGQuery<TdSQLdbQueryBroker,
+    TBadRollbackConnection>);
+  TBadRollbackMigrator = class(specialize TdGMigrator<TBadRollbackConnection,
+    TBadRollbackQuery>);
+
   { TTestMigrator }
   TTestMigrator = class(TTestCase)
   private
@@ -97,6 +113,7 @@ type
     FWidget: TWidget;
     FWidgetOpf: TWidgetOpf;
     function TableExists(const AName: string): Boolean;
+    function TableCount: Integer;
     function VersionRows(const ATable: string): TStringList;
     procedure StorePersonAdd;
     procedure StorePersonModify;
@@ -112,13 +129,24 @@ type
     procedure TestMigrateUpOrderAndVersions;
     procedure TestRepeatedMigrateUpRunsNothing;
     procedure TestFailedMigrationRollsBackAndReports;
+    procedure TestFailedMigrationUndoesItsOwnDdl;
     procedure TestMigrateDown;
     procedure TestDownWithoutOperatorsRefuses;
+    procedure TestEmptyDownOperatorsRefuse;
+    procedure TestDownVetsWholeRangeFirst;
+    procedure TestUnregisteredInRangeRefusesBeforeUndo;
+    procedure TestLateRegisteredMigrationRunsNext;
+    procedure TestMigrateUpIgnoresUnregisteredVersions;
     procedure TestAppliedButUnregisteredDownRefuses;
+    procedure TestBlankOperatorLinesSkipped;
+    procedure TestEmptyUpIsAMarker;
+    procedure TestFailingRollbackKeepsOriginalError;
     procedure TestExplicitTransactionRefused;
     procedure TestNonSQLiteDialectRefused;
     procedure TestDuplicateNumberRefused;
     procedure TestCustomVersionTableName;
+    procedure TestVersionTableNameValidated;
+    procedure TestEmptyDdlRefused;
   end;
 
 implementation
@@ -158,6 +186,13 @@ begin
   inherited Execute;
 end;
 
+procedure TBadRollbackBroker.Rollback;
+begin
+  if RollbackFails then
+    raise EdConnection.Create('rollback exploded');
+  inherited Rollback;
+end;
+
 procedure TTestMigrator.SetUp;
 begin
   FCon := TdSQLdbConnector.Create(nil);
@@ -194,6 +229,22 @@ begin
     Q.Param('name').AsString := AName;
     Q.Open;
     Result := not Q.IsEmpty;
+    Q.Close;
+  finally
+    Q.Free;
+  end;
+end;
+
+function TTestMigrator.TableCount: Integer;
+var
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text := 'SELECT count(*) AS n FROM sqlite_master' +
+      ' WHERE type = ''table''';
+    Q.Open;
+    Result := Q.Field('n').AsInteger;
     Q.Close;
   finally
     Q.Free;
@@ -511,6 +562,52 @@ begin
   end;
 end;
 
+procedure TTestMigrator.TestFailedMigrationUndoesItsOwnDdl;
+var
+  Mig: TdSQLdbMigrator;
+  Up1, Up2, Up3: TStringList;
+  Rows: TStringList;
+begin
+  // The DDL of a failed migration is rolled back with it: the second
+  // operator fails, and the table the first one created is not in the
+  // schema - nor is the version recorded
+  Up1 := TStringList.Create;
+  Up2 := TStringList.Create;
+  Up3 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Rows := nil;
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    Up2.Add('create table t2 (id integer primary key)');
+    Up2.Add('insert into no_such_table values (1)');
+    Up3.Add('create table t3 (id integer primary key)');
+    Mig.RegisterMigration(1, 'fine', Up1);
+    Mig.RegisterMigration(2, 'ddl-then-fail', Up2);
+    Mig.RegisterMigration(3, 'later', Up3);
+    try
+      Mig.MigrateUp;
+      Fail('Expected EdMigrator');
+    except
+      on E: EdMigrator do
+        AssertTrue('the error names the number and the name',
+          Pos('Migration 2 "ddl-then-fail" failed:', E.Message) > 0);
+    end;
+    AssertTrue('the table the failed migration created is gone',
+      not TableExists('t2'));
+    AssertTrue('t1 stays applied', TableExists('t1'));
+    AssertTrue('t3 did not run', not TableExists('t3'));
+    Rows := VersionRows('schema_version');
+    AssertEquals('only the first version recorded', 1, Rows.Count);
+    AssertEquals('only the first version recorded', '1:fine', Rows[0]);
+  finally
+    Rows.Free;
+    Mig.Free;
+    Up1.Free;
+    Up2.Free;
+    Up3.Free;
+  end;
+end;
+
 procedure TTestMigrator.TestMigrateDown;
 var
   Mig: TdSQLdbMigrator;
@@ -559,11 +656,14 @@ procedure TTestMigrator.TestDownWithoutOperatorsRefuses;
 var
   Mig: TdSQLdbMigrator;
   Up1: TStringList;
+  Rows: TStringList;
 begin
   // A migration without down operators cannot be undone: the refusal
-  // names the number and the name
+  // names the number and the name, and the schema and the version row
+  // stay as they were
   Up1 := TStringList.Create;
   Mig := TdSQLdbMigrator.Create(FCon);
+  Rows := nil;
   try
     Up1.Add('create table t1 (id integer primary key)');
     Mig.RegisterMigration(1, 'no-down', Up1);
@@ -576,9 +676,279 @@ begin
         AssertEquals('Migration 1 "no-down" has no down operators to ' +
           'undo it.', E.Message);
     end;
+    AssertTrue('t1 stays', TableExists('t1'));
+    Rows := VersionRows('schema_version');
+    AssertEquals('the version row stays', 1, Rows.Count);
   finally
+    Rows.Free;
     Mig.Free;
     Up1.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestEmptyDownOperatorsRefuse;
+var
+  Mig: TdSQLdbMigrator;
+  Up1, Down1: TStringList;
+  Rows: TStringList;
+  I: Integer;
+begin
+  // An empty down list is no down list - nor is one of blank lines:
+  // the version row would go while the schema stays in place. Refused
+  // like a missing list, by number and name, nothing undone
+  Up1 := TStringList.Create;
+  Down1 := TStringList.Create;
+  Mig := nil;
+  Rows := nil;
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    for I := 0 to 1 do
+    begin
+      Down1.Clear;
+      if I = 1 then
+        Down1.Add('   ');
+      Mig := TdSQLdbMigrator.Create(FCon);
+      Mig.RegisterMigration(1, 'empty-down', Up1, Down1);
+      Mig.MigrateUp;
+      try
+        Mig.MigrateDown(0);
+        Fail('Expected EdMigrator');
+      except
+        on E: EdMigrator do
+          AssertEquals('Migration 1 "empty-down" has no down operators ' +
+            'to undo it.', E.Message);
+      end;
+      AssertTrue('t1 stays', TableExists('t1'));
+      Rows := VersionRows('schema_version');
+      AssertEquals('the version row stays', 1, Rows.Count);
+      AssertEquals('the version row stays', '1:empty-down', Rows[0]);
+      FreeAndNil(Rows);
+      FreeAndNil(Mig);
+    end;
+  finally
+    Rows.Free;
+    Mig.Free;
+    Up1.Free;
+    Down1.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestDownVetsWholeRangeFirst;
+var
+  Mig: TdSQLdbMigrator;
+  Up1, Down1, Up2, Up3, Down3: TStringList;
+  Rows: TStringList;
+begin
+  // The whole range is vetted before the first down operator: applied
+  // 1, 2, 3 with nothing to undo 2, MigrateDown(0) names 2 and leaves
+  // everything as it was - 3 is not undone first for the descent to
+  // stop halfway at 2. Above the gap the undo works as usual
+  Up1 := TStringList.Create;
+  Down1 := TStringList.Create;
+  Up2 := TStringList.Create;
+  Up3 := TStringList.Create;
+  Down3 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Rows := nil;
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    Down1.Add('drop table t1');
+    Up2.Add('create table t2 (id integer primary key)');
+    Up3.Add('create table t3 (id integer primary key)');
+    Down3.Add('drop table t3');
+    Mig.RegisterMigration(1, 'one', Up1, Down1);
+    Mig.RegisterMigration(2, 'two', Up2);
+    Mig.RegisterMigration(3, 'three', Up3, Down3);
+    Mig.MigrateUp;
+    try
+      Mig.MigrateDown(0);
+      Fail('Expected EdMigrator');
+    except
+      on E: EdMigrator do
+        AssertEquals('Migration 2 "two" has no down operators to undo it.',
+          E.Message);
+    end;
+    AssertTrue('t3 stays applied', TableExists('t3'));
+    AssertTrue('t2 stays applied', TableExists('t2'));
+    AssertTrue('t1 stays applied', TableExists('t1'));
+    Rows := VersionRows('schema_version');
+    AssertEquals('all three versions stay', 3, Rows.Count);
+    FreeAndNil(Rows);
+    // the range above the gap is undoable: 2 is the target here
+    Mig.MigrateDown(2);
+    AssertTrue('t3 undone', not TableExists('t3'));
+    AssertTrue('t2 stays', TableExists('t2'));
+    Rows := VersionRows('schema_version');
+    AssertEquals('versions 1 and 2 remain', 2, Rows.Count);
+  finally
+    Rows.Free;
+    Mig.Free;
+    Up1.Free;
+    Down1.Free;
+    Up2.Free;
+    Up3.Free;
+    Down3.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestUnregisteredInRangeRefusesBeforeUndo;
+var
+  Mig: TdSQLdbMigrator;
+  Up1, Down1, Up2, Down2, Up3, Down3: TStringList;
+  Rows: TStringList;
+begin
+  // An applied version nothing is registered for is vetted the same
+  // way: applied 1, 2, 3, registered 1 and 3 - MigrateDown(0) names 2
+  // before any operator runs, nothing is undone
+  Up1 := TStringList.Create;
+  Down1 := TStringList.Create;
+  Up2 := TStringList.Create;
+  Down2 := TStringList.Create;
+  Up3 := TStringList.Create;
+  Down3 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Rows := nil;
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    Down1.Add('drop table t1');
+    Up2.Add('create table t2 (id integer primary key)');
+    Down2.Add('drop table t2');
+    Up3.Add('create table t3 (id integer primary key)');
+    Down3.Add('drop table t3');
+    Mig.RegisterMigration(1, 'one', Up1, Down1);
+    Mig.RegisterMigration(2, 'two', Up2, Down2);
+    Mig.RegisterMigration(3, 'three', Up3, Down3);
+    Mig.MigrateUp;
+    // a fresh migrator that does not know migration 2
+    Mig.Free;
+    Mig := TdSQLdbMigrator.Create(FCon);
+    Mig.RegisterMigration(1, 'one', Up1, Down1);
+    Mig.RegisterMigration(3, 'three', Up3, Down3);
+    try
+      Mig.MigrateDown(0);
+      Fail('Expected EdMigrator');
+    except
+      on E: EdMigrator do
+        AssertEquals('Applied migration 2 is not registered.', E.Message);
+    end;
+    AssertTrue('t3 stays applied', TableExists('t3'));
+    AssertTrue('t2 stays applied', TableExists('t2'));
+    AssertTrue('t1 stays applied', TableExists('t1'));
+    Rows := VersionRows('schema_version');
+    AssertEquals('all three versions stay', 3, Rows.Count);
+  finally
+    Rows.Free;
+    Mig.Free;
+    Up1.Free;
+    Down1.Free;
+    Up2.Free;
+    Down2.Free;
+    Up3.Free;
+    Down3.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestLateRegisteredMigrationRunsNext;
+var
+  Mig: TdSQLdbMigrator;
+  Up1, Up2, Up3: TStringList;
+  Rows: TStringList;
+begin
+  // The order is by number, not by time: {1, 3} applied, then 2 is
+  // registered - the next MigrateUp runs it, below the applied 3
+  Up1 := TStringList.Create;
+  Up2 := TStringList.Create;
+  Up3 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Rows := nil;
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    Up2.Add('create table t2 (id integer primary key)');
+    Up3.Add('create table t3 (id integer primary key)');
+    Mig.RegisterMigration(1, 'one', Up1);
+    Mig.RegisterMigration(3, 'three', Up3);
+    Mig.MigrateUp;
+    AssertTrue('t1 created', TableExists('t1'));
+    AssertTrue('t3 created', TableExists('t3'));
+    AssertTrue('t2 not there yet', not TableExists('t2'));
+    // the late number joins the registered set
+    Mig.RegisterMigration(2, 'two', Up2);
+    Mig.MigrateUp;
+    AssertTrue('t2 created by the next MigrateUp', TableExists('t2'));
+    Rows := VersionRows('schema_version');
+    AssertEquals('three versions', 3, Rows.Count);
+    AssertEquals('versions', '1:one', Rows[0]);
+    AssertEquals('versions', '2:two', Rows[1]);
+    AssertEquals('versions', '3:three', Rows[2]);
+  finally
+    Rows.Free;
+    Mig.Free;
+    Up1.Free;
+    Up2.Free;
+    Up3.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestMigrateUpIgnoresUnregisteredVersions;
+var
+  Mig: TdSQLdbMigrator;
+  Up1, Down1, Up2, Down2, Up3, Down3: TStringList;
+  Rows: TStringList;
+begin
+  // Applied versions nothing is registered for are left alone by
+  // MigrateUp - it applies the rest -, and MigrateDown is the one
+  // that refuses them, before its first operator
+  Up1 := TStringList.Create;
+  Down1 := TStringList.Create;
+  Up2 := TStringList.Create;
+  Down2 := TStringList.Create;
+  Up3 := TStringList.Create;
+  Down3 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Rows := nil;
+  try
+    Up1.Add('create table t1 (id integer primary key)');
+    Down1.Add('drop table t1');
+    Up2.Add('create table t2 (id integer primary key)');
+    Down2.Add('drop table t2');
+    Up3.Add('create table t3 (id integer primary key)');
+    Down3.Add('drop table t3');
+    Mig.RegisterMigration(1, 'one', Up1, Down1);
+    Mig.RegisterMigration(2, 'two', Up2, Down2);
+    Mig.MigrateUp;
+    // a migrator that knows 1 and a new 3, but not the applied 2
+    Mig.Free;
+    Mig := TdSQLdbMigrator.Create(FCon);
+    Mig.RegisterMigration(1, 'one', Up1, Down1);
+    Mig.RegisterMigration(3, 'three', Up3, Down3);
+    Mig.MigrateUp;
+    AssertTrue('the new migration is applied', TableExists('t3'));
+    AssertTrue('the unregistered version stays applied', TableExists('t2'));
+    Rows := VersionRows('schema_version');
+    AssertEquals('three versions', 3, Rows.Count);
+    AssertEquals('the row of the unregistered version is untouched',
+      '2:two', Rows[1]);
+    FreeAndNil(Rows);
+    try
+      Mig.MigrateDown(0);
+      Fail('Expected EdMigrator');
+    except
+      on E: EdMigrator do
+        AssertEquals('Applied migration 2 is not registered.', E.Message);
+    end;
+    // 3 is above 2: it is not undone before the refusal
+    AssertTrue('t3 stays applied', TableExists('t3'));
+    Rows := VersionRows('schema_version');
+    AssertEquals('all three versions stay', 3, Rows.Count);
+  finally
+    Rows.Free;
+    Mig.Free;
+    Up1.Free;
+    Down1.Free;
+    Up2.Free;
+    Down2.Free;
+    Up3.Free;
+    Down3.Free;
   end;
 end;
 
@@ -607,6 +977,145 @@ begin
   finally
     Mig.Free;
     Up1.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestBlankOperatorLinesSkipped;
+var
+  Mig: TdSQLdbMigrator;
+  Up1, Down1: TStringList;
+begin
+  // Blank lines in the operator lists are readability: they are
+  // skipped both ways, never sent to the database
+  Up1 := TStringList.Create;
+  Down1 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  try
+    Up1.Add('');
+    Up1.Add('create table t1 (id integer primary key)');
+    Up1.Add('   ');
+    Up1.Add('create table t2 (id integer primary key)');
+    Down1.Add('drop table t2');
+    Down1.Add('');
+    Down1.Add('drop table t1');
+    Mig.RegisterMigration(1, 'spaced', Up1, Down1);
+    Mig.MigrateUp;
+    AssertTrue('t1 created', TableExists('t1'));
+    AssertTrue('t2 created', TableExists('t2'));
+    Mig.MigrateDown(0);
+    AssertTrue('t1 undone', not TableExists('t1'));
+    AssertTrue('t2 undone', not TableExists('t2'));
+  finally
+    Mig.Free;
+    Up1.Free;
+    Down1.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestEmptyUpIsAMarker;
+var
+  Mig: TdSQLdbMigrator;
+  Up1: TStringList;
+  Rows: TStringList;
+begin
+  // An up list without an operator is a marker migration: MigrateUp
+  // records its version and runs nothing - the schema holds the
+  // version table alone
+  Up1 := TStringList.Create;
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Rows := nil;
+  try
+    Up1.Add('');
+    Up1.Add('   ');
+    Mig.RegisterMigration(1, 'marker', Up1);
+    Mig.MigrateUp;
+    Rows := VersionRows('schema_version');
+    AssertEquals('the marker version is recorded', 1, Rows.Count);
+    AssertEquals('the marker version is recorded', '1:marker', Rows[0]);
+    AssertEquals('nothing but the version table in the schema',
+      1, TableCount);
+  finally
+    Rows.Free;
+    Mig.Free;
+    Up1.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestFailingRollbackKeepsOriginalError;
+var
+  Con: TBadRollbackConnection;
+  Mig: TBadRollbackMigrator;
+  Up1: TStringList;
+begin
+  // A rollback that fails itself must not hide the error that caused
+  // it. The driver's reason leads in every case: a migration fails
+  // naming its number and its name, ExecuteDdl answers with the
+  // driver's exception itself, and with a failing rollback both report
+  // that failure alongside the reason
+  Con := TBadRollbackConnection.Create(nil);
+  Mig := nil;
+  Up1 := TStringList.Create;
+  try
+    Con.Driver := 'sqlite3';
+    Con.Database := ':memory:';
+    Con.Connect;
+    Mig := TBadRollbackMigrator.Create(Con);
+    Up1.Add('insert into no_such_table values (1)');
+    Mig.RegisterMigration(1, 'broken', Up1);
+    // the rollback works: the driver's exception passes through as
+    // it is
+    try
+      Mig.ExecuteDdl('insert into no_such_table values (1)');
+      Fail('Expected the driver''s exception');
+    except
+      on E: Exception do
+      begin
+        AssertTrue('not wrapped into EdMigrator', not (E is EdMigrator));
+        AssertTrue('the driver''s reason', Pos('no_such_table', E.Message) > 0);
+      end;
+    end;
+    TBadRollbackBroker.RollbackFails := True;
+    try
+      try
+        Mig.MigrateUp;
+        Fail('Expected EdMigrator');
+      except
+        on E: EdMigrator do
+        begin
+          AssertTrue('the migration is still named',
+            Pos('Migration 1 "broken" failed:', E.Message) > 0);
+          AssertTrue('the driver''s reason survives',
+            Pos('no_such_table', E.Message) > 0);
+          AssertTrue('the rollback failure is reported alongside',
+            Pos('the rollback failed too: rollback exploded', E.Message) > 0);
+        end;
+      end;
+      // the failing rollback left the transaction open: end it for
+      // real before the next statement
+      TBadRollbackBroker.RollbackFails := False;
+      Con.Rollback;
+      TBadRollbackBroker.RollbackFails := True;
+      try
+        Mig.ExecuteDdl('insert into no_such_table values (1)');
+        Fail('Expected an exception');
+      except
+        on E: Exception do
+        begin
+          AssertTrue('the driver''s reason survives',
+            Pos('no_such_table', E.Message) > 0);
+          AssertTrue('the rollback failure is reported alongside',
+            Pos('the rollback failed too: rollback exploded', E.Message) > 0);
+        end;
+      end;
+    finally
+      TBadRollbackBroker.RollbackFails := False;
+      if Con.InTransaction then
+        Con.Rollback;
+    end;
+  finally
+    Mig.Free;
+    Up1.Free;
+    Con.Free;
   end;
 end;
 
@@ -741,6 +1250,90 @@ begin
     Rows.Free;
     Mig.Free;
     Up1.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestVersionTableNameValidated;
+const
+  BadNames: array[0..4] of string = ('my versions', '1versions', 'a-b',
+    'x; drop table t', '"q"');
+var
+  Mig: TdSQLdbMigrator;
+  Up1: TStringList;
+  Bad: string;
+begin
+  // The version table name reaches the SQL unquoted: only a plain
+  // identifier is taken. Empty - silently ignored before - and any
+  // other character is refused, and the name in force stays
+  Mig := TdSQLdbMigrator.Create(FCon);
+  Up1 := TStringList.Create;
+  try
+    try
+      Mig.VersionTableName := '';
+      Fail('Expected EdMigrator for the empty name');
+    except
+      on E: EdMigrator do
+        AssertEquals('VersionTableName must not be empty.', E.Message);
+    end;
+    for Bad in BadNames do
+    begin
+      try
+        Mig.VersionTableName := Bad;
+        Fail('Expected EdMigrator for "' + Bad + '"');
+      except
+        on E: EdMigrator do
+          AssertEquals('VersionTableName "' + Bad + '" is not a plain ' +
+            'identifier: letters, digits and underscores only, no digit ' +
+            'first.', E.Message);
+      end;
+      AssertEquals('the name in force stays', 'schema_version',
+        Mig.VersionTableName);
+    end;
+    // letters, digits and underscores are taken, folded to lower case
+    Mig.VersionTableName := 'My_Versions2';
+    AssertEquals('folded to lower case', 'my_versions2',
+      Mig.VersionTableName);
+    Up1.Add('create table t1 (id integer primary key)');
+    Mig.RegisterMigration(1, 'one', Up1);
+    Mig.MigrateUp;
+    AssertTrue('the table was created under the folded name',
+      TableExists('my_versions2'));
+  finally
+    Mig.Free;
+    Up1.Free;
+  end;
+end;
+
+procedure TTestMigrator.TestEmptyDdlRefused;
+var
+  Mig: TCountingMigrator;
+begin
+  // A blank statement is refused before the database is touched: a
+  // named error, no statement executed, no transaction left open
+  // (Build over a nil table leaves such a string)
+  Mig := TCountingMigrator.Create(FCon);
+  try
+    try
+      Mig.ExecuteDdl('');
+      Fail('Expected EdMigrator for the empty statement');
+    except
+      on E: EdMigrator do
+        AssertEquals('ExecuteDdl: the statement must not be empty.',
+          E.Message);
+    end;
+    try
+      Mig.ExecuteDdl(#9' '#13#10);
+      Fail('Expected EdMigrator for the whitespace statement');
+    except
+      on E: EdMigrator do
+        AssertEquals('ExecuteDdl: the statement must not be empty.',
+          E.Message);
+    end;
+    AssertEquals('nothing executed', 0, TCountingBroker.ExecCount);
+    AssertTrue('no transaction left open', not FCon.InTransaction);
+    AssertTrue('no version table created', not TableExists('schema_version'));
+  finally
+    Mig.Free;
   end;
 end;
 
