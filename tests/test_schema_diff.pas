@@ -401,14 +401,15 @@ end;
 
 procedure TTestSchemaDiff.TestTypeMismatchRefusedBeforeAnyStatement;
 var
-  Mig: TdSQLdbMigrator;
+  Mig: TCountMigrator;
   V2: TDiffPersonV2Table;
   Defs: array of TdTableDef;
 begin
   // a column that is there under another declared type refuses the
   // whole run - SQLite cannot alter a column type - and refuses before
-  // the first statement: the counting broker never fires
-  Mig := TdSQLdbMigrator.Create(FCon);
+  // the first statement: the counting broker never fires (the migrator
+  // runs over it, its Execute is what the counter reads)
+  Mig := TCountMigrator.Create(FCon);
   V2 := TDiffPersonV2Table.Create;
   try
     // rate exists as INTEGER, the def carries REAL
@@ -471,15 +472,16 @@ end;
 
 procedure TTestSchemaDiff.TestBadDefVetsTheWholePlanAway;
 var
-  Mig: TdSQLdbMigrator;
+  Mig: TCountMigrator;
   Good: TDiffPersonV2Table;
   Bad: TDiffTagTable;
   Defs: array of TdTableDef;
 begin
   // the whole plan is vetted before the first statement executes: a bad
   // def - here a table name that is no plain identifier - refuses the
-  // run with nothing executed, not even the good table before it
-  Mig := TdSQLdbMigrator.Create(FCon);
+  // run with nothing executed, not even the good table before it (the
+  // counting migrator makes the counter read the run)
+  Mig := TCountMigrator.Create(FCon);
   Good := TDiffPersonV2Table.Create;
   Bad := TDiffTagTable.Create;
   try
