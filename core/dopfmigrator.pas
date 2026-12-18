@@ -329,22 +329,20 @@ begin
 end;
 
 procedure TdGMigrator.SetVersionTableName(const AValue: string);
-var
-  I: Integer;
 begin
   // the name goes into the SQL four times over, quoted - and still a
   // plain identifier only, it is data elsewhere (the sqlite_master look
   // compares it unquoted): a space or a quote is refused here instead
   // of confusing the two, an empty name as well, which used to be
-  // ignored and left the previous name in force
+  // ignored and left the previous name in force. The rule itself is
+  // the one of the library (dIsPlainIdentifier), the message stays
+  // this layer's
   if AValue = '' then
     raise EdMigrator.Create('VersionTableName must not be empty.');
-  for I := 1 to Length(AValue) do
-    if not (AValue[I] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) or
-      ((I = 1) and (AValue[I] in ['0'..'9'])) then
-      raise EdMigrator.CreateFmt(
-        'VersionTableName "%s" is not a plain identifier: letters, ' +
-        'digits and underscores only, no digit first.', [AValue]);
+  if not dUtils.dIsPlainIdentifier(AValue) then
+    raise EdMigrator.CreateFmt(
+      'VersionTableName "%s" is not a plain identifier: letters, ' +
+      'digits and underscores only, no digit first.', [AValue]);
   FVersionTableName := LowerCase(AValue);
 end;
 

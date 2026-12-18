@@ -1417,21 +1417,16 @@ begin
 end;
 
 class procedure TdCriteria.ValidateField(const AField: string);
-var
-  I: Integer;
 begin
   if AField = '' then
     raise EdSqlBuilder.Create('Criteria field name must not be empty.');
   // a plain identifier only: the name reaches the SQL text quoted, so a
   // quote, space or dot would either break the statement or break out of
-  // the column context
-  if not (AField[1] in ['A'..'Z', 'a'..'z', '_']) then
+  // the column context - the one rule of the library
+  // (dIsPlainIdentifier), the message stays this layer's
+  if not dUtils.dIsPlainIdentifier(AField) then
     raise EdSqlBuilder.CreateFmt(
       'Criteria field name must be a plain identifier: "%s".', [AField]);
-  for I := 2 to Length(AField) do
-    if not (AField[I] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) then
-      raise EdSqlBuilder.CreateFmt(
-        'Criteria field name must be a plain identifier: "%s".', [AField]);
 end;
 
 class procedure TdCriteria.ValidateValue(const AValue: Variant);
