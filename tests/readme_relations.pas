@@ -43,9 +43,12 @@ begin
   HasMany('Orders', TOrder, 'orders', 'person_id', 'id');
   HasOne('Profile', TProfile, 'profiles', 'person_id', 'id');
 
-  // BelongsToMany joins a mapping table; by the builder's convention its
-  // local column is named <ALocalKey>_id, so ALocalKey='id' means id_id
-  BelongsToMany('Tags', TTag, 'tags', 'person_tags', 'tag_id', 'id');
+  // BelongsToMany joins a mapping table; its columns are named by the
+  // declaration - AForeignKey is the column the target joins on
+  // (person_tags.tag_id), ALocalColumn the one carrying the owner key
+  // (person_tags.person_id), ALocalKey the key property of THIS entity
+  // whose value binds to it
+  BelongsToMany('Tags', TTag, 'tags', 'person_tags', 'tag_id', 'person_id', 'id');
 end;
 
 procedure TOrder.ConfigureRelations(ARelations: TdRelationList);

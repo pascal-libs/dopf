@@ -43,13 +43,21 @@ type
     FLocalKey: string;
     FLoadStrategy: TdLoadStrategy;
     FTargetTableName: string;
+    FLocalColumn: string; // For Many-to-Many: the mapping table's local column
   public
+    // ALocalColumn (Many-to-Many) names the mapping table's column that
+    // carries the owner key - the last parameter, after the link table
+    // itself. A Many-to-Many declaration is vetted here: AMappingTable,
+    // AForeignKey and ALocalColumn travel the relation SQL unquoted and
+    // must be plain identifiers, ALocalKey (the key property of the owner
+    // whose value binds to ALocalColumn) and ATargetTableName must be
+    // named - both refused with EdOpf and the offending name
     constructor Create(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
       ARelationType: TdRelationType; const AForeignKey: string; const ALocalKey: string = 'id';
-      const AMappingTable: string = '');
+      const AMappingTable: string = ''; const ALocalColumn: string = '');
     // True when AOther declares the same relation: equal type, target
-    // class, table, keys and mapping table. The load strategy is a
-    // setting, not part of the declaration.
+    // class, table, keys, mapping table and local column. The load
+    // strategy is a setting, not part of the declaration.
     function IsSameDeclaration(AOther: TdRelationInfo): Boolean;
     property RelationType: TdRelationType read FRelationType;
     property PropertyName: string read FPropertyName;
@@ -58,6 +66,7 @@ type
     property ForeignKey: string read FForeignKey;
     property LocalKey: string read FLocalKey;
     property MappingTable: string read FMappingTable;
+    property LocalColumn: string read FLocalColumn;
     property LoadStrategy: TdLoadStrategy read FLoadStrategy write FLoadStrategy;
   end;
 
@@ -136,13 +145,18 @@ type
     procedure BelongsTo(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
       const AForeignKey: string; const ALocalKey: string = 'id');
     // The mapping table joins target rows (m.<AForeignKey> = target.id) to
-    // this entity; its local column follows the TdRelationSelectBuilder
-    // convention <ALocalKey>_id, so ALocalKey='id' means a column named
-    // id_id. The load reads
+    // this entity. ALocalColumn names the mapping table's column that
+    // carries the owner key, ALocalKey the key property of THIS entity
+    // whose value binds to it - every identifier of the declaration is
+    // explicit, none is derived. AMappingTable, AForeignKey and
+    // ALocalColumn travel the relation SQL unquoted and must be plain
+    // identifiers, ALocalKey and ATargetTableName must be named - anything
+    // else raises EdOpf with the offending name (see TdRelationInfo.Create).
+    // The load reads
     //   SELECT t.* FROM <target> t JOIN <mapping> m
-    //     ON t.id = m.<AForeignKey> WHERE m.<ALocalKey>_id = <LocalKey value>
+    //     ON t.id = m.<AForeignKey> WHERE m.<ALocalColumn> = <LocalKey value>
     procedure BelongsToMany(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
-      const AMappingTable, AForeignKey, ALocalKey: string);
+      const AMappingTable, AForeignKey, ALocalColumn, ALocalKey: string);
   end;
 
   { TdRelationalEntityClass - class reference used by the lazy metadata
@@ -404,9 +418,42 @@ threadvar
 
 { TdRelationInfo }
 
-constructor TdRelationInfo.Create(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
-  ARelationType: TdRelationType; const AForeignKey: string; const ALocalKey: string; const AMappingTable: string);
+// The rule of the criteria field names: a letter or an underscore first,
+// then letters, digits and underscores. The link-table identifiers reach
+// the relation SQL unquoted, so anything else - an empty name included -
+// would end the name and start something else
+procedure CheckLinkIdentifier(const AName, AWhat: string);
+var
+  I: Integer;
 begin
+  if Trim(AName) = '' then
+    raise EdOpf.Create(AWhat + ' must not be empty.');
+  if not (AName[1] in ['A'..'Z', 'a'..'z', '_']) then
+    raise EdOpf.CreateFmt('%s "%s" is not a plain identifier: letters, ' +
+      'digits and underscores only, no digit first.', [AWhat, AName]);
+  for I := 2 to Length(AName) do
+    if not (AName[I] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) then
+      raise EdOpf.CreateFmt('%s "%s" is not a plain identifier: letters, ' +
+        'digits and underscores only, no digit first.', [AWhat, AName]);
+end;
+
+constructor TdRelationInfo.Create(const APropertyName: string; ATargetClass: TClass; const ATargetTableName: string;
+  ARelationType: TdRelationType; const AForeignKey: string; const ALocalKey: string; const AMappingTable: string;
+  const ALocalColumn: string);
+begin
+  // the declaration is vetted before anything is stored: the relation SQL
+  // is built from these names on every load, and a bad name must be
+  // refused where the relation is declared, not at the first load
+  if ARelationType = rtManyToMany then
+  begin
+    CheckLinkIdentifier(AMappingTable, 'Mapping table');
+    CheckLinkIdentifier(AForeignKey, 'Foreign key');
+    CheckLinkIdentifier(ALocalColumn, 'Local column');
+    if Trim(ATargetTableName) = '' then
+      raise EdOpf.Create('Target table name must not be empty.');
+    if Trim(ALocalKey) = '' then
+      raise EdOpf.Create('Local key must not be empty.');
+  end;
   inherited Create;
   FPropertyName := APropertyName;
   FTargetClass := ATargetClass;
@@ -415,6 +462,7 @@ begin
   FForeignKey := AForeignKey;
   FLocalKey := ALocalKey;
   FMappingTable := AMappingTable;
+  FLocalColumn := ALocalColumn;
   FLoadStrategy := lsLazy; // Lazy loading by default
 end;
 
@@ -423,7 +471,7 @@ begin
   Result := (AOther <> nil) and (FRelationType = AOther.FRelationType) and
     (FTargetClass = AOther.FTargetClass) and SameText(FTargetTableName, AOther.FTargetTableName) and
     SameText(FForeignKey, AOther.FForeignKey) and SameText(FLocalKey, AOther.FLocalKey) and
-    SameText(FMappingTable, AOther.FMappingTable);
+    SameText(FMappingTable, AOther.FMappingTable) and SameText(FLocalColumn, AOther.FLocalColumn);
 end;
 
 { TdRelationList }
@@ -593,10 +641,10 @@ begin
 end;
 
 procedure TdRelationalEntity.BelongsToMany(const APropertyName: string; ATargetClass: TClass;
-  const ATargetTableName: string; const AMappingTable, AForeignKey, ALocalKey: string);
+  const ATargetTableName: string; const AMappingTable, AForeignKey, ALocalColumn, ALocalKey: string);
 begin
-  RegisterRelation(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtManyToMany, AForeignKey,
-    ALocalKey, AMappingTable));
+  RegisterRelation(TdRelationInfo.Create(APropertyName, ATargetClass, ATargetTableName, rtManyToMany,
+    AForeignKey, ALocalKey, AMappingTable, ALocalColumn));
 end;
 
 { TdClassMetadata }
@@ -966,10 +1014,11 @@ begin
 
       rtManyToMany:
         begin
-          // Для Many-to-Many
+          // Для Many-to-Many: the declaration names the mapping table's
+          // local column, and the bound parameter carries its name
           ConditionSQL := TdRelationSelectBuilder.BuildJoinSelect(TargetTableName, RelInfo.MappingTable,
-            RelInfo.ForeignKey, RelInfo.LocalKey);
-          ParamName := TdRelationSelectBuilder.JoinParamName(RelInfo.LocalKey);
+            RelInfo.ForeignKey, RelInfo.LocalColumn);
+          ParamName := RelInfo.LocalColumn;
 
           TempQuery.SQL.Text := ConditionSQL;
           TempQuery.Params.CreateParam(ftUnknown, ParamName, ptInput);
@@ -1272,8 +1321,8 @@ begin
             rtManyToMany:
               begin
                 TempQuery.SQL.Text := TdRelationSelectBuilder.BuildJoinSelectIn(TargetTableName,
-                  RelInfo.MappingTable, RelInfo.ForeignKey, RelInfo.LocalKey, ChunkSize);
-                LocalColumn := TdRelationSelectBuilder.JoinParamName(RelInfo.LocalKey);
+                  RelInfo.MappingTable, RelInfo.ForeignKey, RelInfo.LocalColumn, ChunkSize);
+                LocalColumn := RelInfo.LocalColumn;
                 for I := ChunkStart to ChunkStart + ChunkSize - 1 do
                   TempQuery.Params.CreateParam(ftUnknown,
                     TdRelationSelectBuilder.SelectInParamName(LocalColumn, I - ChunkStart),

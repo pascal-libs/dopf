@@ -191,6 +191,9 @@ type
   published
     procedure TestCreate;
     procedure TestProperties;
+    procedure TestManyToManyCreate;
+    procedure TestManyToManyRefusesNonPlainIdentifiers;
+    procedure TestManyToManyRefusesEmpty;
   end;
 
   TTestRelationList = class(TTestCase)
@@ -252,6 +255,9 @@ type
     procedure TestBuildSelectInRejectsBadParamCount;
     procedure TestBuildJoinSelectInRejectsEmptyMappingTable;
     procedure TestBuildJoinSelectInRejectsBadParamCount;
+    procedure TestJoinSelectRejectsEmptyLocalColumn;
+    procedure TestJoinSelectInRejectsEmptyLocalColumn;
+    procedure TestJoinSelectRejectsNonPlainLocalColumn;
   end;
 
 implementation
@@ -295,7 +301,9 @@ begin
   HasOne('Profile', TTestPerson, 'persons', 'person_id');
   HasMany('Orders', TTestOrder, 'orders', 'person_id');
   BelongsTo('Company', TTestPerson, 'persons', 'id', 'company_id');
-  BelongsToMany('Tags', TTestOrder, 'tags', 'person_tags', 'tag_id', 'person_id');
+  // the mapping table's local column is named by the declaration: the
+  // owner key property (id) binds to m.person_id
+  BelongsToMany('Tags', TTestOrder, 'tags', 'person_tags', 'tag_id', 'person_id', 'id');
 end;
 
 { TStableEntity }
@@ -461,6 +469,89 @@ begin
   end;
 end;
 
+procedure TTestRelationInfo.TestManyToManyCreate;
+var
+  RelInfo: TdRelationInfo;
+begin
+  RelInfo := TdRelationInfo.Create('Tags', TTestOrder, 'tags', rtManyToMany, 'tag_id', 'id',
+    'person_tags', 'person_id');
+  try
+    AssertEquals('Mapping table', 'person_tags', RelInfo.MappingTable);
+    AssertEquals('Local column', 'person_id', RelInfo.LocalColumn);
+    AssertEquals('Local key', 'id', RelInfo.LocalKey);
+    AssertEquals('Foreign key', 'tag_id', RelInfo.ForeignKey);
+  finally
+    RelInfo.Free;
+  end;
+end;
+
+procedure TTestRelationInfo.TestManyToManyRefusesNonPlainIdentifiers;
+var
+  Msg: string;
+
+  // The link-table identifiers travel the relation SQL unquoted: the
+  // declaration vetting answers with EdOpf and the offending name
+  function Refused(const APropertyName: string; const AMappingTable, AForeignKey,
+    ALocalColumn, ALocalKey: string): string;
+  var
+    Info: TdRelationInfo;
+  begin
+    Info := nil;
+    try
+      Info := TdRelationInfo.Create(APropertyName, TTestOrder, 'tags', rtManyToMany,
+        AForeignKey, ALocalKey, AMappingTable, ALocalColumn);
+      Result := '';
+    except
+      on E: EdOpf do
+        Result := E.Message;
+    end;
+    Info.Free;
+  end;
+
+begin
+  Msg := Refused('Tags', 'person tags', 'tag_id', 'person_id', 'id');
+  AssertEquals('Mapping table "person tags" is not a plain identifier: letters, ' +
+    'digits and underscores only, no digit first.', Msg);
+  Msg := Refused('Tags', 'person_tags', 'tag_id', 'person;id', 'id');
+  AssertEquals('Local column "person;id" is not a plain identifier: letters, ' +
+    'digits and underscores only, no digit first.', Msg);
+  Msg := Refused('Tags', 'person_tags', 'tag_id', '9local', 'id');
+  AssertEquals('Local column "9local" is not a plain identifier: letters, ' +
+    'digits and underscores only, no digit first.', Msg);
+end;
+
+procedure TTestRelationInfo.TestManyToManyRefusesEmpty;
+var
+  Msg: string;
+
+  function Refused(const APropertyName: string; const ATargetTableName, AMappingTable, AForeignKey,
+    ALocalColumn, ALocalKey: string): string;
+  var
+    Info: TdRelationInfo;
+  begin
+    Info := nil;
+    try
+      Info := TdRelationInfo.Create(APropertyName, TTestOrder, ATargetTableName, rtManyToMany,
+        AForeignKey, ALocalKey, AMappingTable, ALocalColumn);
+      Result := '';
+    except
+      on E: EdOpf do
+        Result := E.Message;
+    end;
+    Info.Free;
+  end;
+
+begin
+  Msg := Refused('Tags', 'tags', '', 'tag_id', 'person_id', 'id');
+  AssertEquals('Mapping table must not be empty.', Msg);
+  Msg := Refused('Tags', 'tags', 'person_tags', 'tag_id', '', 'id');
+  AssertEquals('Local column must not be empty.', Msg);
+  Msg := Refused('Tags', '', 'person_tags', 'tag_id', 'person_id', 'id');
+  AssertEquals('Target table name must not be empty.', Msg);
+  Msg := Refused('Tags', 'tags', 'person_tags', 'tag_id', 'person_id', '');
+  AssertEquals('Local key must not be empty.', Msg);
+end;
+
 { TTestRelationList }
 
 procedure TTestRelationList.TestFindByProperty;
@@ -577,6 +668,10 @@ begin
     RelInfo := Relations[3];
     AssertEquals('BelongsToMany relation type', Ord(rtManyToMany), Ord(RelInfo.RelationType));
     AssertEquals('Mapping table', 'person_tags', RelInfo.MappingTable);
+    // the local column is named by the declaration, the owner key property
+    // comes last: m.person_id carries the value of the id property
+    AssertEquals('BelongsToMany local column', 'person_id', RelInfo.LocalColumn);
+    AssertEquals('BelongsToMany local key', 'id', RelInfo.LocalKey);
 
     // The map is class metadata: a second instance sees the same list
     Entity2 := TRecipeEntity.Create;
@@ -710,14 +805,13 @@ end;
 procedure TTestRelationSelectBuilder.TestBuildManyToManySelect;
 begin
   AssertEquals('SELECT t.* FROM tags t INNER JOIN person_tags m ON t.id = m.tag_id ' +
-    'WHERE m.person_id_id = :person_id_id ORDER BY t.id',
+    'WHERE m.person_id = :person_id ORDER BY t.id',
     TdRelationSelectBuilder.BuildJoinSelect('tags', 'person_tags', 'tag_id', 'person_id'));
 end;
 
 procedure TTestRelationSelectBuilder.TestParamNames;
 begin
   AssertEquals('person_id', TdRelationSelectBuilder.SelectParamName('person_id'));
-  AssertEquals('person_id_id', TdRelationSelectBuilder.JoinParamName('person_id'));
 end;
 
 procedure TTestRelationSelectBuilder.TestBuildRejectsEmptyTable;
@@ -769,8 +863,8 @@ end;
 
 procedure TTestRelationSelectBuilder.TestBuildJoinSelectIn;
 begin
-  AssertEquals('SELECT m.person_id_id AS d_owner_key, t.* FROM tags t INNER JOIN person_tags m ' +
-    'ON t.id = m.tag_id WHERE m.person_id_id IN (:person_id_id_0,:person_id_id_1) ORDER BY t.id',
+  AssertEquals('SELECT m.person_id AS d_owner_key, t.* FROM tags t INNER JOIN person_tags m ' +
+    'ON t.id = m.tag_id WHERE m.person_id IN (:person_id_0,:person_id_1) ORDER BY t.id',
     TdRelationSelectBuilder.BuildJoinSelectIn('tags', 'person_tags', 'tag_id', 'person_id', 2));
 end;
 
@@ -832,6 +926,55 @@ begin
   except
     on E: EdSqlBuilder do
       AssertEquals('Param count must be positive.', E.Message);
+  end;
+end;
+
+procedure TTestRelationSelectBuilder.TestJoinSelectRejectsEmptyLocalColumn;
+begin
+  try
+    TdRelationSelectBuilder.BuildJoinSelect('tags', 'person_tags', 'tag_id', '');
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Local column must not be empty.', E.Message);
+  end;
+end;
+
+procedure TTestRelationSelectBuilder.TestJoinSelectInRejectsEmptyLocalColumn;
+begin
+  try
+    TdRelationSelectBuilder.BuildJoinSelectIn('tags', 'person_tags', 'tag_id', '', 1);
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Local column must not be empty.', E.Message);
+  end;
+end;
+
+procedure TTestRelationSelectBuilder.TestJoinSelectRejectsNonPlainLocalColumn;
+begin
+  // the column reaches the SQL unquoted and names the bound parameter:
+  // a space would end it and start something else
+  try
+    TdRelationSelectBuilder.BuildJoinSelect('tags', 'person_tags', 'tag_id', 'person id');
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Local column "person id" must be a plain identifier.', E.Message);
+  end;
+  try
+    TdRelationSelectBuilder.BuildJoinSelect('tags', 'person_tags', 'tag_id', '''person_id''');
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Local column "''person_id''" must be a plain identifier.', E.Message);
+  end;
+  try
+    TdRelationSelectBuilder.BuildJoinSelectIn('tags', 'person_tags', 'tag_id', '1st', 1);
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Local column "1st" must be a plain identifier.', E.Message);
   end;
 end;
 

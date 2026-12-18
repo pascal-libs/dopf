@@ -386,19 +386,24 @@ type
   { TdRelationSelectBuilder - SELECT builder for relation queries }
 
   TdRelationSelectBuilder = class(TdObject)
+  private
+    // The local column of the mapping table reaches the join SQL
+    // unquoted, and the bound parameter carries its name: a plain
+    // identifier only, the rule of the criteria field names - a space,
+    // a quote or a semicolon would end the name and start something else
+    class procedure CheckPlainIdentifier(const AName, AWhat: string);
   public
     class function BuildSelect(const ATargetTable, AKeyColumn: string;
       const AOrderById: Boolean = False): string;
-    class function BuildJoinSelect(const ATargetTable, AMappingTable, AForeignKey, ALocalKey: string): string;
+    class function BuildJoinSelect(const ATargetTable, AMappingTable, AForeignKey, ALocalColumn: string): string;
     class function SelectParamName(const AKeyColumn: string): string;
-    class function JoinParamName(const ALocalKey: string): string;
     // Batch variants: an IN (...) list with <AParamCount> individually named
     // placeholders (see SelectInParamName) instead of a single parameter.
     class function SelectInParamName(const AKeyColumn: string; const AIndex: Integer): string;
     class function BuildSelectIn(const ATargetTable, AKeyColumn: string;
       const AParamCount: Integer; const AOrderById: Boolean = False): string;
     class function BuildJoinSelectIn(const ATargetTable, AMappingTable, AForeignKey,
-      ALocalKey: string; const AParamCount: Integer): string;
+      ALocalColumn: string; const AParamCount: Integer): string;
     // Eager variants: the parents and their children of one query, the
     // child columns aliased per relation (see TdEagerJoinLeg). The parent
     // columns are emitted table-qualified (a joined child table may carry
@@ -872,10 +877,17 @@ begin
   Result := AKeyColumn;
 end;
 
-class function TdRelationSelectBuilder.JoinParamName(const ALocalKey: string): string;
+class procedure TdRelationSelectBuilder.CheckPlainIdentifier(const AName, AWhat: string);
+var
+  I: Integer;
 begin
-  // The mapping table holds the local side under <localkey>_id (core convention).
-  Result := ALocalKey + '_id';
+  if Trim(AName) = '' then
+    raise EdSqlBuilder.Create(AWhat + ' must not be empty.');
+  if not (AName[1] in ['A'..'Z', 'a'..'z', '_']) then
+    raise EdSqlBuilder.CreateFmt('%s "%s" must be a plain identifier.', [AWhat, AName]);
+  for I := 2 to Length(AName) do
+    if not (AName[I] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) then
+      raise EdSqlBuilder.CreateFmt('%s "%s" must be a plain identifier.', [AWhat, AName]);
 end;
 
 class function TdRelationSelectBuilder.BuildSelect(const ATargetTable, AKeyColumn: string;
@@ -891,7 +903,7 @@ begin
 end;
 
 class function TdRelationSelectBuilder.BuildJoinSelect(const ATargetTable, AMappingTable, AForeignKey,
-  ALocalKey: string): string;
+  ALocalColumn: string): string;
 begin
   if Trim(ATargetTable) = '' then
     raise EdSqlBuilder.Create('Table name must not be empty.');
@@ -899,11 +911,13 @@ begin
     raise EdSqlBuilder.Create('Mapping table must not be empty.');
   if Trim(AForeignKey) = '' then
     raise EdSqlBuilder.Create('Foreign key must not be empty.');
-  if Trim(ALocalKey) = '' then
-    raise EdSqlBuilder.Create('Local key must not be empty.');
+  // The mapping table's local column is named by the relation declaration
+  // (TdRelationInfo.LocalColumn) and reaches the SQL unquoted; the bound
+  // parameter carries its name, like SelectParamName does
+  CheckPlainIdentifier(ALocalColumn, 'Local column');
   Result := 'SELECT t.* FROM ' + ATargetTable + ' t INNER JOIN ' + AMappingTable + ' m ' +
-    'ON t.id = m.' + AForeignKey + ' WHERE m.' + JoinParamName(ALocalKey) +
-    ' = :' + JoinParamName(ALocalKey) + ' ORDER BY t.id';
+    'ON t.id = m.' + AForeignKey + ' WHERE m.' + ALocalColumn +
+    ' = :' + ALocalColumn + ' ORDER BY t.id';
 end;
 
 class function TdRelationSelectBuilder.SelectInParamName(const AKeyColumn: string;
@@ -933,10 +947,9 @@ begin
 end;
 
 class function TdRelationSelectBuilder.BuildJoinSelectIn(const ATargetTable, AMappingTable,
-  AForeignKey, ALocalKey: string; const AParamCount: Integer): string;
+  AForeignKey, ALocalColumn: string; const AParamCount: Integer): string;
 var
   I: Integer;
-  LocalColumn: string;
 begin
   if Trim(ATargetTable) = '' then
     raise EdSqlBuilder.Create('Table name must not be empty.');
@@ -944,22 +957,20 @@ begin
     raise EdSqlBuilder.Create('Mapping table must not be empty.');
   if Trim(AForeignKey) = '' then
     raise EdSqlBuilder.Create('Foreign key must not be empty.');
-  if Trim(ALocalKey) = '' then
-    raise EdSqlBuilder.Create('Local key must not be empty.');
   if AParamCount < 1 then
     raise EdSqlBuilder.Create('Param count must be positive.');
-  // Same mapping-table convention as BuildJoinSelect: the local side lives
-  // under <localkey>_id. That column is carried through the result as the
+  // Same mapping-table column as BuildJoinSelect, named by the relation
+  // declaration. That column is carried through the result as the
   // FIRST field under the dBatchOwnerKeyField name, so the batch loader can
   // group rows by owner with a plain FindField even when the target table
   // has a column of the same name (t.* cannot shadow an earlier column).
-  LocalColumn := JoinParamName(ALocalKey);
-  Result := 'SELECT m.' + LocalColumn + ' AS ' + dBatchOwnerKeyField +
+  CheckPlainIdentifier(ALocalColumn, 'Local column');
+  Result := 'SELECT m.' + ALocalColumn + ' AS ' + dBatchOwnerKeyField +
     ', t.* FROM ' + ATargetTable + ' t INNER JOIN ' + AMappingTable + ' m ' +
-    'ON t.id = m.' + AForeignKey + ' WHERE m.' + LocalColumn + ' IN (:' +
-    SelectInParamName(LocalColumn, 0);
+    'ON t.id = m.' + AForeignKey + ' WHERE m.' + ALocalColumn + ' IN (:' +
+    SelectInParamName(ALocalColumn, 0);
   for I := 1 to Pred(AParamCount) do
-    Result := Result + ',:' + SelectInParamName(LocalColumn, I);
+    Result := Result + ',:' + SelectInParamName(ALocalColumn, I);
   Result := Result + ') ORDER BY t.id';
 end;
 

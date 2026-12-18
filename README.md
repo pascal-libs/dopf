@@ -227,9 +227,12 @@ begin
   HasMany('Orders', TOrder, 'orders', 'person_id', 'id');
   HasOne('Profile', TProfile, 'profiles', 'person_id', 'id');
 
-  // BelongsToMany joins a mapping table; by the builder's convention its
-  // local column is named <ALocalKey>_id, so ALocalKey='id' means id_id
-  BelongsToMany('Tags', TTag, 'tags', 'person_tags', 'tag_id', 'id');
+  // BelongsToMany joins a mapping table; its columns are named by the
+  // declaration: AForeignKey is the column the target joins on
+  // (person_tags.tag_id), ALocalColumn the one carrying the owner key
+  // (person_tags.person_id), ALocalKey the key property of THIS entity
+  // whose value binds to ALocalColumn
+  BelongsToMany('Tags', TTag, 'tags', 'person_tags', 'tag_id', 'person_id', 'id');
 end;
 
 procedure TOrder.ConfigureRelations(ARelations: TdRelationList);
@@ -262,12 +265,17 @@ load joins the mapping table; the declaration above reads
 
 ```sql
 SELECT t.* FROM tags t INNER JOIN person_tags m ON t.id = m.tag_id
-WHERE m.id_id = :id_id ORDER BY t.id
+WHERE m.person_id = :person_id ORDER BY t.id
 ```
 
-the target joins on its `id` column, and the entity's local key value (`id`) is bound
-to the mapping table's `<ALocalKey>_id` column. Both statement shapes are pinned with
-golden strings by `TTestRelationSelectBuilder` (`tests/test_dopfrelations.pas`).
+the target joins on its `id` column, and the value of the entity's local key property
+(`id`) is bound to the mapping table's `ALocalColumn`. Every identifier of a
+BelongsToMany declaration is explicit — none is derived: `AMappingTable`, `AForeignKey`
+and `ALocalColumn` travel the SQL unquoted and must be plain identifiers (letters,
+digits and underscores, no digit first), `ALocalKey` and `ATargetTableName` must be
+named; anything else raises `EdOpf` with the offending name. Both statement shapes are
+pinned with golden strings by `TTestRelationSelectBuilder`
+(`tests/test_dopfrelations.pas`).
 
 Every relation loads on demand only: an entity loads with none of its relations, and
 `TdRelationInfo.LoadStrategy` is stored metadata (`lsLazy` by default) that no loader
