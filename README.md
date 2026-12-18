@@ -1135,6 +1135,9 @@ resolvers of the section above. From `demos/ddl_diff`:
   whole run with both declarations — SQLite cannot alter a column type, and a
   silent bypass would break the mapping of the read path:
   `Column "Rate" of table "diffperson" is declared "INTEGER" in the database but "REAL" in the definition: SQLite cannot alter a column type.`
+- The defs are compared with the database, not with themselves: two defs of the
+  same table in one list plan two `CREATE TABLE` statements, and the second one
+  fails at execution. Pass every table once.
 - Each statement runs through `ExecuteDdl` with its own transaction: a failing
   one stops the run, the statements before it stay applied.
 - The diff is the one part that stays SQLite-only: it reads the schema through

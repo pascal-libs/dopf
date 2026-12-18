@@ -179,7 +179,8 @@ type
     // CLOB), a REAL word alike (DOUBLE)
     class function SameDeclaredType(
       const ADeclared, AWanted: string): Boolean; static;
-  public    // The connection stays the component owner: the migrator dies with
+  public
+    // The connection stays the component owner: the migrator dies with
     // it, the historical behavior of the OPF constructors
     constructor Create(AConnection: T1); reintroduce;
     destructor Destroy; override;

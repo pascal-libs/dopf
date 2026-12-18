@@ -97,12 +97,14 @@ type
 
   TDiffEventDdl = specialize TdGCreateTableBuilder<TDiffEventTable>;
 
-  { TCountBroker - counts Execute calls through the class var: the
-    counting query lives inside the migrator, the test reads the counter
-    from the class }
+  { TCountBroker - counts Execute calls through the class var and keeps
+    the SQL text of every one of them: the counting query lives inside
+    the migrator, the test reads the counter and the texts from the
+    class }
   TCountBroker = class(TdSQLdbQueryBroker)
   public
     class var ExecCount: Integer;
+    class var ExecutedSql: string;
     procedure Execute; override;
   end;
 
@@ -186,6 +188,8 @@ end;
 procedure TCountBroker.Execute;
 begin
   Inc(ExecCount);
+  // SQL.Text carries the trailing line ending itself
+  ExecutedSql := ExecutedSql + SQL.Text;
   inherited Execute;
 end;
 
@@ -203,6 +207,7 @@ begin
   // under the strict default is part of what these tests cover
   FCon.Connect;
   TCountBroker.ExecCount := 0;
+  TCountBroker.ExecutedSql := '';
 end;
 
 procedure TTestSchemaDiff.TearDown;
@@ -374,6 +379,10 @@ begin
     Mig.EnsureSchema(Defs);
     AssertEquals('EnsureSchema executed the planned one statement', 1,
       TCountBroker.ExecCount);
+    // the executed statement is the planned one, text and all - the
+    // second half of the promise the test's name makes
+    AssertEquals('The executed statement is the planned one',
+      Plan[0] + LineEnding, TCountBroker.ExecutedSql);
   finally
     Plan.Free;
     Person.Free;
