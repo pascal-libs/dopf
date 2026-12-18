@@ -57,6 +57,18 @@ type
     property Word: string read FWord write FWord;
   end;
 
+  { TDiffEvent - the date/time family: the field kind of the result set
+    keys on the declared word itself }
+
+  TDiffEvent = class(TObject)
+  private
+    FId: Int64;
+    FStamp: TDateTime;
+  published
+    property Id: Int64 read FId write FId;
+    property Stamp: TDateTime read FStamp write FStamp;
+  end;
+
   TDiffPersonV1Table = class(specialize TdGTable<TDiffPersonV1>)
   public
     constructor Create; override;
@@ -77,6 +89,13 @@ type
   end;
 
   TDiffTagDdl = specialize TdGCreateTableBuilder<TDiffTagTable>;
+
+  TDiffEventTable = class(specialize TdGTable<TDiffEvent>)
+  public
+    constructor Create; override;
+  end;
+
+  TDiffEventDdl = specialize TdGCreateTableBuilder<TDiffEventTable>;
 
   { TCountBroker - counts Execute calls through the class var: the
     counting query lives inside the migrator, the test reads the counter
@@ -122,6 +141,8 @@ type
     procedure TestAddedColumnsReadNullOnExistingRows;
     procedure TestBadDefVetsTheWholePlanAway;
     procedure TestDiffRefusesPostgresDouble;
+    procedure TestSameAffinityReadsTheSame;
+    procedure TestDateFamilyWordsTravelTogether;
   end;
 
 implementation
@@ -154,6 +175,12 @@ constructor TDiffTagTable.Create;
 begin
   inherited Create;
   Name := 'difftag';
+end;
+
+constructor TDiffEventTable.Create;
+begin
+  inherited Create;
+  Name := 'diffevent';
 end;
 
 procedure TCountBroker.Execute;
@@ -551,6 +578,95 @@ begin
     V2.Free;
     Mig.Free;
     Con.Free;
+  end;
+end;
+
+procedure TTestSchemaDiff.TestSameAffinityReadsTheSame;
+var
+  Mig: TCountMigrator;
+  V2: TDiffPersonV2Table;
+  Defs: array of TdTableDef;
+  Plan: TStringList;
+begin
+  // an existing database may spell its declared types differently: the
+  // words are equal when they read the same way back - the affinity
+  // classes match (bigint for the def's INTEGER, varchar(100) for the
+  // def's TEXT, double precision for the def's REAL, clob for the def's
+  // TEXT) - so the def applies with no statement at all and the rows
+  // read through the entity mapping
+  Mig := TCountMigrator.Create(FCon);
+  V2 := TDiffPersonV2Table.Create;
+  Plan := nil;
+  try
+    Exec('create table diffperson (id bigint primary key, ' +
+      'name varchar(100) not null, rate double precision, note clob)');
+    Exec('insert into diffperson (id, name, rate, note) values ' +
+      '(1, ''ada'', 2.5, ''first'')');
+    SetLength(Defs, 1);
+    AssertTrue('V2 def builds', TDiffPersonV2Ddl.MakeTableDef(V2, Defs[0]));
+    Plan := Mig.PlanSchema(Defs);
+    AssertEquals('The plan of equivalent words is empty', 0, Plan.Count);
+    AssertEquals('The schema look ran no statement', 0,
+      TCountBroker.ExecCount);
+
+    Mig.EnsureSchema(Defs);
+    AssertEquals('Nothing to execute for equivalent words', 0,
+      TCountBroker.ExecCount);
+
+    FOpf := specialize TdGSQLdbEntityOpf<TDiffPersonV2>.Create(FCon, 'diffperson');
+    FOpf.Entity.Id := 1;
+    AssertTrue('The row is found', FOpf.Get);
+    AssertEquals('The varchar(100) name reads', 'ada', FOpf.Entity.Name);
+    AssertEquals('The double precision rate reads', 2.5, FOpf.Entity.Rate);
+    AssertTrue('The clob note has a value', FOpf.Entity.Note.HasValue);
+    AssertEquals('The clob note reads', 'first', FOpf.Entity.Note.Value);
+  finally
+    Plan.Free;
+    V2.Free;
+    Mig.Free;
+  end;
+end;
+
+procedure TTestSchemaDiff.TestDateFamilyWordsTravelTogether;
+var
+  Mig: TCountMigrator;
+  Event: TDiffEventTable;
+  Defs: array of TdTableDef;
+begin
+  // the date/time words read by their declared spelling - the SQLite
+  // connection maps TIMESTAMP, DATETIME, DATE, TIME prefixes onto the
+  // field kinds: they travel together (datetime passes for the def's
+  // timestamp), while a NUMERIC column does not although its affinity
+  // class is the same one (its field kind is no date kind, AsDateTime
+  // would refuse it) - and the refusal names both declarations as
+  // before, nothing executed
+  Mig := TCountMigrator.Create(FCon);
+  Event := TDiffEventTable.Create;
+  try
+    Exec('create table diffevent (id integer primary key, stamp datetime)');
+    SetLength(Defs, 1);
+    AssertTrue('event def builds', TDiffEventDdl.MakeTableDef(Event, Defs[0]));
+    Mig.EnsureSchema(Defs);
+    AssertEquals('The date family word passes for the def''s timestamp',
+      0, TCountBroker.ExecCount);
+
+    Exec('drop table diffevent');
+    Exec('create table diffevent (id integer primary key, stamp numeric)');
+    try
+      Mig.EnsureSchema(Defs);
+      Fail('Expected EdMigrator');
+    except
+      on E: EdMigrator do
+        AssertEquals(
+          'Column "Stamp" of table "diffevent" is declared "NUMERIC" in ' +
+          'the database but "TIMESTAMP" in the definition: SQLite cannot ' +
+          'alter a column type.', E.Message);
+    end;
+    AssertEquals('Nothing executed for the refused plan', 0,
+      TCountBroker.ExecCount);
+  finally
+    Event.Free;
+    Mig.Free;
   end;
 end;
 

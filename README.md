@@ -1113,19 +1113,27 @@ resolvers of the section above. From `demos/ddl_diff`:
   anywhere in the list stops everything, a good table before it is not created
   either.
 - Compared is the presence of the tables and of the columns — name and declared
-  type, case-insensitive. Deliberately not compared: `NOT NULL`/`PRIMARY KEY` and
-  the other constraints (they do not ALTER), and the extra columns the database
-  may carry beyond what the entity maps.
+  type. The names compare case-insensitively; the declared types are equal when
+  they read the same way back: the SQLite affinity classes match (`INTEGER`
+  accepts the database's `INT`, `TINYINT`, `BIGINT`, `TEXT` its `varchar(100)`
+  and `CLOB`, `REAL` its `DOUBLE`), while the date/time family travels together
+  — `datetime` passes for the def's `timestamp`, a `NUMERIC` column does not
+  although its affinity class is the same one (the field kind of the result set
+  keys on the declared word itself, `AsDateTime` on a non-date column refuses).
+  Deliberately not compared: `NOT NULL`/`PRIMARY KEY` and the other constraints
+  (they do not ALTER), and the extra columns the database may carry beyond what
+  the entity maps.
 - A missing table is created, without `IF NOT EXISTS` — the absence is checked. A
   missing column arrives as a bare `ALTER TABLE <t> ADD COLUMN <name> <type>` —
   no `NOT NULL`, which SQLite refuses without a default on a non-empty table. The
   rows written before the diff read the added column as NULL: zero values for the
   ordinary properties, `HasValue=False` for the nullable wrappers.
   `tests/test_schema_diff.pas` pins the ALTER goldens, the NULL reads, the
-  type-mismatch refusal and the idempotence through the statement counter.
-- A column that is there under another declared type refuses the whole run with
-  both declarations — SQLite cannot alter a column type, and a silent bypass
-  would break the mapping of the read path:
+  type-mismatch refusal, the affinity acceptance and the idempotence through the
+  statement counter.
+- A column that is there under a declared type that reads differently refuses the
+  whole run with both declarations — SQLite cannot alter a column type, and a
+  silent bypass would break the mapping of the read path:
   `Column "Rate" of table "diffperson" is declared "INTEGER" in the database but "REAL" in the definition: SQLite cannot alter a column type.`
 - Each statement runs through `ExecuteDdl` with its own transaction: a failing
   one stops the run, the statements before it stay applied.
@@ -1317,3 +1325,11 @@ criteria-pagination refusal.
   commit, or commit through `Apply` outside a scope.
 - **A search the criteria API cannot express.** Keep the explicit SQL in the
   `Search`/`List` overloads that take it — `Find` takes criteria only.
+- **`EnsureSchema` refuses my existing database over a declared type.** The diff
+  compares declared types the way they read back: the SQLite affinity classes
+  match (`INTEGER` accepts `INT`/`TINYINT`/`BIGINT`, `TEXT` accepts
+  `varchar(100)`/`CLOB`, `REAL` accepts `DOUBLE`/`FLOAT`) and the date/time
+  words travel together. What refuses is a column whose affinity differs (an
+  `INTEGER` def over a `TEXT` column, a `NUMERIC` column under a `timestamp`
+  def) — SQLite cannot alter a column type, so recreate the table with the
+  column types the def carries.

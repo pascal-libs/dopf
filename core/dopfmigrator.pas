@@ -156,6 +156,29 @@ type
     // The schema diff refuses every dialect but SQLite: the read goes
     // through PRAGMA table_info
     procedure CheckDiffDialect(const AMethod: string);
+    // The SQLite affinity class of a declared column word, by the
+    // engine's own rules: a word carrying INT anywhere goes INTEGER,
+    // CHAR/CLOB/TEXT go TEXT, BLOB or an empty word go BLOB,
+    // REAL/FLOA/DOUB go REAL, everything else NUMERIC - answered as the
+    // class' own common word ('INTEGER', 'TEXT', ...)
+    class function AffinityClassOf(const AWord: string): string; static;
+    // True for the words the SQLite connection maps onto the date/time
+    // field kinds - TIMESTAMP, DATETIME, DATE, TIME and their tails, by
+    // the same prefix rule the connection itself uses: a word that
+    // merely contains DATE/TIME without starting with one
+    // (smalldatetime) does not map and must not pass
+    class function IsDateFamilyWord(const AWord: string): Boolean; static;
+    // True when the two declared column words read the same way back.
+    // The date/time family travels together - the field kind of the
+    // result set keys on the declared word itself (AsDateTime on a REAL
+    // column is refused), so datetime passes for the def's timestamp,
+    // while a NUMERIC column does not although its affinity class is
+    // the same one. Outside the family the affinity classes decide:
+    // SQLite stores and reads an INTEGER word the same whatever it
+    // spells (INT, TINYINT, BIGINT), a TEXT word alike (varchar(100),
+    // CLOB), a REAL word alike (DOUBLE)
+    class function SameDeclaredType(
+      const ADeclared, AWanted: string): Boolean; static;
   public    // The connection stays the component owner: the migrator dies with
     // it, the historical behavior of the OPF constructors
     constructor Create(AConnection: T1); reintroduce;
@@ -196,10 +219,11 @@ type
     // statement executes (the discipline of MigrateDown): the defs
     // render first (a non-plain table name, an empty column list and an
     // unmapped column are refused before anything runs), then the
-    // existing schema is read. A column that is there under another
-    // declared type is refused with both declarations - SQLite cannot
-    // alter a column type, and a silent bypass would break the mapping
-    // of the read path. Each statement runs through ExecuteDdl with its
+    // existing schema is read. A column that is there under a declared
+    // type that reads differently is refused with both declarations -
+    // SQLite cannot alter a column type, and a silent bypass would
+    // break the mapping of the read path. Each statement runs through
+    // ExecuteDdl with its
     // own transaction: a failing one stops the run, the statements
     // before it stay applied. Nothing to do - nothing executes (the
     // schema look is a SELECT, an up-to-date schema runs no statement at
@@ -729,6 +753,42 @@ end;
 
 { TdGMigrator - the schema diff }
 
+class function TdGMigrator.AffinityClassOf(const AWord: string): string;
+var
+  U: string;
+begin
+  U := UpperCase(Trim(AWord));
+  if U = '' then
+    Exit('BLOB');
+  if Pos('INT', U) > 0 then
+    Exit('INTEGER');
+  if (Pos('CHAR', U) > 0) or (Pos('CLOB', U) > 0) or (Pos('TEXT', U) > 0) then
+    Exit('TEXT');
+  if Pos('BLOB', U) > 0 then
+    Exit('BLOB');
+  if (Pos('REAL', U) > 0) or (Pos('FLOA', U) > 0) or (Pos('DOUB', U) > 0) then
+    Exit('REAL');
+  Result := 'NUMERIC';
+end;
+
+class function TdGMigrator.IsDateFamilyWord(const AWord: string): Boolean;
+var
+  U: string;
+begin
+  U := UpperCase(Trim(AWord));
+  Result := (Pos('DATE', U) = 1) or (Pos('TIME', U) = 1);
+end;
+
+class function TdGMigrator.SameDeclaredType(
+  const ADeclared, AWanted: string): Boolean;
+begin
+  if IsDateFamilyWord(ADeclared) <> IsDateFamilyWord(AWanted) then
+    Exit(False);
+  if IsDateFamilyWord(ADeclared) then
+    Exit(True);
+  Result := AffinityClassOf(ADeclared) = AffinityClassOf(AWanted);
+end;
+
 function TdGMigrator.PlanSchema(const ATables: array of TdTableDef;
   const AFieldQuote: String): TStringList;
 var
@@ -777,15 +837,20 @@ begin
             else
             begin
               // the declared type decides how the read path reads the
-              // field back (AsDateTime on a REAL column is refused):
-              // a drift refuses with both declarations - SQLite cannot
-              // alter a column type, and a silent bypass would break the
-              // mapping (the comparison is case-insensitive, like the
-              // names')
+              // field back (AsDateTime on a REAL column is refused): the
+              // two words are equal when they read the same way - the
+              // SQLite affinity classes match (an INTEGER column reads
+              // the def's INTEGER, TINYINT, BIGINT alike, TEXT accepts
+              // the database's varchar(100)), and the date/time family
+              // travels together, its field kind keying on the declared
+              // word itself. A drift refuses with both declarations -
+              // SQLite cannot alter a column type, and a silent bypass
+              // would break the mapping (the comparison is
+              // case-insensitive, like the names')
               Declared := ExistingTypes[At];
               Wanted := UpperCase(TdCreateTableSql.ColumnTypeSql(
                 Def.Columns[J].Kind));
-              if Declared <> Wanted then
+              if not SameDeclaredType(Declared, Wanted) then
                 raise EdMigrator.CreateFmt(
                   'Column "%s" of table "%s" is declared "%s" in the ' +
                   'database but "%s" in the definition: SQLite cannot ' +
