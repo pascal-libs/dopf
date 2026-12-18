@@ -238,6 +238,8 @@ type
     procedure TestLinkTableDefSql;
     procedure TestLinkTableDefTextKey;
     procedure TestLinkTableDefRefusals;
+    procedure TestRelationDeclarationVetsEveryIdentifier;
+    procedure TestLinkTableDefOwnerTableName;
     procedure TestDialectTypeMap;
     procedure TestRenderPostgres;
     procedure TestRenderMySQL;
@@ -1096,6 +1098,84 @@ begin
         'Target class "TFkNoId" of relation "NoTargetId" publishes no "id" property.',
         E.Message);
   end;
+end;
+
+procedure TTestDdl.TestRelationDeclarationVetsEveryIdentifier;
+var
+  R: TdRelationInfo;
+begin
+  // every type vets what its own loads interpolate unquoted: the
+  // foreign key and the local key on all of them, a declared target
+  // table name travelling the FROM the same way - a many-to-many
+  // refuses the non-plain target table outright and the same name in
+  // the two link-table columns
+  try
+    TdRelationInfo.Create('Tag', TFkTag, 'fk_tags', rtManyToOne, 'bad key');
+    Fail('Expected EdOpf for a non-plain foreign key');
+  except
+    on E: EdOpf do
+      AssertEquals('Foreign key "bad key" is not a plain identifier: ' +
+        'letters, digits and underscores only, no digit first.', E.Message);
+  end;
+  try
+    TdRelationInfo.Create('Tag', TFkTag, 'fk_tags', rtManyToOne, 'id', '2nd');
+    Fail('Expected EdOpf for a digit-first local key');
+  except
+    on E: EdOpf do
+      AssertEquals('Local key "2nd" is not a plain identifier: letters, ' +
+        'digits and underscores only, no digit first.', E.Message);
+  end;
+  try
+    TdRelationInfo.Create('Tag', TFkTag, 'my table', rtManyToOne, 'id');
+    Fail('Expected EdOpf for a non-plain target table name');
+  except
+    on E: EdOpf do
+      AssertEquals('Target table name "my table" is not a plain ' +
+        'identifier: letters, digits and underscores only, no digit first.',
+        E.Message);
+  end;
+  // an empty target table name stays legal on the loadable one-side
+  // relations: the table registry resolves it, as it always has
+  R := TdRelationInfo.Create('Tag', TFkTag, '', rtManyToOne, 'id');
+  R.Free;
+  try
+    TdRelationInfo.Create('Tags', TFkTag, 'my table', rtManyToMany, 'tag_id',
+      'id', 'person_tags', 'person_id');
+    Fail('Expected EdOpf for a non-plain many-to-many target table');
+  except
+    on E: EdOpf do
+      AssertEquals('Target table name "my table" is not a plain ' +
+        'identifier: letters, digits and underscores only, no digit first.',
+        E.Message);
+  end;
+  try
+    TdRelationInfo.Create('Tags', TFkTag, 'tags', rtManyToMany, 'tag_id',
+      'id', 'person_tags', 'tag_id');
+    Fail('Expected EdOpf for the same name in the two link columns');
+  except
+    on E: EdOpf do
+      AssertEquals('Local column "tag_id" and foreign key "tag_id" must ' +
+        'differ: the link table carries the owner key and the target key ' +
+        'as two distinct columns.', E.Message);
+  end;
+end;
+
+procedure TTestDdl.TestLinkTableDefOwnerTableName;
+var
+  Def: TdTableDef;
+begin
+  // the caller's explicit owner table name wins over the registry: the
+  // def the entity's CREATE TABLE carries is the name the link's
+  // foreign key references; the empty name keeps the registry
+  // resolution, the fallback here (TestLinkTableDefSql pins its golden)
+  Def := TdMetadataRegistry.LinkTableDef(TFkPerson, 'Tags', 'people');
+  AssertEquals('The explicit owner table name', 'people',
+    Def.ForeignKeys[0].RefTable);
+  AssertEquals('The key column is untouched', 'person_id',
+    Def.ForeignKeys[0].Columns);
+  Def := TdMetadataRegistry.LinkTableDef(TFkPerson, 'Tags', '');
+  AssertEquals('The registry fallback', 'fkperson',
+    Def.ForeignKeys[0].RefTable);
 end;
 
 procedure TTestDdl.TestDialectTypeMap;

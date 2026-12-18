@@ -258,6 +258,8 @@ type
     procedure TestJoinSelectRejectsEmptyLocalColumn;
     procedure TestJoinSelectInRejectsEmptyLocalColumn;
     procedure TestJoinSelectRejectsNonPlainLocalColumn;
+    procedure TestJoinSelectVetsEveryIdentifier;
+    procedure TestBuildSelectVetsItsIdentifiers;
   end;
 
 implementation
@@ -975,6 +977,76 @@ begin
   except
     on E: EdSqlBuilder do
       AssertEquals('Local column "1st" must be a plain identifier.', E.Message);
+  end;
+end;
+
+procedure TTestRelationSelectBuilder.TestJoinSelectVetsEveryIdentifier;
+begin
+  // every name of the join reaches the SQL unquoted: the plain
+  // identifier rule covers the target table, the mapping table and the
+  // foreign key, not only the local column - a builder called directly
+  // refuses what the declaration vetting refuses
+  try
+    TdRelationSelectBuilder.BuildJoinSelect('my tags', 'person_tags', 'tag_id', 'person_id');
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Table name "my tags" must be a plain identifier.', E.Message);
+  end;
+  try
+    TdRelationSelectBuilder.BuildJoinSelect('tags', 'person tags', 'tag_id', 'person_id');
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Mapping table "person tags" must be a plain identifier.', E.Message);
+  end;
+  try
+    TdRelationSelectBuilder.BuildJoinSelect('tags', 'person_tags', 'tag id', 'person_id');
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Foreign key "tag id" must be a plain identifier.', E.Message);
+  end;
+  try
+    TdRelationSelectBuilder.BuildJoinSelectIn('my tags', 'person_tags', 'tag_id', 'person_id', 1);
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Table name "my tags" must be a plain identifier.', E.Message);
+  end;
+  try
+    TdRelationSelectBuilder.BuildJoinSelectIn('tags', 'person_tags', 'tag id', 'person_id', 1);
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Foreign key "tag id" must be a plain identifier.', E.Message);
+  end;
+end;
+
+procedure TTestRelationSelectBuilder.TestBuildSelectVetsItsIdentifiers;
+begin
+  // the plain SELECTs interpolate the table and the key column the same
+  // unquoted way
+  try
+    TdRelationSelectBuilder.BuildSelect('my profiles', 'id');
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Table name "my profiles" must be a plain identifier.', E.Message);
+  end;
+  try
+    TdRelationSelectBuilder.BuildSelect('profiles', 'bad key');
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Key column "bad key" must be a plain identifier.', E.Message);
+  end;
+  try
+    TdRelationSelectBuilder.BuildSelectIn('my profiles', 'id', 1);
+    Fail('Expected exception');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Table name "my profiles" must be a plain identifier.', E.Message);
   end;
 end;
 

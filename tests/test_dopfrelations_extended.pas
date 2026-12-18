@@ -758,18 +758,29 @@ end;
 procedure TTestEdgeCases.TestNullForeignKeys;
 var
   Entity: TEdgeEntity;
-  InvalidRelation: TdRelationInfo;
+  Raised: Boolean;
 begin
   Entity := TEdgeEntity.Create;
   try
     Entity.GetRelations.Clear;
 
-    // Create relation with empty foreign key
-    InvalidRelation := TdRelationInfo.Create('InvalidRelation', TTestPost, 'posts', rtOneToMany, '');
-    Entity.GetRelations.Add(InvalidRelation);
-
-    AssertEquals('Should have empty foreign key', '', InvalidRelation.ForeignKey);
-    AssertNotNull('Should still find the relation', Entity.GetRelations.FindByProperty('InvalidRelation'));
+    // an empty foreign key is refused at the declaration now: the load
+    // interpolates it into the SELECT unquoted - WHERE <FK> = <value> -
+    // and a degenerate relation would break at the first load instead
+    // (the declaration vetting of TdRelationInfo.Create)
+    Raised := False;
+    try
+      TdRelationInfo.Create('InvalidRelation', TTestPost, 'posts',
+        rtOneToMany, '');
+      Fail('Expected EdOpf for an empty foreign key');
+    except
+      on E: EdOpf do
+      begin
+        Raised := True;
+        AssertEquals('Foreign key must not be empty.', E.Message);
+      end;
+    end;
+    AssertTrue('The empty foreign key must be refused', Raised);
   finally
     Entity.Free;
   end;

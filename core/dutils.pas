@@ -103,6 +103,14 @@ function dDialectOfConnector(const AConnectorType: string;
 // 'mysql'
 function dSqlDialectName(const ADialect: TdSqlDialect): string;
 
+// True when AName is a plain SQL identifier: a letter or an underscore
+// first, then letters, digits and underscores, nothing else - an empty
+// name included out. The one rule every identifier that reaches the SQL
+// unquoted travels by; the validators raise their own exception classes
+// over it (the builders' EdSqlBuilder, the declarations' EdOpf), the
+// rule itself lives here alone, so the sites cannot drift apart
+function dIsPlainIdentifier(const AName: string): Boolean;
+
 // The SQLite column type the mapping carries the property through - the
 // same dispatch dSetParams/dGetParams write and read by: INTEGER for the
 // integer kinds and Boolean, TEXT for strings, chars, enumerations and
@@ -320,6 +328,20 @@ begin
   else
     Result := '';
   end;
+end;
+
+function dIsPlainIdentifier(const AName: string): Boolean;
+var
+  I: Integer;
+begin
+  if AName = '' then
+    Exit(False);
+  if not (AName[1] in ['A'..'Z', 'a'..'z', '_']) then
+    Exit(False);
+  for I := 2 to Length(AName) do
+    if not (AName[I] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) then
+      Exit(False);
+  Result := True;
 end;
 
 function dColumnTypeSql(PI: PPropInfo): string;

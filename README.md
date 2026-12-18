@@ -270,11 +270,18 @@ WHERE m.person_id = :person_id ORDER BY t.id
 
 the target joins on its `id` column, and the value of the entity's local key property
 (`id`) is bound to the mapping table's `ALocalColumn`. Every identifier of a
-BelongsToMany declaration is explicit — none is derived: `AMappingTable`, `AForeignKey`
-and `ALocalColumn` travel the SQL unquoted and must be plain identifiers (letters,
-digits and underscores, no digit first), `ALocalKey` and `ATargetTableName` must be
-named; anything else raises `EdOpf` with the offending name. Both statement shapes are
-pinned with golden strings by `TTestRelationSelectBuilder`
+BelongsToMany declaration is explicit — none is derived — and all of it is vetted at
+the declaration: `AMappingTable`, `AForeignKey`, `ALocalColumn`, `ALocalKey` and
+`ATargetTableName` travel the SQL unquoted and must be plain identifiers (letters,
+digits and underscores, no digit first), and `ALocalColumn` must differ from
+`AForeignKey` — the link table carries the owner key and the target key as two
+distinct columns; anything else raises `EdOpf` with the offending name. The other
+relation types vet what their own loads interpolate the same way: `AForeignKey` and
+`ALocalKey` must be plain identifiers on `HasOne`/`HasMany`/`BelongsTo` too (an empty
+one refuses at the declaration instead of breaking at the first load), a declared
+`ATargetTableName` travels the `FROM` unquoted and must be plain as well — an empty
+one keeps resolving through the table registry, as it always has. Both statement
+shapes are pinned with golden strings by `TTestRelationSelectBuilder`
 (`tests/test_dopfrelations.pas`).
 
 Every relation loads on demand only: an entity loads with none of its relations, and
@@ -962,7 +969,12 @@ or non-integer key falls to a
 `PRIMARY KEY (a, b)` table constraint and gets no generated key (composite keys
 are assigned by hand), and the columns of that constraint are `NOT NULL` whatever
 their kind — a nullable wrapper used as a key included, since SQLite lets a NULL
-pass a non-INTEGER `PRIMARY KEY` column. The filters never drop a primary key
+pass a non-INTEGER `PRIMARY KEY` column. The render keeps that contract on its own:
+`RenderColumns` forces the `NOT NULL` of the key members whatever the def says (a
+hand-built def that forgot the flag produces the documented shape all the same), and
+the members of the constraint are trimmed and must be named — `a,,b` is refused with
+`Primary key column list must not carry an empty name.` instead of rendering a
+broken constraint. The filters never drop a primary key
 column — the constraint or the rowid alias would name a missing column — and a
 key naming no published property is rejected with its name before the columns
 are rendered.
@@ -1029,6 +1041,12 @@ The relation declarations the loaders read build the schema's referential part t
   as `TEXT`, an unmapped one is refused by name), `PRIMARY KEY (a, b)` over both, and
   two `FOREIGN KEY`s with `ON DELETE CASCADE` — a link row has no life of its own.
   There is no `ON UPDATE` clause and no generated key: the pair is assigned by hand.
+  The owner table the first foreign key references: pass the name the entity's own
+  `CREATE TABLE` carries as the third argument (`LinkTableDef(OwnerClass, 'Tags',
+  'persons')`) — an empty name resolves through the class-to-table registry
+  (`RegisterEntityTable`), like every relation load does; a schema built under
+  neither the registry's name nor the class-name fallback must pass the name, or the
+  foreign key points at the fallback and the enforced key fails on the first row.
 
 The entity def itself carries no foreign keys — the class' own ones merge in by
 assignment, and the renders compose. From `tests/test_ddl.pas`:
@@ -1079,8 +1097,9 @@ resolvers of the section above. From `demos/ddl_diff`:
   TPersonDdl.MakeTableDef(ptbl, Defs[0]);
   Defs[0].ForeignKeys := TdMetadataRegistry.EntityForeignKeys(TPerson);
   TTagDdl.MakeTableDef(ttbl, Defs[1]);
-  // the mapping table of the BelongsToMany relation
-  Defs[2] := TdMetadataRegistry.LinkTableDef(TPerson, 'Tags');
+  // the mapping table of the BelongsToMany relation - the owner table
+  // named explicitly, the same name the def above carries
+  Defs[2] := TdMetadataRegistry.LinkTableDef(TPerson, 'Tags', ptbl.Name);
   Plan := mig.PlanSchema(Defs);
   for I := 0 to Pred(Plan.Count) do
     WriteLn('  ', Plan[I]);
@@ -1132,8 +1151,10 @@ name), the columns fixed (`version INTEGER PRIMARY KEY, name TEXT NOT NULL` on
 SQLite and PostgreSQL, `version INT PRIMARY KEY` on MySQL — the versions are
 inserted explicitly, no generated key) — and applies what the table does not
 list yet. The table's presence is looked up per dialect too: `sqlite_master` at
-home, `information_schema.tables` on the servers, MySQL bound to the current
-database (`tests/test_migrator.pas` pins the SQL and DDL of all three, and
+home, `information_schema.tables` on the servers — bound to the database in force
+(`current_schema()` on PostgreSQL, `DATABASE()` on MySQL) and to real tables, so
+another schema's same-named table or a view answers nothing
+(`tests/test_migrator.pas` pins the SQL and DDL of all three, and
 `MigrateUp` over a PostgreSQL broker double). From `demos/ddl`:
 
 ```pascal
@@ -1270,9 +1291,12 @@ criteria-pagination refusal.
   statements — the select of `Get`/`Find`/`List`, insert, update, delete — and the
   criteria renderer quote every field name with `FieldQuote` (empty by default); set
   `Opf.FieldQuote := '"'` (or `` ` `` for MySQL), changing it rebuilds the cached
-  statements of the OPF. Table names are never quoted, and the relation loaders —
-  lazy, batch and eager — build their SQL without `FieldQuote`: a reserved word in a
-  relation's table or key column is not helped by it.
+  statements of the OPF. Table names are never quoted — so a plain-looking reserved
+  word passes the identifier check and still breaks the statement: a table named
+  `order` is refused by nothing, the `CREATE TABLE` (and every `SELECT` after it)
+  fails at the server. Pick another name. The relation loaders — lazy, batch and
+  eager — build their SQL without `FieldQuote`: a reserved word in a relation's
+  table or key column is not helped by it either.
 - **A write raises `EdQuery` about a missing transaction.** Strict transactions is the
   default since 4.0 — open an explicit one with `StartTransaction` or
   `RunInTransaction` (see Transactions).

@@ -107,8 +107,10 @@ begin
     TPersonDdl.MakeTableDef(ptbl, Defs[0]);
     Defs[0].ForeignKeys := TdMetadataRegistry.EntityForeignKeys(TPerson);
     TTagDdl.MakeTableDef(ttbl, Defs[1]);
-    // the mapping table of the BelongsToMany relation
-    Defs[2] := TdMetadataRegistry.LinkTableDef(TPerson, 'Tags');
+    // the mapping table of the BelongsToMany relation - the owner table
+    // named explicitly, the same name the def above carries, so the
+    // link's foreign key points where the schema really has the person
+    Defs[2] := TdMetadataRegistry.LinkTableDef(TPerson, 'Tags', ptbl.Name);
     Plan := mig.PlanSchema(Defs);
     for I := 0 to Pred(Plan.Count) do
       WriteLn('  ', Plan[I]);

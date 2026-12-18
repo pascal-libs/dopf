@@ -868,22 +868,17 @@ var
   I: Integer;
   FK: TdForeignKeyDef;
 
-  // the identifiers reach the statement unquoted: the rule of the
-  // criteria field names, the one the entity path has always applied to
-  // the table name
+  // the identifiers reach the statement unquoted: the one
+  // plain-identifier rule of the library (dIsPlainIdentifier), the rule
+  // the entity path has always applied to the table name - this render
+  // raises EdSqlBuilder over it
   procedure CheckPlainName(const AName, AWhat: string);
-  var
-    J: Integer;
   begin
     if Trim(AName) = '' then
       raise EdSqlBuilder.Create(AWhat + ' must not be empty.');
-    if not (AName[1] in ['A'..'Z', 'a'..'z', '_']) then
+    if not dUtils.dIsPlainIdentifier(AName) then
       raise EdSqlBuilder.CreateFmt('%s must be a plain identifier: "%s".',
         [AWhat, AName]);
-    for J := 2 to Length(AName) do
-      if not (AName[J] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) then
-        raise EdSqlBuilder.CreateFmt('%s must be a plain identifier: "%s".',
-          [AWhat, AName]);
   end;
 
   // quotes a comma-separated column list
@@ -1115,25 +1110,23 @@ begin
 end;
 
 class procedure TdRelationSelectBuilder.CheckPlainIdentifier(const AName, AWhat: string);
-var
-  I: Integer;
 begin
+  // the one plain-identifier rule of the library (dIsPlainIdentifier);
+  // this layer raises EdSqlBuilder over it, the declaration layer its
+  // EdOpf - the rule cannot drift apart, the messages stay per layer
   if Trim(AName) = '' then
     raise EdSqlBuilder.Create(AWhat + ' must not be empty.');
-  if not (AName[1] in ['A'..'Z', 'a'..'z', '_']) then
+  if not dUtils.dIsPlainIdentifier(AName) then
     raise EdSqlBuilder.CreateFmt('%s "%s" must be a plain identifier.', [AWhat, AName]);
-  for I := 2 to Length(AName) do
-    if not (AName[I] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) then
-      raise EdSqlBuilder.CreateFmt('%s "%s" must be a plain identifier.', [AWhat, AName]);
 end;
 
 class function TdRelationSelectBuilder.BuildSelect(const ATargetTable, AKeyColumn: string;
   const AOrderById: Boolean): string;
 begin
-  if Trim(ATargetTable) = '' then
-    raise EdSqlBuilder.Create('Table name must not be empty.');
-  if Trim(AKeyColumn) = '' then
-    raise EdSqlBuilder.Create('Key column must not be empty.');
+  // both reach the SELECT unquoted - the plain-identifier rule for the
+  // table and the key column alike, an empty name refusing as before
+  CheckPlainIdentifier(ATargetTable, 'Table name');
+  CheckPlainIdentifier(AKeyColumn, 'Key column');
   Result := 'SELECT * FROM ' + ATargetTable + ' WHERE ' + AKeyColumn + ' = :' + AKeyColumn;
   if AOrderById then
     Result := Result + ' ORDER BY id';
@@ -1142,15 +1135,14 @@ end;
 class function TdRelationSelectBuilder.BuildJoinSelect(const ATargetTable, AMappingTable, AForeignKey,
   ALocalColumn: string): string;
 begin
-  if Trim(ATargetTable) = '' then
-    raise EdSqlBuilder.Create('Table name must not be empty.');
-  if Trim(AMappingTable) = '' then
-    raise EdSqlBuilder.Create('Mapping table must not be empty.');
-  if Trim(AForeignKey) = '' then
-    raise EdSqlBuilder.Create('Foreign key must not be empty.');
-  // The mapping table's local column is named by the relation declaration
-  // (TdRelationInfo.LocalColumn) and reaches the SQL unquoted; the bound
-  // parameter carries its name, like SelectParamName does
+  // every one of the four reaches the SELECT unquoted: all travel the
+  // plain-identifier rule (an empty name refuses the same way it always
+  // has). The mapping table's local column is named by the relation
+  // declaration (TdRelationInfo.LocalColumn) and the bound parameter
+  // carries its name, like SelectParamName does
+  CheckPlainIdentifier(ATargetTable, 'Table name');
+  CheckPlainIdentifier(AMappingTable, 'Mapping table');
+  CheckPlainIdentifier(AForeignKey, 'Foreign key');
   CheckPlainIdentifier(ALocalColumn, 'Local column');
   Result := 'SELECT t.* FROM ' + ATargetTable + ' t INNER JOIN ' + AMappingTable + ' m ' +
     'ON t.id = m.' + AForeignKey + ' WHERE m.' + ALocalColumn +
@@ -1168,10 +1160,10 @@ class function TdRelationSelectBuilder.BuildSelectIn(const ATargetTable, AKeyCol
 var
   I: Integer;
 begin
-  if Trim(ATargetTable) = '' then
-    raise EdSqlBuilder.Create('Table name must not be empty.');
-  if Trim(AKeyColumn) = '' then
-    raise EdSqlBuilder.Create('Key column must not be empty.');
+  // both reach the SELECT unquoted - the plain-identifier rule for the
+  // table and the key column alike, an empty name refusing as before
+  CheckPlainIdentifier(ATargetTable, 'Table name');
+  CheckPlainIdentifier(AKeyColumn, 'Key column');
   if AParamCount < 1 then
     raise EdSqlBuilder.Create('Param count must be positive.');
   Result := 'SELECT * FROM ' + ATargetTable + ' WHERE ' + AKeyColumn + ' IN (:' +
@@ -1188,19 +1180,18 @@ class function TdRelationSelectBuilder.BuildJoinSelectIn(const ATargetTable, AMa
 var
   I: Integer;
 begin
-  if Trim(ATargetTable) = '' then
-    raise EdSqlBuilder.Create('Table name must not be empty.');
-  if Trim(AMappingTable) = '' then
-    raise EdSqlBuilder.Create('Mapping table must not be empty.');
-  if Trim(AForeignKey) = '' then
-    raise EdSqlBuilder.Create('Foreign key must not be empty.');
   if AParamCount < 1 then
     raise EdSqlBuilder.Create('Param count must be positive.');
-  // Same mapping-table column as BuildJoinSelect, named by the relation
-  // declaration. That column is carried through the result as the
+  // every one of the four reaches the SELECT unquoted: all travel the
+  // plain-identifier rule (an empty name refuses the same way it always
+  // has). Same mapping-table column as BuildJoinSelect, named by the
+  // relation declaration. That column is carried through the result as the
   // FIRST field under the dBatchOwnerKeyField name, so the batch loader can
   // group rows by owner with a plain FindField even when the target table
   // has a column of the same name (t.* cannot shadow an earlier column).
+  CheckPlainIdentifier(ATargetTable, 'Table name');
+  CheckPlainIdentifier(AMappingTable, 'Mapping table');
+  CheckPlainIdentifier(AForeignKey, 'Foreign key');
   CheckPlainIdentifier(ALocalColumn, 'Local column');
   Result := 'SELECT m.' + ALocalColumn + ' AS ' + dBatchOwnerKeyField +
     ', t.* FROM ' + ATargetTable + ' t INNER JOIN ' + AMappingTable + ' m ' +
