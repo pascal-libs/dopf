@@ -66,8 +66,12 @@ type
     property WatchedFields: TStrings read FWatchedFields;
   end;
 
-  { TdSqlBuilder }
-
+  { TdSqlBuilder - the abstract root of the statement builders. The
+    Boolean of Build has no meaning of its own: every builder names it
+    and decides (AIgnoreWildcard, AIgnorePrimaryKeys, AIgnoreProperties,
+    AIfNotExists of the CREATE TABLE builder), and a call through this
+    base type takes the base default, True. The builders are used
+    through their own types, where each flag is what its builder says }
   TdSqlBuilder = class(TdComponent)
   public
     procedure Build(out ASql: string;
@@ -123,6 +127,63 @@ type
       const AIgnoreProperties: Boolean; AFieldQuote: String = ''): Boolean; virtual;
     procedure Build(out ASql: string;
       const AIgnoreProperties: Boolean = True; AFieldQuote: String = ''); override;
+  end;
+
+  { TdGCreateTableBuilder }
+
+  { CREATE TABLE from the table metadata. The columns are the published
+    properties the mapping writes and reads - the IgnoredFields/
+    WatchedFields filter of the INSERT builder, but the primary keys stay
+    in: a DDL without them is meaningless (a constraint or rowid alias
+    would name a missing column), and a key naming no published property
+    is rejected by name before the columns are rendered. A key the
+    filter excludes is admitted only as the rowid alias (SQLite assigns
+    that one, the INSERT path leaves it out on purpose): a composite or
+    non-integer key the INSERT path would leave without a value is
+    rejected by name as well. The column types are the ones
+    dUtils maps the values through (dColumnTypeSql); ordinary properties
+    are NOT NULL - in 4.0 only the nullable wrappers carry NULL -, the
+    wrappers are nullable. A single integer primary key becomes the
+    rowid alias (<column> INTEGER PRIMARY KEY), the only column shape
+    the generated-key read-back of Add works over (and the only one
+    without NOT NULL: a NULL insert lets SQLite assign the rowid); a
+    composite or non-integer key gets a PRIMARY KEY (a, b) table
+    constraint and no generated key - composite keys are assigned by
+    hand - and its columns are NOT NULL whatever their kind, a nullable
+    wrapper of a key included. The table name is never quoted, like in
+    every statement of the library (see the FAQ), so a table the builder
+    creates is a table the statements address - and the name must be a
+    plain identifier (the rule of the criteria field names: a letter or
+    an underscore first, then letters, digits and underscores): a space,
+    a quote or a semicolon would end the name and start something else,
+    and is refused by name on both paths, Sql and Build. AFieldQuote
+    quotes the column names as with the other builders }
+
+  generic TdGCreateTableBuilder<T> = class(specialize TdGSqlBuilder<T>)
+  private
+    // The name check of both paths - the class function Sql has no
+    // instance to run the family's CheckTableName on - and stricter
+    // than the family's: the name reaches the statement unquoted
+    class procedure CheckName(ATable: T);
+    // The columns, the name check and the rendering of one statement:
+    // the single path of Sql and Build. False when there is nothing to
+    // build (ATable nil, or without a property list)
+    class function Statement(ATable: T; out ASql: string;
+      const AIfNotExists: Boolean; const AFieldQuote: String): Boolean;
+  public
+    class function MakeColumns(ATable: T; out AColumns: string;
+      const AFieldQuote: String = ''): Boolean; virtual;
+    // '' when ATable is nil or carries no property list - and Build
+    // answers the same: there is nothing to build (ExecuteDdl refuses
+    // the blank statement)
+    class function Sql(ATable: T;
+      const AFieldQuote: String = ''): string;
+    // AIfNotExists renders CREATE TABLE IF NOT EXISTS: the flag of the
+    // family's virtual Build carries a meaning here too, and False is
+    // its default on this type (the base default, True, is what a call
+    // through TdSqlBuilder passes)
+    procedure Build(out ASql: string; const AIfNotExists: Boolean = False;
+      AFieldQuote: String = ''); override;
   end;
 
   { Typed criteria }
@@ -625,6 +686,183 @@ begin
     CheckTableName;
     ASQL := 'DELETE FROM ' + FTable.Name + ' WHERE ' + PS;
   end;
+end;
+
+{ TdGCreateTableBuilder }
+
+class function TdGCreateTableBuilder.MakeColumns(ATable: T;
+  out AColumns: string; const AFieldQuote: String): Boolean;
+var
+  N, ColType, Q, Constraint: string;
+  I, J: Integer;
+  IsKey, Found: Boolean;
+  // the single primary key was inlined as the rowid alias: a key the
+  // builder did not inline needs its table constraint after the columns
+  KeyInlined: Boolean;
+
+  // The filter of the INSERT builder: True for a property it leaves out
+  // - ignored, or missing from a non-empty allowlist
+  function ExcludedByFilter(AIndex: Integer): Boolean;
+  var
+    PN: string;
+  begin
+    PN := ATable.PropList^[AIndex]^.Name;
+    Result := (ATable.IgnoredFields.IndexOf(PN) > -1) or
+      ((ATable.WatchedFields.Count <> 0) and
+       (ATable.WatchedFields.IndexOf(PN) = -1));
+  end;
+
+  // The one column shape that inlines as the rowid alias: a plain
+  // integer single key - the column shape the generated-key read-back
+  // of Add reads (a nullable wrapper carries its kind as tkClass and
+  // never inlines)
+  function InlinesRowidAlias(AIndex: Integer): Boolean;
+  begin
+    Result := (ATable.PrimaryKeys.Count = 1) and
+      (ATable.PrimaryKeys.IndexOf(ATable.PropList^[AIndex]^.Name) = 0) and
+      (ATable.PropList^[AIndex]^.PropType^.Kind in
+        [tkInteger, tkInt64, tkQWord]);
+  end;
+
+begin
+  AColumns := '';
+  KeyInlined := False;
+  Result := (ATable <> nil) and Assigned(ATable.PropList);
+  if not Result then
+    Exit;
+  // the keys stay in whatever the filters do (the constraint or the
+  // rowid alias would name a missing column otherwise) - that promise
+  // rests on every key naming a published property: one naming nothing
+  // still reaches the table constraint and is rejected here, by name.
+  // And a key the filters exclude is admitted only as the rowid alias:
+  // SQLite assigns that one itself and the INSERT path leaves it out on
+  // purpose, while a composite or non-integer key column would stay
+  // NOT NULL without a value - Add could not insert a single row
+  for I := 0 to Pred(ATable.PrimaryKeys.Count) do
+  begin
+    Found := False;
+    for J := 0 to Pred(ATable.PropCount) do
+      if SameText(ATable.PropList^[J]^.Name, ATable.PrimaryKeys[I]) then
+      begin
+        Found := True;
+        Break;
+      end;
+    if not Found then
+      raise EdSqlBuilder.CreateFmt(
+        'Primary key column "%s" has no matching published property.',
+        [ATable.PrimaryKeys[I]]);
+    if ExcludedByFilter(J) and not InlinesRowidAlias(J) then
+      raise EdSqlBuilder.CreateFmt(
+        'Primary key column "%s" is excluded by IgnoredFields/' +
+        'WatchedFields: only the rowid alias (a single integer key) may ' +
+        'be excluded, the INSERT path leaves every other key column ' +
+        'without a value.',
+        [ATable.PrimaryKeys[I]]);
+  end;
+  for I := 0 to Pred(ATable.PropCount) do
+  begin
+    N := ATable.PropList^[I]^.Name;
+    IsKey := ATable.PrimaryKeys.IndexOf(N) > -1;
+    // the filter of the INSERT builder; the keys stay in - the
+    // constraint or the rowid alias would name a missing column
+    if not IsKey and ExcludedByFilter(I) then
+      Continue;
+    // an unmapped property is a rejection, not a skip: the INSERT of
+    // this table lists the column and would fail on the unbound
+    // parameter - the DDL says so before the first row is written
+    ColType := dUtils.dColumnTypeSql(ATable.PropList^[I]);
+    if ColType = '' then
+      raise EdSqlBuilder.CreateFmt(
+        'Property "%s" has no column type mapping.', [N]);
+    Q := AFieldQuote + LowerCase(N) + AFieldQuote;
+    if AColumns <> '' then
+      AColumns += ', ';
+    // only a plain integer single key becomes the rowid alias - the
+    // column shape the generated-key read-back of Add reads (a nullable
+    // wrapper carries its kind as tkClass and never inlines)
+    if InlinesRowidAlias(I) then
+    begin
+      AColumns += Q + ' ' + ColType + ' PRIMARY KEY';
+      KeyInlined := True;
+    end
+    // a key of the table constraint is NOT NULL whatever its kind: the
+    // constraint implies nothing in SQLite (a NULL passes a non-INTEGER
+    // PRIMARY KEY column), so a nullable wrapper as a key gets it too
+    else if IsKey or not dUtils.IsNullableProp(ATable.PropList^[I]) then
+      AColumns += Q + ' ' + ColType + ' NOT NULL'
+    else
+      AColumns += Q + ' ' + ColType;
+  end;
+  // AParams is built in lockstep with AFields in the family: one check
+  // covers both. Here the columns are the whole statement body
+  if AColumns = '' then
+    raise EdSqlBuilder.Create('Column list must not be empty.');
+  if (ATable.PrimaryKeys.Count > 0) and not KeyInlined then
+  begin
+    // composite or non-integer key: the table constraint. SQLite does
+    // not imply NOT NULL on it (the rowid alias does not either), so
+    // the key columns carry their own NOT NULL from the loop above
+    Constraint := '';
+    for I := 0 to Pred(ATable.PrimaryKeys.Count) do
+    begin
+      if Constraint <> '' then
+        Constraint += ', ';
+      Constraint += AFieldQuote + LowerCase(ATable.PrimaryKeys[I]) +
+        AFieldQuote;
+    end;
+    AColumns += ', PRIMARY KEY (' + Constraint + ')';
+  end;
+end;
+
+class procedure TdGCreateTableBuilder.CheckName(ATable: T);
+var
+  N: string;
+  I: Integer;
+begin
+  if Trim(ATable.Name) = '' then
+    raise EdSqlBuilder.Create('Table name must not be empty.');
+  // a plain identifier only, the rule of the criteria field names: the
+  // name reaches the statement unquoted, so a space, a quote or a
+  // semicolon would end the name and start something else - the table
+  // the builder creates must be a table the statements address
+  N := ATable.Name;
+  if not (N[1] in ['A'..'Z', 'a'..'z', '_']) then
+    raise EdSqlBuilder.CreateFmt(
+      'Table name must be a plain identifier: "%s".', [N]);
+  for I := 2 to Length(N) do
+    if not (N[I] in ['A'..'Z', 'a'..'z', '0'..'9', '_']) then
+      raise EdSqlBuilder.CreateFmt(
+        'Table name must be a plain identifier: "%s".', [N]);
+end;
+
+class function TdGCreateTableBuilder.Statement(ATable: T; out ASql: string;
+  const AIfNotExists: Boolean; const AFieldQuote: String): Boolean;
+var
+  CS: string;
+begin
+  Result := MakeColumns(ATable, CS, AFieldQuote);
+  if not Result then
+    Exit;
+  CheckName(ATable);
+  if AIfNotExists then
+    ASql := 'CREATE TABLE IF NOT EXISTS ' + ATable.Name + ' (' + CS + ')'
+  else
+    ASql := 'CREATE TABLE ' + ATable.Name + ' (' + CS + ')';
+end;
+
+class function TdGCreateTableBuilder.Sql(ATable: T;
+  const AFieldQuote: String): string;
+begin
+  if not Statement(ATable, Result, False, AFieldQuote) then
+    Result := '';
+end;
+
+procedure TdGCreateTableBuilder.Build(out ASql: string;
+  const AIfNotExists: Boolean; AFieldQuote: String);
+begin
+  // with nothing to build ASql stays what an out parameter starts as:
+  // empty, the same answer Sql gives for a nil table
+  Statement(FTable, ASql, AIfNotExists, AFieldQuote);
 end;
 
 { TdRelationSelectBuilder }

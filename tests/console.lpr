@@ -8,7 +8,7 @@ uses
   test_transactions, test_dOpfRelations, test_dOpfTableRegistry,
   test_dOpfRelations_Extended, test_dOpfRelations_save, test_lastinsertid,
   test_readpath, test_batchload, test_eagerload, test_criteria, test_session,
-  test_nullable, test_session_uow, test_readme
+  test_nullable, test_session_uow, test_readme, test_ddl, test_migrator
   ;
 type
 

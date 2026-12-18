@@ -901,6 +901,168 @@ con.StrictTransactions := False;
 to restore the historical behavior: writes run inside the implicit
 transaction whether you opened one or not.
 
+## DDL and migrations
+
+The same metadata the statements are built from can build the schema:
+`TdGCreateTableBuilder` renders the `CREATE TABLE` of a table, `TdSQLdbMigrator`
+runs versioned migrations and single DDL statements over the connection's usual
+query path. SQLite only — every other connector type is refused with a named
+error. The section is exercised by `tests/test_ddl.pas`,
+`tests/test_migrator.pas` and the `demos/ddl` demo.
+
+### CREATE TABLE from the entity
+
+The builder reads the table object the OPF uses: the columns are the published
+properties the INSERT path writes and reads — the same `IgnoredFields` /
+`WatchedFields` filter, but the primary keys stay in, a DDL without them is
+meaningless. The column types are the ones the value mapping carries
+(`dColumnTypeSql`):
+
+| Property | Column |
+|---|---|
+| `Integer`, `Int64`, `QWord`, `Boolean` | `INTEGER` |
+| `Double`, `Single`, `Currency` | `REAL` |
+| `TDateTime` / `TDate` / `TTime` | `timestamp` / `date` / `time` |
+| `string`, `Char` | `TEXT` |
+| enumerations, sets | `TEXT` (identifier lists, as the mapping writes them) |
+| `TdNullableInt` … `TdNullableTime` | the wrapped value's type, nullable |
+
+Ordinary properties are `NOT NULL` — since 4.0 only the nullable wrappers carry
+NULL —, the wrappers are nullable. A single integer primary key becomes the rowid
+alias (`id INTEGER PRIMARY KEY`), the only column shape the generated-key
+read-back of `Add` works over; a composite or non-integer key falls to a
+`PRIMARY KEY (a, b)` table constraint and gets no generated key (composite keys
+are assigned by hand), and the columns of that constraint are `NOT NULL` whatever
+their kind — a nullable wrapper used as a key included, since SQLite lets a NULL
+pass a non-INTEGER `PRIMARY KEY` column. The filters never drop a primary key
+column — the constraint or the rowid alias would name a missing column — and a
+key naming no published property is rejected with its name before the columns
+are rendered.
+
+A key the filters exclude is admitted only as the rowid alias: SQLite assigns
+that one itself, and the INSERT path leaves it out on purpose — that is the
+generated-key case. A composite or non-integer key that `IgnoredFields` names,
+or that a non-empty `WatchedFields` does not, is rejected with its name
+(`Primary key column "..." is excluded by IgnoredFields/WatchedFields`): the
+INSERT path would leave the column `NOT NULL` without a value, and `Add` could
+not insert a row into the table the builder made. A property the mapping does
+not carry is rejected with its name instead of failing later on the unbound
+parameter.
+
+`AFieldQuote` quotes the column names like in every builder. The table name is
+never quoted (see the FAQ), so a table the builder creates is a table the
+statements address — and the name must be a plain identifier, the rule of the
+criteria field names: a letter or an underscore first, then letters, digits
+and underscores. A space, a quote or a semicolon would end the name and start
+something else, so any other name is refused by name (`Table name must be a
+plain identifier: "..."`), by `Sql` and `Build` through one and the same
+check. For a nil table both answer an empty string — there is nothing to
+build, and `ExecuteDdl` refuses the blank statement.
+
+The date/time types decide how the SQLite connection reads the fields back: the
+family goes through the declared `date`/`time`/`timestamp` columns, because
+`AsDateTime` on a `REAL` column is refused; the driver binds the family with
+seconds precision, so sub-second parts do not survive the round trip (the tests
+pin that granularity).
+
+Usage, from `demos/ddl` (the demo compiles these lines):
+
+```pascal
+type
+  TPersonTable = specialize TdGTable<TPerson>;
+  TPersonDdl = specialize TdGCreateTableBuilder<TPersonTable>;
+  Topf = specialize TdGSQLdbEntityOpf<TPerson>;
+...
+  tbl := TPersonTable.Create;
+  tbl.Name := 'person';
+  mig.ExecuteDdl(TPersonDdl.Sql(tbl));
+```
+
+`Build`, the instance method of the family, renders the `CREATE TABLE IF NOT
+EXISTS` form through its Boolean argument, off by default on this type. The
+flag has no meaning of its own in the family — every builder names it — and
+the abstract `TdSqlBuilder.Build` defaults it to True: a call through the
+base type renders the `IF NOT EXISTS` form, which is why the builders are
+used through their own types.
+
+### Versioned migrations
+
+`TdSQLdbMigrator` (or the generic `TdGMigrator` over any broker pair) keeps a
+version table — `schema_version` by default, the name configurable through
+`VersionTableName` (a plain identifier: letters, digits and underscores, no
+digit first, folded to lower case; anything else, an empty name included, is
+refused with `EdMigrator`; the migrator quotes the name in its own SQL, so a
+reserved word is a valid name), the columns fixed (`version INTEGER PRIMARY
+KEY, name TEXT NOT NULL`) — and applies what the table does not list yet. From
+`demos/ddl`:
+
+```pascal
+  mig := TdSQLdbMigrator.Create(con);
+  up1 := TStringList.Create;
+  up1.Add('create table setting (id integer primary key, ' +
+    'code text not null, value text not null)');
+  down1 := TStringList.Create;
+  down1.Add('drop table setting');
+  mig.RegisterMigration(1, 'create setting', up1, down1);
+  mig.MigrateUp;
+```
+
+- The operator lists are copied at registration and stay the migrator's own:
+  nothing hands the copies out, so the caller may change or free its objects
+  afterwards. Blank lines in them are readability, not operators: they are
+  never sent to the database. An up list without an operator is a marker
+  migration — it records its version and runs nothing. A down list without an
+  operator cannot undo anything, and `MigrateDown` refuses it like a missing
+  one.
+- `MigrateUp` applies the pending migrations ascending by number — the
+  registration order does not matter, gaps between the numbers are allowed, a
+  second registration of one number is refused. Numbers start at 1: 0 is the
+  base version, the one without migrations, and `RegisterMigration` refuses a
+  number below 1. The order is by number, not by time: a number registered
+  below an already applied one (2 after {1, 3}) runs at the next `MigrateUp`.
+  Applied versions no registered migration answers for are left alone —
+  `MigrateDown` is the one that refuses them.
+- Every migration runs in its own transaction: the operators, then the version
+  row, one COMMIT. A failing migration rolls back alone — a table an earlier
+  operator of the same migration created goes with it — and raises
+  `Migration <n> "<name>" failed: <reason>`; the younger ones stay applied,
+  and after a fix `MigrateUp` applies the corrected migration and the rest.
+- `MigrateDown(AToVersion)` undoes the applied migrations above `AToVersion`,
+  descending, through their down operators and transactions. The whole range is
+  vetted before the first down operator runs: a migration without down
+  operators (`Migration <n> "<name>" has no down operators to undo it.`) or an
+  applied version nothing is registered for (`Applied migration <n> is not
+  registered.`) refuses with its number and name, and nothing is undone — the
+  descent never stops halfway. A negative target is refused, 0 being the base.
+  A target at or above the newest applied version undoes nothing, and so does
+  a database without the version table — it is left as it is, no table is
+  created for a no-op.
+- The errors keep their types: a failing migration raises `EdMigrator` with
+  its number and name, a failing `ExecuteDdl` passes the driver's exception
+  through as it is. A rollback that fails itself never hides the original
+  error: the reason leads, and the rollback failure is reported alongside it.
+- `MigrateUp` over an up-to-date schema executes no statement at all: the
+  version look is a SELECT (the counting test in `tests/test_migrator.pas`
+  runs the second call against the statement counter).
+- The transaction rules of the connection apply unchanged: a call inside an
+  explicit transaction is refused — every migration must own its transaction,
+  a rollback could not keep to the failed one alone —, an implicit transaction
+  a read left open is adopted and committed with the migration's work.
+- `ExecuteDdl(ASql)` runs one statement under the same discipline; that is the
+  path the `CREATE TABLE` above takes. A blank statement is refused before the
+  database is touched.
+
+### What this is not
+
+- SQLite only — no PG/MySQL dialects.
+- No schema diff: changing a table means writing the `ALTER TABLE` (or
+  drop-and-create) into a migration by hand — `CREATE TABLE` does not compare
+  an existing schema.
+- Foreign keys and the mapping tables of the relations are not generated.
+- Concurrent migrations of several processes are not supported.
+- The migration operators carry no parameters, and the version names travel
+  through the driver as raw strings — keep them ASCII.
+
 ## Custom brokers
 
 dOPF reaches the database through two broker objects, so any layer that can drive a

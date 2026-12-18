@@ -21,8 +21,8 @@
     </CompilerOptions>
     <Description Value="Object Persistence Framework"/>
     <License Value="See the file LICENSE, included in this distribution, for details about the copyright."/>
-    <Version Major="4" Release="1"/>
-    <Files Count="10">
+    <Version Major="4" Release="9" Build="1"/>
+    <Files Count="11">
       <Item1>
         <Filename Value="..\core\dclasses.pas"/>
         <UnitName Value="dClasses"/>
@@ -63,6 +63,10 @@
         <Filename Value="..\core\dnullable.pas"/>
         <UnitName Value="dNullable"/>
       </Item10>
+      <Item11>
+        <Filename Value="..\core\dopfmigrator.pas"/>
+        <UnitName Value="dOpfMigrator"/>
+      </Item11>
     </Files>
     <CompatibilityMode Value="True"/>
     <RequiredPkgs Count="1">
