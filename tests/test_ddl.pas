@@ -129,7 +129,9 @@ type
     procedure TestWatchedFieldsAllowlist;
     procedure TestIgnoredKeyRetained;
     procedure TestWatchedFieldsWithoutKeyRetainsKey;
-    procedure TestCompositeKeyMembersStay;
+    procedure TestFilteredCompositeKeyRejected;
+    procedure TestFilteredNonIntegerKeyRejected;
+    procedure TestNullableKeyColumnNotNull;
     procedure TestUnknownKeyRejected;
     procedure TestUnsupportedPropertyRejected;
     procedure TestReservedWordQuoted;
@@ -269,9 +271,10 @@ var
   table: TSinkTable;
   Sql: string;
 begin
-  // The keys stay in whatever the filters do: the rowid alias would
-  // name a missing column otherwise, and the generated key of Add
-  // would have nothing to read back
+  // The rowid alias stays in whatever the filters do - and it is the
+  // one key the filters may exclude: SQLite assigns it, and the INSERT
+  // path leaves it out on purpose, that is the generated-key case. The
+  // generated key of Add would have nothing to read back otherwise
   table := TSinkTable.Create;
   try
     table.IgnoredFields.Add('Id');
@@ -302,24 +305,98 @@ begin
   end;
 end;
 
-procedure TTestDdl.TestCompositeKeyMembersStay;
+procedure TTestDdl.TestFilteredCompositeKeyRejected;
 var
   table: TMembershipTable;
+  Refusal: string;
 begin
-  // The constraint path of the same rule: both members stay in even
-  // though the allowlist names only one of them and the other is
-  // ignored - the constraint would name missing columns otherwise
+  // A key the filters exclude is admitted only as the rowid alias: a
+  // composite key has none, and the INSERT path would leave the
+  // excluded member NOT NULL without a value - Add could not insert a
+  // row. Rejected by name, whichever filter excludes the member
   table := TMembershipTable.Create;
+  Refusal :=
+    'Primary key column "TagId" is excluded by IgnoredFields/' +
+    'WatchedFields: only the rowid alias (a single integer key) may ' +
+    'be excluded, the INSERT path leaves every other key column ' +
+    'without a value.';
   try
     table.PrimaryKeys.Clear;
     table.PrimaryKeys.Add('PersonId');
     table.PrimaryKeys.Add('TagId');
+    // the allowlist keeps one member, the ignore list drops the other
     table.WatchedFields.Add('PersonId');
     table.IgnoredFields.Add('TagId');
+    try
+      TMembershipDdl.Sql(table);
+      Fail('Expected EdSqlBuilder for the ignored member');
+    except
+      on E: EdSqlBuilder do
+        AssertEquals(Refusal, E.Message);
+    end;
+    // nothing ignored: the member is missing from the allowlist
+    table.IgnoredFields.Clear;
+    try
+      TMembershipDdl.Sql(table);
+      Fail('Expected EdSqlBuilder for the member off the allowlist');
+    except
+      on E: EdSqlBuilder do
+        AssertEquals(Refusal, E.Message);
+    end;
+  finally
+    table.Free;
+  end;
+end;
+
+procedure TTestDdl.TestFilteredNonIntegerKeyRejected;
+var
+  table: TNaturalKeyTable;
+begin
+  // A single non-integer key is no rowid alias either: ignored, it
+  // would be a NOT NULL column the INSERT path never fills - rejected
+  // by name like a composite member
+  table := TNaturalKeyTable.Create;
+  try
+    table.PrimaryKeys.Clear;
+    table.PrimaryKeys.Add('Code');
+    table.IgnoredFields.Add('Code');
+    try
+      TNaturalKeyDdl.Sql(table);
+      Fail('Expected EdSqlBuilder');
+    except
+      on E: EdSqlBuilder do
+        AssertEquals(
+          'Primary key column "Code" is excluded by IgnoredFields/' +
+          'WatchedFields: only the rowid alias (a single integer key) may ' +
+          'be excluded, the INSERT path leaves every other key column ' +
+          'without a value.',
+          E.Message);
+    end;
+  finally
+    table.Free;
+  end;
+end;
+
+procedure TTestDdl.TestNullableKeyColumnNotNull;
+var
+  table: TSinkTable;
+  I: Integer;
+begin
+  // A nullable wrapper as a key never inlines as the rowid alias (its
+  // kind is tkClass): it takes the table constraint, and NOT NULL is
+  // forced on it there - SQLite lets a NULL pass a non-INTEGER PRIMARY
+  // KEY column, a key must not be NULL. Every other property is
+  // ignored, so the key column stands alone in the statement
+  table := TSinkTable.Create;
+  try
+    table.PrimaryKeys.Clear;
+    table.PrimaryKeys.Add('Qty');
+    for I := 0 to Pred(table.PropCount) do
+      if not SameText(table.PropList^[I]^.Name, 'Qty') then
+        table.IgnoredFields.Add(table.PropList^[I]^.Name);
     AssertEquals(
-      'CREATE TABLE membership (personid INTEGER NOT NULL, ' +
-      'tagid INTEGER NOT NULL, PRIMARY KEY (personid, tagid))',
-      TMembershipDdl.Sql(table));
+      'CREATE TABLE kitchen_sink (qty INTEGER NOT NULL, PRIMARY KEY (qty))',
+      TSinkDdl.Sql(table));
   finally
     table.Free;
   end;

@@ -132,8 +132,11 @@ type
     WatchedFields filter of the INSERT builder, but the primary keys stay
     in: a DDL without them is meaningless (a constraint or rowid alias
     would name a missing column), and a key naming no published property
-    is rejected by name before the columns are rendered. The column
-    types are the ones
+    is rejected by name before the columns are rendered. A key the
+    filter excludes is admitted only as the rowid alias (SQLite assigns
+    that one, the INSERT path leaves it out on purpose): a composite or
+    non-integer key the INSERT path would leave without a value is
+    rejected by name as well. The column types are the ones
     dUtils maps the values through (dColumnTypeSql); ordinary properties
     are NOT NULL - in 4.0 only the nullable wrappers carry NULL -, the
     wrappers are nullable. A single integer primary key becomes the
@@ -142,10 +145,11 @@ type
     without NOT NULL: a NULL insert lets SQLite assign the rowid); a
     composite or non-integer key gets a PRIMARY KEY (a, b) table
     constraint and no generated key - composite keys are assigned by
-    hand. The table name is never quoted, like in every statement of
-    the library (see the FAQ), so a table the builder creates is a
-    table the statements address; AFieldQuote quotes the column names
-    as with the other builders }
+    hand - and its columns are NOT NULL whatever their kind, a nullable
+    wrapper of a key included. The table name is never quoted, like in
+    every statement of the library (see the FAQ), so a table the builder
+    creates is a table the statements address; AFieldQuote quotes the
+    column names as with the other builders }
 
   generic TdGCreateTableBuilder<T> = class(specialize TdGSqlBuilder<T>)
   public
@@ -672,6 +676,31 @@ var
   // the single primary key was inlined as the rowid alias: a key the
   // builder did not inline needs its table constraint after the columns
   KeyInlined: Boolean;
+
+  // The filter of the INSERT builder: True for a property it leaves out
+  // - ignored, or missing from a non-empty allowlist
+  function ExcludedByFilter(AIndex: Integer): Boolean;
+  var
+    PN: string;
+  begin
+    PN := ATable.PropList^[AIndex]^.Name;
+    Result := (ATable.IgnoredFields.IndexOf(PN) > -1) or
+      ((ATable.WatchedFields.Count <> 0) and
+       (ATable.WatchedFields.IndexOf(PN) = -1));
+  end;
+
+  // The one column shape that inlines as the rowid alias: a plain
+  // integer single key - the column shape the generated-key read-back
+  // of Add reads (a nullable wrapper carries its kind as tkClass and
+  // never inlines)
+  function InlinesRowidAlias(AIndex: Integer): Boolean;
+  begin
+    Result := (ATable.PrimaryKeys.Count = 1) and
+      (ATable.PrimaryKeys.IndexOf(ATable.PropList^[AIndex]^.Name) = 0) and
+      (ATable.PropList^[AIndex]^.PropType^.Kind in
+        [tkInteger, tkInt64, tkQWord]);
+  end;
+
 begin
   AColumns := '';
   KeyInlined := False;
@@ -681,7 +710,11 @@ begin
   // the keys stay in whatever the filters do (the constraint or the
   // rowid alias would name a missing column otherwise) - that promise
   // rests on every key naming a published property: one naming nothing
-  // still reaches the table constraint and is rejected here, by name
+  // still reaches the table constraint and is rejected here, by name.
+  // And a key the filters exclude is admitted only as the rowid alias:
+  // SQLite assigns that one itself and the INSERT path leaves it out on
+  // purpose, while a composite or non-integer key column would stay
+  // NOT NULL without a value - Add could not insert a single row
   for I := 0 to Pred(ATable.PrimaryKeys.Count) do
   begin
     Found := False;
@@ -695,21 +728,22 @@ begin
       raise EdSqlBuilder.CreateFmt(
         'Primary key column "%s" has no matching published property.',
         [ATable.PrimaryKeys[I]]);
+    if ExcludedByFilter(J) and not InlinesRowidAlias(J) then
+      raise EdSqlBuilder.CreateFmt(
+        'Primary key column "%s" is excluded by IgnoredFields/' +
+        'WatchedFields: only the rowid alias (a single integer key) may ' +
+        'be excluded, the INSERT path leaves every other key column ' +
+        'without a value.',
+        [ATable.PrimaryKeys[I]]);
   end;
   for I := 0 to Pred(ATable.PropCount) do
   begin
     N := ATable.PropList^[I]^.Name;
     IsKey := ATable.PrimaryKeys.IndexOf(N) > -1;
-    if not IsKey then
-    begin
-      // the filter of the INSERT builder; the keys stay in - the
-      // constraint or the rowid alias would name a missing column
-      if (ATable.WatchedFields.Count <> 0) and
-        (ATable.WatchedFields.IndexOf(N) = -1) then
-        Continue;
-      if ATable.IgnoredFields.IndexOf(N) > -1 then
-        Continue;
-    end;
+    // the filter of the INSERT builder; the keys stay in - the
+    // constraint or the rowid alias would name a missing column
+    if not IsKey and ExcludedByFilter(I) then
+      Continue;
     // an unmapped property is a rejection, not a skip: the INSERT of
     // this table lists the column and would fail on the unbound
     // parameter - the DDL says so before the first row is written
@@ -723,15 +757,15 @@ begin
     // only a plain integer single key becomes the rowid alias - the
     // column shape the generated-key read-back of Add reads (a nullable
     // wrapper carries its kind as tkClass and never inlines)
-    if (ATable.PrimaryKeys.Count = 1) and
-      (ATable.PrimaryKeys.IndexOf(N) = 0) and
-      (ATable.PropList^[I]^.PropType^.Kind in
-        [tkInteger, tkInt64, tkQWord]) then
+    if InlinesRowidAlias(I) then
     begin
       AColumns += Q + ' ' + ColType + ' PRIMARY KEY';
       KeyInlined := True;
     end
-    else if not dUtils.IsNullableProp(ATable.PropList^[I]) then
+    // a key of the table constraint is NOT NULL whatever its kind: the
+    // constraint implies nothing in SQLite (a NULL passes a non-INTEGER
+    // PRIMARY KEY column), so a nullable wrapper as a key gets it too
+    else if IsKey or not dUtils.IsNullableProp(ATable.PropList^[I]) then
       AColumns += Q + ' ' + ColType + ' NOT NULL'
     else
       AColumns += Q + ' ' + ColType;
