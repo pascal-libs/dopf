@@ -232,6 +232,8 @@ type
     procedure TestMakeTableDefMatchesSql;
     procedure TestRenderForeignKeyActions;
     procedure TestRenderRefusesNonPlainNames;
+    procedure TestRenderColumnsForcesKeyNotNull;
+    procedure TestRenderColumnsRefusesEmptyKeyMember;
     procedure TestEntityForeignKeys;
     procedure TestLinkTableDefSql;
     procedure TestLinkTableDefTextKey;
@@ -909,6 +911,67 @@ begin
   except
     on E: EdSqlBuilder do
       AssertEquals('Foreign key column list must not be empty.', E.Message);
+  end;
+end;
+
+procedure TTestDdl.TestRenderColumnsForcesKeyNotNull;
+var
+  Def: TdTableDef;
+begin
+  // a key member is NOT NULL whatever the def says: SQLite implies
+  // nothing on the table constraint, so a hand-built def that forgot
+  // the NotNull renders the documented shape all the same - and the
+  // members of the constraint are trimmed, a spaced list renders the
+  // same SQL
+  Def.Name := 'orders';
+  SetLength(Def.Columns, 2);
+  Def.Columns[0].Name := 'Code';
+  Def.Columns[0].Kind := ckText;
+  Def.Columns[0].NotNull := False;
+  Def.Columns[0].PkInline := False;
+  Def.Columns[1].Name := 'Region';
+  Def.Columns[1].Kind := ckText;
+  Def.Columns[1].NotNull := False;
+  Def.Columns[1].PkInline := False;
+  Def.PrimaryKeys := 'code,region';
+  SetLength(Def.ForeignKeys, 0);
+  AssertEquals(
+    'CREATE TABLE orders (code TEXT NOT NULL, region TEXT NOT NULL, ' +
+    'PRIMARY KEY (code, region))',
+    TdCreateTableSql.Render(Def, dialectSQLite, False, ''));
+  Def.PrimaryKeys := ' code , region ';
+  AssertEquals('The constraint renders the trimmed members',
+    'CREATE TABLE orders (code TEXT NOT NULL, region TEXT NOT NULL, ' +
+    'PRIMARY KEY (code, region))',
+    TdCreateTableSql.Render(Def, dialectSQLite, False, ''));
+end;
+
+procedure TTestDdl.TestRenderColumnsRefusesEmptyKeyMember;
+var
+  Def: TdTableDef;
+begin
+  // 'a,,b' is a def bug: refused instead of rendered as PRIMARY KEY
+  // (a,,b) - the SQL that clause would produce is a syntax error at the
+  // server, the refusal carries the def's name instead
+  Def.Name := 'orders';
+  SetLength(Def.Columns, 2);
+  Def.Columns[0].Name := 'code';
+  Def.Columns[0].Kind := ckText;
+  Def.Columns[0].NotNull := True;
+  Def.Columns[0].PkInline := False;
+  Def.Columns[1].Name := 'region';
+  Def.Columns[1].Kind := ckText;
+  Def.Columns[1].NotNull := True;
+  Def.Columns[1].PkInline := False;
+  Def.PrimaryKeys := 'code,,region';
+  SetLength(Def.ForeignKeys, 0);
+  try
+    TdCreateTableSql.Render(Def, dialectSQLite, False, '');
+    Fail('Expected EdSqlBuilder for the empty key member');
+  except
+    on E: EdSqlBuilder do
+      AssertEquals('Primary key column list must not carry an empty name.',
+        E.Message);
   end;
 end;
 
