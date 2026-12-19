@@ -59,6 +59,8 @@ type
     procedure TestInBatch;
     procedure TestIsNull;
     procedure TestFindListFillsEntityAndList;
+    procedure TestFindNilCriteriaSelectsAll;
+    procedure TestFindEmptyCriteriaSelectsAll;
     procedure TestSqliteLimitClause;
     procedure TestLimitClauseClassification;
   end;
@@ -644,6 +646,66 @@ begin
     AssertEquals('entity id', 2, E.Id);
     AssertEquals('list count', 1, Persons.Count);
     AssertEquals('list id', 2, Persons[0].Id);
+  finally
+    Crit.Free;
+    Persons.Free;
+    E.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestCriteria.TestFindNilCriteriaSelectsAll;
+var
+  Opf: TCrPersonOpf;
+  E: TCrPerson;
+  Persons: TCrPersonOpf.TEntities;
+begin
+  SeedPersons;
+  Opf := TCrPersonOpf.Create(FConnection, 'persons');
+  E := TCrPerson.Create;
+  Persons := TCrPersonOpf.TEntities.Create;
+  try
+    // nil criteria is the full select: no where, no order by - the rows
+    // come back in the engine's scan order, the seed inserts ids 1..12
+    AssertTrue('entity and list filled', Opf.Find(E, Persons, nil));
+    AssertEquals('count', 12, Persons.Count);
+    AssertEquals('first row', 1, Persons[0].Id);
+    AssertEquals('entity filled', 1, E.Id);
+    AssertEquals('entity name', 'person_1', E.Name);
+    Persons.Clear;
+    AssertTrue('entity-level list filled', Opf.Find(Persons, nil));
+    AssertEquals('list count', 12, Persons.Count);
+    AssertTrue('entity filled', Opf.Find(E, nil));
+    AssertEquals('entity id', 1, E.Id);
+  finally
+    Persons.Free;
+    E.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestCriteria.TestFindEmptyCriteriaSelectsAll;
+var
+  Opf: TCrPersonOpf;
+  E: TCrPerson;
+  Persons: TCrPersonOpf.TEntities;
+  Crit: TdCriteria;
+begin
+  SeedPersons;
+  Opf := TCrPersonOpf.Create(FConnection, 'persons');
+  E := TCrPerson.Create;
+  Persons := TCrPersonOpf.TEntities.Create;
+  Crit := TdCriteria.Create;
+  try
+    // the empty criteria keeps its behavior: the same full select
+    AssertTrue('entity and list filled', Opf.Find(E, Persons, Crit));
+    AssertEquals('count', 12, Persons.Count);
+    AssertEquals('first row', 1, Persons[0].Id);
+    AssertEquals('entity filled', 1, E.Id);
+    // the list fills append: the reuse starts from an empty list
+    Persons.Clear;
+    AssertTrue('list filled', Opf.List(Persons, Crit));
+    AssertEquals('list count', 12, Persons.Count);
   finally
     Crit.Free;
     Persons.Free;

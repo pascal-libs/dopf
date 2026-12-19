@@ -2718,8 +2718,9 @@ var
   Bindings: TdParamBindings;
   WhereSql, OrderSql: string;
 begin
-  if ACriteria = nil then
-    raise EdOpf.Create('Criteria must not be nil.');
+  // ACriteria = nil is the full select: BuildWhere and BuildOrderBy render
+  // nothing for it, so the statement is the same bare select an empty
+  // criteria produces - no where, no order by, no limit
   CheckTableName;
   if Assigned(AEntity) then
     CheckEntity(AEntity);
@@ -2733,7 +2734,7 @@ begin
   OrderSql := TdCriteriaBuilder.BuildOrderBy(ACriteria, FFieldQuote);
   if OrderSql <> '' then
     FQuery.SQL.Add('order by ' + OrderSql);
-  if ACriteria.HasLimit then
+  if (ACriteria <> nil) and ACriteria.HasLimit then
     FQuery.SQL.Add(FQuery.Broker.LimitClause(ACriteria.LimitCount,
       ACriteria.LimitOffset));
   // The bindings go in after the full statement text: the SQLdb engine

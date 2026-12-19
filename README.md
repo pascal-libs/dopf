@@ -443,6 +443,11 @@ Notes:
   criteria)` fills both, `List(list, criteria)` fills the list; the
   entity-level wrappers (the OPF specialized over one entity) take the
   same overloads without the entity argument.
+- A nil criteria is the full select: the `Find`/`List` overloads take it
+  as "no filter" and read every row — the statement is the one an empty
+  `TdCriteria` renders (no WHERE, no ORDER BY, no LIMIT). An empty
+  criteria object keeps exactly that meaning, the two forms never
+  diverge.
 - Raw SQL keeps its explicit `Search`/`List` entry points: a statement
   the criteria API cannot express goes there, not into `Find`.
 - The demo in `demos/query` uses the criteria API with no SQL strings.
@@ -1328,6 +1333,11 @@ criteria-pagination refusal.
   commit, or commit through `Apply` outside a scope.
 - **A search the criteria API cannot express.** Keep the explicit SQL in the
   `Search`/`List` overloads that take it — `Find` takes criteria only.
+- **Reading every row needs no criteria object.** Pass nil where the criteria
+  goes — `Find(entity, nil)`, `Find(entity, list, nil)`, `List(list, nil)` are
+  the full select, the same bare statement an empty `TdCriteria` renders (no
+  WHERE, no ORDER BY, no LIMIT); the object never has to be created just to
+  express "no filter".
 - **`EnsureSchema` refuses my existing database over a declared type.** The diff
   compares declared types the way they read back: the SQLite affinity classes
   match (`INTEGER` accepts `INT`/`TINYINT`/`BIGINT`, `TEXT` accepts
