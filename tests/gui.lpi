@@ -126,16 +126,6 @@
         <UnitName Value="test_dOpfRelations"/>
       </Unit>
       <Unit>
-        <Filename Value="..\core\dopfrelations.pas"/>
-        <IsPartOfProject Value="True"/>
-        <UnitName Value="dOpfRelations"/>
-      </Unit>
-      <Unit>
-        <Filename Value="..\core\dopfrelationshelpers.pas"/>
-        <IsPartOfProject Value="True"/>
-        <UnitName Value="dOpfRelationsHelpers"/>
-      </Unit>
-      <Unit>
         <Filename Value="test_dopftableregistry.pas"/>
         <IsPartOfProject Value="True"/>
         <UnitName Value="test_dOpfTableRegistry"/>
@@ -146,9 +136,76 @@
         <UnitName Value="test_dOpfRelations_Extended"/>
       </Unit>
       <Unit>
-        <Filename Value="test_dopfrelationshelpers.pas"/>
+        <Filename Value="test_dopf.pas"/>
         <IsPartOfProject Value="True"/>
-        <UnitName Value="test_dOpfRelationsHelpers"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_dutils.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_dclasses.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_session.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_transactions.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_dopfrelations_save.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_lastinsertid.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_readpath.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_batchload.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_eagerload.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_criteria.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_nullable.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_session_uow.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_readme.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_ddl.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_migrator.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_schema_diff.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="test_lprsync.pas"/>
+        <IsPartOfProject Value="True"/>
       </Unit>
     </Units>
   </ProjectOptions>
