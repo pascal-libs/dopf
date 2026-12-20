@@ -1467,7 +1467,7 @@ var
   Posts: TPostFacade;
   UserList: TUserFacade.TEntities;
   Posts1: TObjectList;
-  Loaded: TTestPost;
+  Loaded: TCodecPost;
 begin
   Sess := TdSQLdbSession.Create(FConnection);
   try
@@ -1486,7 +1486,7 @@ begin
       Posts1 := Users.GetRelatedObjectList(UserList[0], 'Posts');
       try
         AssertTrue('the HasMany list has the post', Posts1.Count = 1);
-        Loaded := TTestPost(Posts1[0]);
+        Loaded := TCodecPost(Posts1[0]);
         Posts.Entity.Id := 1;
         AssertTrue('the direct read of the post row is found', Posts.Get);
         AssertTrue('the batch-loaded title decodes to the direct read of the same row',
