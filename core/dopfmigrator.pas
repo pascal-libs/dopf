@@ -85,9 +85,13 @@ type
     speaks each dialect's SQL (see the class functions), and every
     migration runs the same way; live PostgreSQL/MySQL servers are not
     exercised, the dialect behavior is pinned by golden strings and
-    broker doubles in tests/test_migrator.pas. The schema diff is the
-    exception: it reads the schema through PRAGMA table_info and
-    supports SQLite only, other dialects are refused with their name.
+    broker doubles in tests/test_migrator.pas. The schema diff reads
+    the schema per dialect too: PRAGMA table_info at home,
+    information_schema on the servers bound to the database in force
+    (the current schema on PostgreSQL, DATABASE() on MySQL, like the
+    version table look), its statements render in the dialect in force;
+    the goldens and the doubles of that are pinned in
+    tests/test_schema_diff.pas.
     Concurrent migrations of several processes are not supported - like
     the README says, a limitation, not a task }
   generic TdGMigrator<T1, T2> = class(TdComponent)
@@ -148,37 +152,48 @@ type
     // executes)
     function TableExists(const ATableName: string): Boolean;
     // The columns of an existing table: lower case names and their
-    // declared types upper case, in the table's own order. The pragma's
-    // table name is embedded - a plain identifier the def render has
-    // already enforced
+    // declared types upper case, in the table's own order (the pragma's
+    // and the catalogs' ordinal order). The pragma embeds the table
+    // name, the catalog look binds it as :table_name - the name is a
+    // plain identifier the def render has already enforced
     procedure ReadTableColumns(const ATableName: string;
       ANames, ATypes: TStringList);
-    // The schema diff refuses every dialect but SQLite: the read goes
-    // through PRAGMA table_info
-    procedure CheckDiffDialect(const AMethod: string);
-    // The SQLite affinity class of a declared column word, by the
-    // engine's own rules: a word carrying INT anywhere goes INTEGER,
-    // CHAR/CLOB/TEXT go TEXT, BLOB or an empty word go BLOB,
-    // REAL/FLOA/DOUB go REAL, everything else NUMERIC - answered as the
-    // class' own common word ('INTEGER', 'TEXT', ...)
+    // The affinity class of a declared column word: the SQLite rules
+    // (a word carrying INT anywhere goes INTEGER, CHAR/CLOB/TEXT go
+    // TEXT, BLOB or an empty word go BLOB, REAL/FLOA/DOUB go REAL,
+    // everything else NUMERIC) applied to the declared word of the
+    // dialect in force - SQLite's declared words, the canonical catalog
+    // names of PostgreSQL (integer, bigint, double precision,
+    // character varying, boolean) and the base types of MySQL (int,
+    // bigint, tinyint, double, varchar, text) class the same way -
+    // answered as the class' own common word ('INTEGER', 'TEXT', ...)
     class function AffinityClassOf(const AWord: string): string; static;
-    // True for the words the SQLite connection maps onto the date/time
-    // field kinds - TIMESTAMP, DATETIME, DATE, TIME and their tails, by
-    // the same prefix rule the connection itself uses: a word that
-    // merely contains DATE/TIME without starting with one
-    // (smalldatetime) does not map and must not pass
+    // True for the words the date/time field kinds key on, by the same
+    // prefix rule on every dialect: the words DATE and TIME start - and
+    // their tails with them, TIMESTAMP included - map onto the field
+    // kinds, so the canonical catalog words of the servers ('timestamp
+    // without time zone' on PostgreSQL, DATETIME on MySQL) travel with
+    // the SQLite ones. A word that merely contains DATE/TIME without
+    // starting with one (smalldatetime) does not map and must not pass
     class function IsDateFamilyWord(const AWord: string): Boolean; static;
-    // True when the two declared column words read the same way back.
-    // The date/time family travels together - the field kind of the
-    // result set keys on the declared word itself (AsDateTime on a REAL
-    // column is refused), so datetime passes for the def's timestamp,
-    // while a NUMERIC column does not although its affinity class is
-    // the same one. Outside the family the affinity classes decide:
-    // SQLite stores and reads an INTEGER word the same whatever it
-    // spells (INT, TINYINT, BIGINT), a TEXT word alike (varchar(100),
-    // CLOB), a REAL word alike (DOUBLE)
+    // True when the two declared column words read the same way back on
+    // the dialect in force. The date/time family travels together on
+    // every dialect - the field kind of the result set keys on the
+    // declared word itself (AsDateTime on a REAL column is refused), so
+    // a datetime column passes for the def's timestamp and PostgreSQL's
+    // 'timestamp without time zone' for it too, while a NUMERIC column
+    // does not although its affinity class is the same one. Outside the
+    // family the affinity classes decide: an INTEGER word reads the
+    // same whatever it spells (INT, TINYINT, BIGINT, the servers'
+    // integer, bigint), a TEXT word alike (varchar(100), CLOB, the
+    // servers' character varying), a REAL word alike (DOUBLE, double
+    // precision). One server word needs its own rule: MySQL stores a
+    // BOOLEAN column as TINYINT and answers the catalog with it, so the
+    // def's boolean reads the tinyint back - without that, a schema the
+    // diff itself created would refuse its own second run
     class function SameDeclaredType(
-      const ADeclared, AWanted: string): Boolean; static;
+      const ADeclared, AWanted: string;
+      const ADialect: TdSqlDialect): Boolean; static;
   public
     // The connection stays the component owner: the migrator dies with
     // it, the historical behavior of the OPF constructors
@@ -222,8 +237,9 @@ type
     // unmapped column are refused before anything runs), then the
     // existing schema is read. A column that is there under a declared
     // type that reads differently is refused with both declarations -
-    // SQLite cannot alter a column type, and a silent bypass would
-    // break the mapping of the read path. Each statement runs through
+    // the diff does not alter a column type (SQLite cannot, the servers
+    // are not asked to), and a silent bypass would break the mapping of
+    // the read path. Each statement runs through
     // ExecuteDdl with its
     // own transaction: a failing one stops the run, the statements
     // before it stay applied. Nothing to do - nothing executes (the
@@ -232,10 +248,11 @@ type
     // idempotent by design, NOT NULL/PK drifts and extra columns of the
     // database are deliberately not compared: constraints do not ALTER,
     // and a table may carry more than the entity maps. An added column
-    // is bare - SQLite refuses a NOT NULL ADD COLUMN without a default
-    // on a non-empty table - so existing rows read NULL: zero values for
-    // the ordinary properties, HasValue=False for the wrappers. SQLite
-    // only (the dialect check applies)
+    // is bare - a NOT NULL ADD COLUMN without a default refuses on the
+    // non-empty tables of SQLite and PostgreSQL, MySQL would fill its
+    // own defaults behind the diff's back - so existing rows read NULL:
+    // zero values for the ordinary properties, HasValue=False for the
+    // wrappers
     procedure EnsureSchema(const ATables: array of TdTableDef;
       const AFieldQuote: String = '');
     // The same diff without executing: the statements EnsureSchema would
@@ -256,6 +273,21 @@ type
     // tables - a same-named table of another schema or a view answers
     // nothing
     class function VersionTableExistsSql(const ADialect: TdSqlDialect): string;
+    // The SELECT that answers a table's presence for the schema diff,
+    // per dialect - the generic twin of VersionTableExistsSql: the same
+    // scoping, the :table_name parameter instead of :version_table
+    class function TableExistsSql(const ADialect: TdSqlDialect): string;
+    // The statement that reads a table's columns for the schema diff,
+    // per dialect: the SQLite pragma carries the name in its text (a
+    // plain identifier the def render has already enforced), the
+    // servers answer through information_schema.columns bound to
+    // :table_name and to the database in force (current_schema() on
+    // PostgreSQL, DATABASE() on MySQL, like the version table look), in
+    // the table's own column order - the catalog answers the type as
+    // the server canonicalises it (integer, double precision,
+    // timestamp without time zone, tinyint), not as it was declared
+    class function TableColumnsSql(const ADialect: TdSqlDialect;
+      const ATableName: string): string;
     // The CREATE TABLE of the version table, per dialect: the name
     // quoted the dialect's way (double quotes, MySQL backticks), the
     // version INTEGER/INT PRIMARY KEY - the versions are inserted
@@ -463,17 +495,6 @@ begin
       'rollback could not keep to the failed one alone.', [AMethod]);
 end;
 
-procedure TdGMigrator.CheckDiffDialect(const AMethod: string);
-begin
-  // the schema read goes through PRAGMA table_info: SQLite only, the
-  // other dialects are refused with their name
-  if FDialect <> dialectSQLite then
-    raise EdMigrator.CreateFmt(
-      '"%s" reads the schema through PRAGMA table_info and supports ' +
-      'SQLite only (dialect "%s").',
-      [AMethod, dSqlDialectName(FDialect)]);
-end;
-
 procedure TdGMigrator.ExecStatement(const ASql: string);
 begin
   FQuery.Close;
@@ -517,11 +538,11 @@ end;
 
 function TdGMigrator.TableExists(const ATableName: string): Boolean;
 begin
-  // the look is a SELECT: a migrator run over an up-to-date schema
-  // executes no statement at all (MigrateUp twice runs the CREATE once)
+  // the look is a SELECT in every dialect (TableExistsSql of the
+  // dialect in force): a diff over an up-to-date schema executes no
+  // statement at all
   FQuery.Close;
-  FQuery.SQL.Text := 'SELECT name FROM sqlite_master WHERE type = ''table''' +
-    ' AND name = :table_name';
+  FQuery.SQL.Text := TableExistsSql(FDialect);
   FQuery.Param('table_name').AsString := ATableName;
   FQuery.Open;
   Result := not FQuery.IsEmpty;
@@ -541,20 +562,93 @@ begin
   FQuery.Close;
 end;
 
+class function TdGMigrator.TableExistsSql(
+  const ADialect: TdSqlDialect): string;
+begin
+  // the look is a SELECT in every dialect: a diff over an up-to-date
+  // schema executes no statement at all. The server looks are scoped to
+  // the database in force and to real tables, exactly like the version
+  // table's look is - another schema's same-named table, a view
+  // included, must not pass for the table the def names
+  case ADialect of
+    dialectSQLite:
+      Result := 'SELECT name FROM sqlite_master WHERE type = ''table''' +
+        ' AND name = :table_name';
+    dialectPostgres:
+      // current_schema() - and BASE TABLE, information_schema carries
+      // the views in the same listing
+      Result := 'SELECT table_name FROM information_schema.tables' +
+        ' WHERE table_name = :table_name' +
+        ' AND table_schema = current_schema()' +
+        ' AND table_type = ''BASE TABLE''';
+    dialectMySQL:
+      // DATABASE() - and BASE TABLE, information_schema carries the
+      // views in the same listing
+      Result := 'SELECT table_name FROM information_schema.tables' +
+        ' WHERE table_name = :table_name' +
+        ' AND table_schema = DATABASE()' +
+        ' AND table_type = ''BASE TABLE''';
+  else
+    Result := '';
+  end;
+end;
+
+class function TdGMigrator.TableColumnsSql(const ADialect: TdSqlDialect;
+  const ATableName: string): string;
+begin
+  case ADialect of
+    dialectSQLite:
+      // the pragma carries the name in its text - it is a plain
+      // identifier, the def render has already enforced that before the
+      // read is reached
+      Result := 'PRAGMA table_info(' + ATableName + ')';
+    dialectPostgres:
+      // current_schema() - the columns of the schema the CREATE lands
+      // in, in the table's own order
+      Result := 'SELECT column_name, data_type FROM information_schema.columns' +
+        ' WHERE table_name = :table_name' +
+        ' AND table_schema = current_schema()' +
+        ' ORDER BY ordinal_position';
+    dialectMySQL:
+      // DATABASE() - likewise
+      Result := 'SELECT column_name, data_type FROM information_schema.columns' +
+        ' WHERE table_name = :table_name' +
+        ' AND table_schema = DATABASE()' +
+        ' ORDER BY ordinal_position';
+  else
+    Result := '';
+  end;
+end;
+
 procedure TdGMigrator.ReadTableColumns(const ATableName: string;
   ANames, ATypes: TStringList);
+var
+  NameCol, TypeCol: string;
 begin
-  // PRAGMA table_info answers the columns the table carries: their
-  // names in the declared case and their declared types. The name is
-  // embedded into the pragma - it is a plain identifier, the def render
-  // refuses anything else before any statement is built
+  // the pragma answers the columns the table carries: their names in
+  // the declared case and their declared types; the catalog look
+  // answers the same per column, the type as the server canonicalises
+  // it. The pragma carries the name in its text (a plain identifier the
+  // def render refuses anything else before any statement is built),
+  // the catalog look binds it
   FQuery.Close;
-  FQuery.SQL.Text := 'PRAGMA table_info(' + ATableName + ')';
+  FQuery.SQL.Text := TableColumnsSql(FDialect, ATableName);
+  if FDialect = dialectSQLite then
+  begin
+    NameCol := 'name';
+    TypeCol := 'type';
+  end
+  else
+  begin
+    FQuery.Param('table_name').AsString := ATableName;
+    NameCol := 'column_name';
+    TypeCol := 'data_type';
+  end;
   FQuery.Open;
   while not FQuery.EoF do
   begin
-    ANames.Add(LowerCase(FQuery.Field('name').AsString));
-    ATypes.Add(UpperCase(Trim(FQuery.Field('type').AsString)));
+    ANames.Add(LowerCase(FQuery.Field(NameCol).AsString));
+    ATypes.Add(UpperCase(Trim(FQuery.Field(TypeCol).AsString)));
     FQuery.Next;
   end;
   FQuery.Close;
@@ -781,13 +875,30 @@ begin
 end;
 
 class function TdGMigrator.SameDeclaredType(
-  const ADeclared, AWanted: string): Boolean;
+  const ADeclared, AWanted: string;
+  const ADialect: TdSqlDialect): Boolean;
+var
+  W: string;
 begin
+  // the date/time family travels together on every dialect: the words
+  // DATE and TIME start - and their tails with them, TIMESTAMP
+  // included - key the field kind of the result set, and the canonical
+  // catalog words of the servers carry the same prefixes ('timestamp
+  // without time zone' on PostgreSQL, DATETIME on MySQL). A word of
+  // another family refuses even where the affinity classes would match
   if IsDateFamilyWord(ADeclared) <> IsDateFamilyWord(AWanted) then
     Exit(False);
   if IsDateFamilyWord(ADeclared) then
     Exit(True);
-  Result := AffinityClassOf(ADeclared) = AffinityClassOf(AWanted);
+  // MySQL stores a BOOLEAN column as TINYINT and answers its catalog
+  // with the stored type: the def's boolean is normalised onto it
+  // before the classes are compared, so a schema the diff itself
+  // created does not refuse its own second run
+  if (ADialect = dialectMySQL) and (UpperCase(Trim(AWanted)) = 'BOOLEAN') then
+    W := 'TINYINT'
+  else
+    W := AWanted;
+  Result := AffinityClassOf(ADeclared) = AffinityClassOf(W);
 end;
 
 function TdGMigrator.PlanSchema(const ATables: array of TdTableDef;
@@ -797,10 +908,9 @@ var
   CreateSql: string;
   ExistingNames, ExistingTypes: TStringList;
   I, J, At: Integer;
-  Declared, Wanted: string;
+  Declared, Wanted, CannotAlter: string;
 begin
   CheckEntry('PlanSchema');
-  CheckDiffDialect('PlanSchema');
   Result := TStringList.Create;
   try
     ExistingNames := TStringList.Create;
@@ -813,7 +923,7 @@ begin
       for I := 0 to High(ATables) do
       begin
         Def := ATables[I];
-        CreateSql := TdCreateTableSql.Render(Def, dialectSQLite, False,
+        CreateSql := TdCreateTableSql.Render(Def, FDialect, False,
           AFieldQuote);
         if not TableExists(Def.Name) then
           // the absence is checked - no IF NOT EXISTS on purpose: the
@@ -829,34 +939,46 @@ begin
             At := ExistingNames.IndexOf(LowerCase(Def.Columns[J].Name));
             if At < 0 then
               // a bare column: SQLite refuses NOT NULL ADD COLUMN without
-              // a default on a non-empty table, and an added column that
-              // ignored its own NOT NULL would not converge - existing
-              // rows read NULL (zero values, HasValue=False at wrappers)
+              // a default on a non-empty table (PostgreSQL fails it too,
+              // MySQL would fill its own defaults behind the diff's
+              // back), and an added column that ignored its own NOT NULL
+              // would not converge - existing rows read NULL (zero
+              // values, HasValue=False at wrappers)
               Result.Add('ALTER TABLE ' + Def.Name + ' ADD COLUMN ' +
                 AFieldQuote + LowerCase(Def.Columns[J].Name) + AFieldQuote +
-                ' ' + TdCreateTableSql.ColumnTypeSql(Def.Columns[J].Kind))
+                ' ' + dUtils.dColumnTypeSql(Def.Columns[J].Kind, FDialect))
             else
             begin
               // the declared type decides how the read path reads the
               // field back (AsDateTime on a REAL column is refused): the
-              // two words are equal when they read the same way - the
-              // SQLite affinity classes match (an INTEGER column reads
-              // the def's INTEGER, TINYINT, BIGINT alike, TEXT accepts
-              // the database's varchar(100)), and the date/time family
-              // travels together, its field kind keying on the declared
-              // word itself. A drift refuses with both declarations -
-              // SQLite cannot alter a column type, and a silent bypass
-              // would break the mapping (the comparison is
-              // case-insensitive, like the names')
+              // two words are equal when they read the same way back on
+              // the dialect in force - the affinity classes match (an
+              // INTEGER column reads the def's INTEGER, TINYINT, BIGINT
+              // alike, TEXT accepts the database's varchar(100), the
+              // servers' integer, bigint, character varying), and the
+              // date/time family travels together, its field kind keying
+              // on the declared word itself (the servers' catalog
+              // answers it canonically: 'timestamp without time zone' on
+              // PostgreSQL, tinyint for a MySQL boolean column). A drift
+              // refuses with both declarations - the diff does not
+              // alter a column type, and a silent bypass would break the
+              // mapping (the comparison is case-insensitive, like the
+              // names')
               Declared := ExistingTypes[At];
-              Wanted := UpperCase(TdCreateTableSql.ColumnTypeSql(
-                Def.Columns[J].Kind));
-              if not SameDeclaredType(Declared, Wanted) then
+              Wanted := UpperCase(dUtils.dColumnTypeSql(
+                Def.Columns[J].Kind, FDialect));
+              if not SameDeclaredType(Declared, Wanted, FDialect) then
+              begin
+                if FDialect = dialectSQLite then
+                  CannotAlter := 'SQLite cannot alter a column type.'
+                else
+                  CannotAlter := 'the diff does not alter column types.';
                 raise EdMigrator.CreateFmt(
                   'Column "%s" of table "%s" is declared "%s" in the ' +
-                  'database but "%s" in the definition: SQLite cannot ' +
-                  'alter a column type.',
-                  [Def.Columns[J].Name, Def.Name, Declared, Wanted]);
+                  'database but "%s" in the definition: %s',
+                  [Def.Columns[J].Name, Def.Name, Declared, Wanted,
+                  CannotAlter]);
+              end;
             end;
           end;
         end;
@@ -881,7 +1003,6 @@ var
   I: Integer;
 begin
   CheckEntry('EnsureSchema');
-  CheckDiffDialect('EnsureSchema');
   // PlanSchema vets everything - the renders and the schema reads -
   // before the first statement executes; each statement runs through
   // ExecuteDdl with its own transaction, a failing one stops the run and

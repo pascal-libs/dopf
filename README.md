@@ -929,9 +929,10 @@ runs versioned migrations, single DDL statements and the schema diff over the
 connection's usual query path. Three dialects — SQLite, PostgreSQL and MySQL,
 classified by substring from the connector type (`dDialectOfConnector`); every
 other connector type is refused with a named error. The schema diff reads the
-existing schema through `PRAGMA table_info` and stays SQLite-only. The dialect
-behavior is pinned by golden strings and broker doubles in
-`tests/test_migrator.pas` — no live PostgreSQL/MySQL server is exercised. The
+existing schema per dialect too: `PRAGMA table_info` at home, `information_schema`
+on the servers bound to the database in force. The dialect behavior is pinned by
+golden strings and broker doubles in `tests/test_migrator.pas` and
+`tests/test_schema_diff.pas` — no live PostgreSQL/MySQL server is exercised. The
 section is exercised by `tests/test_ddl.pas`, `tests/test_migrator.pas`,
 `tests/test_schema_diff.pas`, the `demos/ddl` demo and the `demos/ddl_diff`
 demo.
@@ -1119,37 +1120,52 @@ resolvers of the section above. From `demos/ddl_diff`:
   either.
 - Compared is the presence of the tables and of the columns — name and declared
   type. The names compare case-insensitively; the declared types are equal when
-  they read the same way back: the SQLite affinity classes match (`INTEGER`
-  accepts the database's `INT`, `TINYINT`, `BIGINT`, `TEXT` its `varchar(100)`
-  and `CLOB`, `REAL` its `DOUBLE`), while the date/time family travels together
-  — `datetime` passes for the def's `timestamp`, a `NUMERIC` column does not
-  although its affinity class is the same one (the field kind of the result set
-  keys on the declared word itself, `AsDateTime` on a non-date column refuses).
-  Deliberately not compared: `NOT NULL`/`PRIMARY KEY` and the other constraints
-  (they do not ALTER), and the extra columns the database may carry beyond what
-  the entity maps.
+  they read the same way back on the dialect in force. Outside the date/time
+  family the affinity classes decide, and the canonical catalog words of the
+  servers class the way the SQLite words do: `INTEGER` accepts the database's
+  `INT`, `TINYINT`, `BIGINT` (on the servers also `integer`, `bigint`),
+  `TEXT` its `varchar(100)` and `CLOB` (also the servers' `character varying`),
+  `REAL` its `DOUBLE` (also `double precision`); MySQL stores a `BOOLEAN` column
+  as `TINYINT` and answers its catalog with it, so the def's boolean reads the
+  tinyint back. The date/time family travels together — `datetime` passes for
+  the def's `timestamp`, and so do the servers' canonical words (PostgreSQL's
+  `timestamp without time zone`, MySQL's `timestamp`), while a `NUMERIC` column
+  does not although its affinity class is the same one (the field kind of the
+  result set keys on the declared word itself, `AsDateTime` on a non-date column
+  refuses). Deliberately not compared: `NOT NULL`/`PRIMARY KEY` and the other
+  constraints (they do not ALTER), and the extra columns the database may carry
+  beyond what the entity maps.
 - A missing table is created, without `IF NOT EXISTS` — the absence is checked. A
   missing column arrives as a bare `ALTER TABLE <t> ADD COLUMN <name> <type>` —
-  no `NOT NULL`, which SQLite refuses without a default on a non-empty table. The
-  rows written before the diff read the added column as NULL: zero values for the
-  ordinary properties, `HasValue=False` for the nullable wrappers.
-  `tests/test_schema_diff.pas` pins the ALTER goldens, the NULL reads, the
-  type-mismatch refusal, the affinity acceptance and the idempotence through the
-  statement counter.
+  no `NOT NULL`, which SQLite and PostgreSQL refuse without a default on a
+  non-empty table (MySQL would fill its own defaults behind the diff's back).
+  The rows written before the diff read the added column as NULL: zero values for
+  the ordinary properties, `HasValue=False` for the nullable wrappers.
+  `tests/test_schema_diff.pas` pins the CREATE and ALTER goldens, the NULL reads,
+  the type-mismatch refusal, the affinity acceptance and the idempotence through
+  the statement counter — over the real in-memory SQLite and over a catalog
+  double for the server dialects, no live server.
 - A column that is there under a declared type that reads differently refuses the
-  whole run with both declarations — SQLite cannot alter a column type, and a
-  silent bypass would break the mapping of the read path:
+  whole run with both declarations — the diff does not alter a column type
+  (SQLite cannot, the servers are not asked to), and a silent bypass would break
+  the mapping of the read path:
   `Column "Rate" of table "diffperson" is declared "INTEGER" in the database but "REAL" in the definition: SQLite cannot alter a column type.`
+  The server dialects answer with the same shape and their own words:
+  `... is declared "INTEGER" in the database but "DOUBLE PRECISION" in the definition: the diff does not alter column types.`
 - The defs are compared with the database, not with themselves: two defs of the
   same table in one list plan two `CREATE TABLE` statements, and the second one
   fails at execution. Pass every table once.
 - Each statement runs through `ExecuteDdl` with its own transaction: a failing
   one stops the run, the statements before it stay applied.
-- The diff is the one part that stays SQLite-only: it reads the schema through
-  `PRAGMA table_info`, so a PostgreSQL or MySQL connection is refused with its
-  dialect name before the first statement —
-  `"EnsureSchema" reads the schema through PRAGMA table_info and supports SQLite only (dialect "postgresql").`
-- Reading the schema is a SELECT (`PRAGMA table_info`), so `PlanSchema` and an
+- The schema reads are SELECTs in every dialect: SQLite goes through
+  `PRAGMA table_info`, PostgreSQL and MySQL through `information_schema.columns`
+  bound to `:table_name` and to the database in force (`current_schema()` /
+  `DATABASE()`, the same scoping the version table look applies — the catalog
+  answers the type as the server canonicalises it: `integer`, `double precision`,
+  `timestamp without time zone`, `tinyint`). The presence look on the servers
+  filters to `BASE TABLE`, so a same-named view or another schema's same-named
+  table answers nothing.
+- Reading the schema is a SELECT in every dialect, so `PlanSchema` and an
   up-to-date `EnsureSchema` execute no statement at all — the call is idempotent,
   and the second diff of an unchanged schema runs nothing.
 - `PlanSchema(ATables)` answers the same statements without executing them — a
@@ -1231,10 +1247,10 @@ another schema's same-named table or a view answers nothing
 
 ### What this is not
 
-- The schema diff is SQLite-only — PostgreSQL and MySQL are refused with their
-  name (`PRAGMA table_info` speaks SQLite); no live PostgreSQL/MySQL server is
-  exercised anywhere in the DDL section — the dialect behavior is pinned by
-  golden strings and broker doubles.
+- No live PostgreSQL/MySQL server is exercised anywhere in the DDL section — the
+  dialect behavior (migrations and the schema diff) is pinned by golden strings
+  and broker doubles; the diff's server runs go through a catalog double that
+  answers the schema reads the way `information_schema` does.
 - The schema diff is additive and idempotent: no indexes, no `NOT NULL`/`PRIMARY
   KEY` drifts of existing tables, no other constraints are compared or generated;
   destructive `ALTER`s, column renames and data migration are not done — write
@@ -1339,10 +1355,14 @@ criteria-pagination refusal.
   WHERE, no ORDER BY, no LIMIT); the object never has to be created just to
   express "no filter".
 - **`EnsureSchema` refuses my existing database over a declared type.** The diff
-  compares declared types the way they read back: the SQLite affinity classes
-  match (`INTEGER` accepts `INT`/`TINYINT`/`BIGINT`, `TEXT` accepts
-  `varchar(100)`/`CLOB`, `REAL` accepts `DOUBLE`/`FLOAT`) and the date/time
-  words travel together. What refuses is a column whose affinity differs (an
-  `INTEGER` def over a `TEXT` column, a `NUMERIC` column under a `timestamp`
-  def) — SQLite cannot alter a column type, so recreate the table with the
-  column types the def carries.
+  compares declared types the way they read back on the dialect in force: the
+  affinity classes match (`INTEGER` accepts `INT`/`TINYINT`/`BIGINT` and the
+  servers' `integer`/`bigint`, `TEXT` accepts `varchar(100)`/`CLOB` and the
+  servers' `character varying`, `REAL` accepts `DOUBLE`/`FLOAT` and the servers'
+  `double precision`) and the date/time words travel together — on the servers
+  under their canonical catalog spellings (`timestamp without time zone` on
+  PostgreSQL; MySQL answers its `BOOLEAN` columns as `tinyint`). What refuses is
+  a column whose class differs (an `INTEGER` def over a `TEXT` column, a
+  `NUMERIC`/`DECIMAL` column under a `timestamp` def) — the diff does not alter
+  a column type, so recreate the table with the column types the def carries
+  (or write the ALTER by hand as a migration).
