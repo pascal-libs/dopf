@@ -370,9 +370,17 @@ type
     // counting - the OPF owns the target and frees it; QueryInterface
     // resolves through the class' interface table, so the work queue's
     // FillTarget (a Supports call) finds it
+    // the convention of IInterface's methods: stdcall on Windows, cdecl
+    // everywhere else - the signatures must match the interface exactly
+    {$IFDEF WINDOWS}
     function QueryInterface(constref IID: TGuid; out Obj): LongInt; stdcall;
     function _AddRef: LongInt; stdcall;
     function _Release: LongInt; stdcall;
+    {$ELSE}
+    function QueryInterface(constref IID: TGuid; out Obj): LongInt; cdecl;
+    function _AddRef: LongInt; cdecl;
+    function _Release: LongInt; cdecl;
+    {$ENDIF}
   public
     // AConnection is the OPF's connection, AUseUtf8 its query's codec
     // setting, AIdentityMap the OPF's identity map (nil outside a
@@ -465,9 +473,17 @@ type
     // IInterface of the COM IdOpfWorkTarget, by hand like
     // TdRelatedWriteTarget's: no reference counting, QueryInterface
     // through the class' interface table
+    // the convention of IInterface's methods: stdcall on Windows, cdecl
+    // everywhere else - the signatures must match the interface exactly
+    {$IFDEF WINDOWS}
     function QueryInterface(constref IID: TGuid; out Obj): LongInt; stdcall;
     function _AddRef: LongInt; stdcall;
     function _Release: LongInt; stdcall;
+    {$ELSE}
+    function QueryInterface(constref IID: TGuid; out Obj): LongInt; cdecl;
+    function _AddRef: LongInt; cdecl;
+    function _Release: LongInt; cdecl;
+    {$ENDIF}
   public
     // AConnection is the OPF's connection, AUseUtf8 its query's codec
     // setting, AEntity the owner entity of the call (not owned),
@@ -1673,8 +1689,13 @@ begin
   DoDelete(AEntity, True);
 end;
 
+{$IFDEF WINDOWS}
 function TdRelatedWriteTarget.QueryInterface(constref IID: TGuid;
   out Obj): LongInt; stdcall;
+{$ELSE}
+function TdRelatedWriteTarget.QueryInterface(constref IID: TGuid;
+  out Obj): LongInt; cdecl;
+{$ENDIF}
 begin
   if GetInterface(IID, Obj) then
     Result := 0
@@ -1682,13 +1703,21 @@ begin
     Result := -2147467262; // E_NOINTERFACE
 end;
 
+{$IFDEF WINDOWS}
 function TdRelatedWriteTarget._AddRef: LongInt; stdcall;
+{$ELSE}
+function TdRelatedWriteTarget._AddRef: LongInt; cdecl;
+{$ENDIF}
 begin
   // the OPF owns the target: no reference counting, like a TComponent's
   Result := -1;
 end;
 
+{$IFDEF WINDOWS}
 function TdRelatedWriteTarget._Release: LongInt; stdcall;
+{$ELSE}
+function TdRelatedWriteTarget._Release: LongInt; cdecl;
+{$ENDIF}
 begin
   Result := -1;
 end;
@@ -1945,8 +1974,13 @@ begin
   RunClear;
 end;
 
+{$IFDEF WINDOWS}
 function TdLinkSyncTarget.QueryInterface(constref IID: TGuid;
   out Obj): LongInt; stdcall;
+{$ELSE}
+function TdLinkSyncTarget.QueryInterface(constref IID: TGuid;
+  out Obj): LongInt; cdecl;
+{$ENDIF}
 begin
   if GetInterface(IID, Obj) then
     Result := 0
@@ -1954,12 +1988,20 @@ begin
     Result := -2147467262; // E_NOINTERFACE
 end;
 
+{$IFDEF WINDOWS}
 function TdLinkSyncTarget._AddRef: LongInt; stdcall;
+{$ELSE}
+function TdLinkSyncTarget._AddRef: LongInt; cdecl;
+{$ENDIF}
 begin
   Result := -1;
 end;
 
+{$IFDEF WINDOWS}
 function TdLinkSyncTarget._Release: LongInt; stdcall;
+{$ELSE}
+function TdLinkSyncTarget._Release: LongInt; cdecl;
+{$ENDIF}
 begin
   Result := -1;
 end;

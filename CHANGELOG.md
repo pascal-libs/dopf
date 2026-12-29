@@ -10,6 +10,13 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- The relation write targets compile on Linux: the hand-implemented IInterface of
+  the COM IdOpfWorkTarget (QueryInterface/_AddRef/_Release on
+  TdRelatedWriteTarget and TdLinkSyncTarget) declared its methods stdcall, which
+  matches the interface on Windows only - FPC's IInterface is cdecl on the other
+  platforms and the compiler refused the classes. The three methods now take
+  stdcall under {$IFDEF WINDOWS} and cdecl elsewhere.
+
 - LoadWith eager-joins BelongsTo relations: a BelongsTo leg is a single LEFT JOIN
   of exactly the same shape as the HasMany/HasOne ones (the target's key column =
   the owner's reference column, the declaration's own sides), so the refusal
