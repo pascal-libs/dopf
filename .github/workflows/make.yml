@@ -20,10 +20,19 @@ jobs:
   build:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    continue-on-error: ${{ matrix.experimental }}
     strategy:
+      fail-fast: false
       matrix:
+        # The FPC/Lazarus toolchain comes from the runner image's apt
+        # repository, so the images are the version matrix: ubuntu-latest
+        # is the newest LTS the runners provide and the leg a release gate;
+        # ubuntu-22.04 carries an older apt toolchain and runs as an
+        # experimental, allowed-to-fail compatibility signal.
         os:
           - ubuntu-latest
+          - ubuntu-22.04
+        experimental: [false, true]
     steps:
     - name: Checkout
       uses: actions/checkout@v7
