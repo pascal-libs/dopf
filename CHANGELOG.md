@@ -10,6 +10,14 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- Page on the OPF: `Page(list, criteria, pageIndex, pageSize, total)` runs
+  two statements — `select count(*)` lands the where's row count in
+  `total`, then the paged select fills the list over the same where, the
+  criteria's order by and the broker's limit clause. A page index or size
+  below 1 refuses with `EdOpf` naming the argument, a criteria that
+  already carries a limit refuses (the page frame is the one limit of the
+  statement, never a silent override), and the dialects whose pagination
+  the broker refuses refuse like a criteria `Limit` does.
 - Count and Exists on the OPF: `Count(criteria)` renders `select count(*)`
   over the criteria's where (nil = the whole table, the nil rule of
   Find/List), `Exists(criteria)` answers `select 1` over the same where,

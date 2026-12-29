@@ -66,6 +66,9 @@ type
     procedure TestCountGoldenSql;
     procedure TestExistsTrueAndFalse;
     procedure TestExistsNilCriteria;
+    procedure TestPageTotalAndRows;
+    procedure TestPageBeyondLast;
+    procedure TestPageRefusals;
     procedure TestSqliteLimitClause;
     procedure TestLimitClauseClassification;
   end;
@@ -808,6 +811,100 @@ begin
   try
     AssertTrue('non-empty table', Opf.Exists(nil));
   finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestCriteria.TestPageTotalAndRows;
+var
+  Opf: TCrPersonOpf;
+  Persons: TCrPersonOpf.TEntities;
+  Crit: TdCriteria;
+  Total: Int64;
+begin
+  SeedPersons;
+  Opf := TCrPersonOpf.Create(FConnection, 'persons');
+  Persons := TCrPersonOpf.TEntities.Create;
+  Crit := TdCriteria.Create;
+  try
+    // person_1 matches person_1 and person_10..12 - a four-row family,
+    // newest id first, three to a page
+    Crit.Like('name', 'person_1%').OrderBy('id', False);
+    AssertTrue('page 1 has rows', Opf.Page(Persons, Crit, 1, 3, Total));
+    AssertEquals('page 1 total', 4, Total);
+    AssertEquals('page 1 rows', 3, Persons.Count);
+    AssertEquals('page 1 row 1', 12, Persons[0].Id);
+    AssertEquals('page 1 row 2', 11, Persons[1].Id);
+    AssertEquals('page 1 row 3', 10, Persons[2].Id);
+    Persons.Clear;
+    AssertTrue('page 2 has rows', Opf.Page(Persons, Crit, 2, 3, Total));
+    AssertEquals('page 2 total', 4, Total);
+    AssertEquals('page 2 rows', 1, Persons.Count);
+    AssertEquals('page 2 row 1', 1, Persons[0].Id);
+  finally
+    Crit.Free;
+    Persons.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestCriteria.TestPageBeyondLast;
+var
+  Opf: TCrPersonOpf;
+  Persons: TCrPersonOpf.TEntities;
+  Crit: TdCriteria;
+  Total: Int64;
+begin
+  SeedPersons;
+  Opf := TCrPersonOpf.Create(FConnection, 'persons');
+  Persons := TCrPersonOpf.TEntities.Create;
+  Crit := TdCriteria.Create;
+  try
+    Crit.OrderBy('id', True);
+    AssertFalse('page beyond the last is empty', Opf.Page(Persons, Crit, 5, 5, Total));
+    AssertEquals('total still counted', 12, Total);
+    AssertEquals('list stays empty', 0, Persons.Count);
+  finally
+    Crit.Free;
+    Persons.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestCriteria.TestPageRefusals;
+var
+  Opf: TCrPersonOpf;
+  Persons: TCrPersonOpf.TEntities;
+  Crit: TdCriteria;
+  Total: Int64;
+
+  procedure CheckRefused(const AMessage: string;
+    APage, APageSize: Integer);
+  begin
+    try
+      Opf.Page(Persons, Crit, APage, APageSize, Total);
+      Fail('Expected EdOpf: ' + AMessage);
+    except
+      on E: EdOpf do
+        AssertEquals('refusal', AMessage, E.Message);
+    end;
+  end;
+
+begin
+  SeedPersons;
+  Opf := TCrPersonOpf.Create(FConnection, 'persons');
+  Persons := TCrPersonOpf.TEntities.Create;
+  Crit := TdCriteria.Create;
+  try
+    CheckRefused('Page index must be 1 or higher, got 0.', 0, 5);
+    CheckRefused('Page size must be 1 or higher, got 0.', 1, 0);
+    Crit.Limit(5, 0);
+    CheckRefused(
+      'The criteria already carries a limit; a Page call frames its own.',
+      1, 5);
+  finally
+    Crit.Free;
+    Persons.Free;
     Opf.Free;
   end;
 end;

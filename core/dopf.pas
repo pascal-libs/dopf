@@ -687,6 +687,13 @@ type
     // portable over the dialects whose pagination the broker refuses
     function Count(ACriteria: TdCriteria = nil): Int64; virtual;
     function Exists(ACriteria: TdCriteria): Boolean; virtual;
+    // One call, two statements: the where's row count lands in ATotal,
+    // the paged select fills AEntities. APage and APageSize must be >= 1
+    // (refused by name otherwise); a criteria that already carries a
+    // Limit is refused - the page frame is the one limit of the
+    // statement, never a silent override
+    function Page(AEntities: TEntities; ACriteria: TdCriteria;
+      const APage, APageSize: Integer; out ATotal: Int64): Boolean; virtual;
     procedure Add(AEntity: T3;
       const AIgnorePrimaryKeys: Boolean = True); virtual;
     procedure Modify(AEntity: T3;
@@ -2968,6 +2975,54 @@ begin
   TdCriteriaBuilder.ApplyBindings(Bindings, FQuery.Params, FQuery.UseUtf8);
   FQuery.Open;
   Result := FQuery.Count > 0;
+end;
+
+function TdGOpf.Page(AEntities: TEntities; ACriteria: TdCriteria;
+  const APage, APageSize: Integer; out ATotal: Int64): Boolean;
+var
+  FS: string = '';
+  Bindings: TdParamBindings;
+  WhereSql, OrderSql: string;
+begin
+  // the page frame is the one limit of the statement: a criteria that
+  // already carries a limit is refused instead of silently overridden
+  if APage < 1 then
+    raise EdOpf.CreateFmt('Page index must be 1 or higher, got %d.', [APage]);
+  if APageSize < 1 then
+    raise EdOpf.CreateFmt('Page size must be 1 or higher, got %d.', [APageSize]);
+  if (ACriteria <> nil) and ACriteria.HasLimit then
+    raise EdOpf.Create(
+      'The criteria already carries a limit; a Page call frames its own.');
+  CheckTableName;
+  CheckEntities(AEntities);
+  // the where's row count first: ATotal answers "how many pages" without
+  // the caller paging through the rows to find out
+  SetSql('select count(*) from ' + FTable.Name);
+  WhereSql := TdCriteriaBuilder.BuildWhere(ACriteria, FFieldQuote, Bindings);
+  if WhereSql <> '' then
+    FQuery.SQL.Add('where ' + WhereSql);
+  TdCriteriaBuilder.ApplyBindings(Bindings, FQuery.Params, FQuery.UseUtf8);
+  FQuery.Open;
+  ATotal := FQuery.Fields[0].AsLargeInt;
+  // the page itself: the same where, the criteria's order by, the page's
+  // limit frame - a select without an order by has no page contract, so
+  // the caller who cares about stability orders the criteria
+  TSelectBuilder.MakeFields(FTable, FS, True, FFieldQuote);
+  SetSql('select ' + FS + ' from ' + FTable.Name);
+  if WhereSql <> '' then
+    FQuery.SQL.Add('where ' + WhereSql);
+  OrderSql := TdCriteriaBuilder.BuildOrderBy(ACriteria, FFieldQuote);
+  if OrderSql <> '' then
+    FQuery.SQL.Add('order by ' + OrderSql);
+  // the bindings refill by name: the count statement's placeholders are
+  // the ones this select carries
+  TdCriteriaBuilder.ApplyBindings(Bindings, FQuery.Params, FQuery.UseUtf8);
+  FQuery.SQL.Add(FQuery.Broker.LimitClause(APageSize,
+    (APage - 1) * APageSize));
+  FQuery.Open;
+  Result := FQuery.Count > 0;
+  if Result then
+    PopulateEntities(AEntities);
 end;
 
 procedure TdGOpf.Add(AEntity: T3; const AIgnorePrimaryKeys: Boolean);

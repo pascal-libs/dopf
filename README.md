@@ -495,6 +495,37 @@ criteria bindings travel with the UseUtf8 switch like every criteria
 read. Both are reads: no transaction is asked for, and a session's
 identity map is untouched by them.
 
+### Paging
+
+`Page(list, criteria, pageIndex, pageSize, total)` is Count and the page
+in one call: two statements run — `select count(*)` lands the where's row
+count in `total`, then the paged select fills `list` over the same where,
+the criteria's order by and the broker's limit clause (`LIMIT pageSize
+OFFSET (pageIndex-1)*pageSize`). The result is True when the page carries
+rows; a page beyond the last is an empty False with the total still
+counted.
+
+```pascal
+crit := TdCriteria.Create;
+try
+  crit.OrderBy('id');
+  PageIndex := 1;
+  while opf.Page(pers, crit, PageIndex, 50, Total) do
+    Inc(PageIndex); // Total comes back with the first call
+finally
+  crit.Free;
+end;
+```
+
+`pageIndex` and `pageSize` must be 1 or higher — anything below refuses
+with `EdOpf` naming the argument — and a criteria that already carries a
+`Limit` refuses too: the page frame is the one limit of the statement,
+never a silent override. On the dialects whose pagination the broker
+refuses (Firebird, MSSQL, Oracle, ...) the paged statement refuses like a
+criteria `Limit` does — the explicit-SQL `Search` path stays. A select
+without an order by has no page contract: order the criteria when the
+pages must be stable.
+
 ## Nullable types
 
 NULL and "empty" are different things: an `Amount` column can hold `NULL`
