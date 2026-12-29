@@ -61,6 +61,11 @@ type
     procedure TestFindListFillsEntityAndList;
     procedure TestFindNilCriteriaSelectsAll;
     procedure TestFindEmptyCriteriaSelectsAll;
+    procedure TestCountWholeTable;
+    procedure TestCountWithCriteria;
+    procedure TestCountGoldenSql;
+    procedure TestExistsTrueAndFalse;
+    procedure TestExistsNilCriteria;
     procedure TestSqliteLimitClause;
     procedure TestLimitClauseClassification;
   end;
@@ -710,6 +715,99 @@ begin
     Crit.Free;
     Persons.Free;
     E.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestCriteria.TestCountWholeTable;
+var
+  Opf: TCrPersonOpf;
+begin
+  SeedPersons;
+  Opf := TCrPersonOpf.Create(FConnection, 'persons');
+  try
+    AssertEquals('whole table', 12, Opf.Count);
+    AssertEquals('nil criteria', 12, Opf.Count(nil));
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestCriteria.TestCountWithCriteria;
+var
+  Opf: TCrPersonOpf;
+  Crit: TdCriteria;
+begin
+  SeedPersons;
+  Opf := TCrPersonOpf.Create(FConnection, 'persons');
+  Crit := TdCriteria.Create;
+  try
+    Crit.Eq('id', 5);
+    AssertEquals('single row', 1, Opf.Count(Crit));
+    Crit.Free;
+    Crit := TdCriteria.Create;
+    Crit.Like('name', 'person_1%');
+    AssertEquals('like family', 4, Opf.Count(Crit));
+    Crit.Free;
+    Crit := TdCriteria.Create;
+    Crit.IsNull('age');
+    AssertEquals('null ages', 4, Opf.Count(Crit));
+  finally
+    Crit.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestCriteria.TestCountGoldenSql;
+var
+  Opf: TCrPersonOpf;
+  Crit: TdCriteria;
+begin
+  SeedPersons;
+  Opf := TCrPersonOpf.Create(FConnection, 'persons');
+  Crit := TdCriteria.Create;
+  try
+    Crit.Eq('id', 5);
+    Opf.Count(Crit);
+    // TStrings.Text ends every line with a line break, the last one too
+    AssertEquals('count sql', 'select count(*) from persons' + LineEnding +
+      'where id = :d_c0' + LineEnding, Opf.Query.SQL.Text);
+  finally
+    Crit.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestCriteria.TestExistsTrueAndFalse;
+var
+  Opf: TCrPersonOpf;
+  Crit: TdCriteria;
+begin
+  SeedPersons;
+  Opf := TCrPersonOpf.Create(FConnection, 'persons');
+  Crit := TdCriteria.Create;
+  try
+    Crit.Eq('id', 7);
+    AssertTrue('existing row', Opf.Exists(Crit));
+    Crit.Free;
+    Crit := TdCriteria.Create;
+    Crit.Eq('id', 99);
+    AssertFalse('missing row', Opf.Exists(Crit));
+  finally
+    Crit.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestCriteria.TestExistsNilCriteria;
+var
+  Opf: TCrPersonOpf;
+begin
+  SeedPersons;
+  Opf := TCrPersonOpf.Create(FConnection, 'persons');
+  try
+    AssertTrue('non-empty table', Opf.Exists(nil));
+  finally
     Opf.Free;
   end;
 end;

@@ -681,6 +681,12 @@ type
     function List(AEntities: TEntities; AParams: TObject = nil;
       const ASql: string = ''): Boolean; overload; virtual;
     function List(AEntities: TEntities; ACriteria: TdCriteria): Boolean; overload; virtual;
+    // Reads without an entity: ACriteria = nil is the whole table, the
+    // same nil rule the Find/List overloads follow; a criteria contributes
+    // its where only. Exists adds no LIMIT clause - the statement stays
+    // portable over the dialects whose pagination the broker refuses
+    function Count(ACriteria: TdCriteria = nil): Int64; virtual;
+    function Exists(ACriteria: TdCriteria): Boolean; virtual;
     procedure Add(AEntity: T3;
       const AIgnorePrimaryKeys: Boolean = True); virtual;
     procedure Modify(AEntity: T3;
@@ -2927,6 +2933,41 @@ begin
   Result := FQuery.Count > 0;
   if Result then
     PopulateEntities(AEntities);
+end;
+
+function TdGOpf.Count(ACriteria: TdCriteria): Int64;
+var
+  Bindings: TdParamBindings;
+  WhereSql: string;
+begin
+  // the nil rule of InternalCriteriaFind: no criteria, no where - the
+  // statement is the whole-table count
+  CheckTableName;
+  SetSql('select count(*) from ' + FTable.Name);
+  WhereSql := TdCriteriaBuilder.BuildWhere(ACriteria, FFieldQuote, Bindings);
+  if WhereSql <> '' then
+    FQuery.SQL.Add('where ' + WhereSql);
+  TdCriteriaBuilder.ApplyBindings(Bindings, FQuery.Params, FQuery.UseUtf8);
+  FQuery.Open;
+  Result := FQuery.Fields[0].AsLargeInt;
+end;
+
+function TdGOpf.Exists(ACriteria: TdCriteria): Boolean;
+var
+  Bindings: TdParamBindings;
+  WhereSql: string;
+begin
+  // 'select 1' without a limit clause: the broker's LimitClause would
+  // refuse the dialects whose pagination differs, and the read answers
+  // the same question through the where alone
+  CheckTableName;
+  SetSql('select 1 from ' + FTable.Name);
+  WhereSql := TdCriteriaBuilder.BuildWhere(ACriteria, FFieldQuote, Bindings);
+  if WhereSql <> '' then
+    FQuery.SQL.Add('where ' + WhereSql);
+  TdCriteriaBuilder.ApplyBindings(Bindings, FQuery.Params, FQuery.UseUtf8);
+  FQuery.Open;
+  Result := FQuery.Count > 0;
 end;
 
 procedure TdGOpf.Add(AEntity: T3; const AIgnorePrimaryKeys: Boolean);

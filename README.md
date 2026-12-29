@@ -468,6 +468,33 @@ Notes:
   the criteria API cannot express goes there, not into `Find`.
 - The demo in `demos/query` uses the criteria API with no SQL strings.
 
+### Count and Exists
+
+`Count(criteria)` answers the number of rows the criteria selects —
+`select count(*) from <table>` over the criteria's WHERE, read as Int64.
+`Exists(criteria)` answers whether at least one row matches —
+`select 1 from <table>` over the same WHERE, deliberately without a
+LIMIT clause, so the statement stays portable over the dialects whose
+pagination the broker refuses. The nil rule of Find/List applies to
+both: nil (or an empty criteria) is the whole table.
+
+```pascal
+crit := TdCriteria.Create;
+try
+  crit.Like('name', '%a%');
+  WriteLn('Matches: ', opf.Count(crit));
+  WriteLn('Any match: ', opf.Exists(crit));
+finally
+  crit.Free;
+end;
+```
+
+Every OPF flavor carries the two — the plain and relational OPFs, the
+entity-level facades and the session OPFs inherit them — and the
+criteria bindings travel with the UseUtf8 switch like every criteria
+read. Both are reads: no transaction is asked for, and a session's
+identity map is untouched by them.
+
 ## Nullable types
 
 NULL and "empty" are different things: an `Amount` column can hold `NULL`
