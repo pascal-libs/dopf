@@ -2,6 +2,8 @@
 
 [![Make](https://github.com/pascal-libs/dopf/actions/workflows/make.yml/badge.svg)](https://github.com/pascal-libs/dopf/actions/workflows/make.yml)
 
+English | [Русский](README.ru.md)
+
 ## General description
 Sleek, intuitive, and fast object persistence (OPF / ORM) for faster and easier database development.
 It is designed to simplify working with databases by allowing developers to interact with data at the object level, which makes the code cleaner and more understandable.

@@ -10,6 +10,9 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- The README in Russian: `README.ru.md` mirrors the English README section
+  for section — prose translated, code and identifiers untouched — with a
+  language switcher at the top of both files.
 - Save on the OPF - the insert-or-update by key: an unset key (`''` or `0`
   on the first primary key property, the decision SaveWithRelations has
   made for its main entity all along) is a new row the Add path inserts
