@@ -237,6 +237,7 @@ type
     procedure TestDeferredSaveWithRelationsWritesChildrenAtFlush;
     procedure TestDeferredBelongsToChildKeyReachesOwnerAtFlush;
     procedure TestDeferredLinkSyncRunsAfterChildInserts;
+    procedure TestDeferredCascadeQueuesChildrenThenOwner;
     procedure TestScopeRollbackRestoresFlushedInsert;
     procedure TestScopeRollbackRestoresFlushedUpdate;
     procedure TestScopeRollbackRequeuesFlushedDelete;
@@ -2076,6 +2077,71 @@ begin
   AssertEquals('the kept pair is tag 1', 1,
     DbScalar('select count(*) from uowpersontags where tagid = 1'));
   AssertEquals('the target rows are untouched', 2,
+    DbScalar('select count(*) from uowtags'));
+end;
+
+procedure TTestSessionUow.TestDeferredCascadeQueuesChildrenThenOwner;
+var
+  RelOpf: TUowPersonRelOpf;
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    // the person's BelongsToMany relation: the cascade clears its link
+    // rows, the target rows live on
+    Q.SQL.Text := 'create table uowtags (id integer primary key, name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowpersontags (personid integer not null, ' +
+      'tagid integer not null, primary key (personid, tagid))';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowtags (id, name) values (1, ''a'')';
+    Q.Execute;
+    Q.SQL.Text :=
+      'insert into uowpersontags (personid, tagid) values (1, 1)';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowperson (id, name) values (1, ''Cascaded'')';
+    Q.Execute;
+    Q.SQL.Text :=
+      'insert into uoworder (id, personid, amount) values (1, 1, 10), (2, 1, 20)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Id := 1;
+  StartCounting;
+  RelOpf.DeleteWithCascade;
+  // the cascade walk loads the children at once (the database is what a
+  // cascade deletes by) - one SELECT ran - but no write went out: the
+  // deletes queue like every deferred write
+  AssertEquals('the children were loaded', 1, SqlCount('SELECT'));
+  AssertEquals('no writes ran while deferred', 0,
+    SqlCount('DELETE FROM') + SqlCount('INSERT INTO') + SqlCount('UPDATE'));
+  AssertEquals('the owner row is still there', 1,
+    DbScalar('select count(*) from uowperson'));
+  AssertEquals('the children are still there', 2,
+    DbScalar('select count(*) from uoworder'));
+  FSess.Flush;
+  // the children's deletes ran before the owner's: the delete phase
+  // keeps the enqueue order, and the walk enqueued deepest first
+  AssertTrue('children delete before owner',
+    SqlIndex('DELETE FROM uoworder') < SqlIndex('DELETE FROM uowperson'));
+  AssertEquals('the owner row is gone', 0,
+    DbScalar('select count(*) from uowperson'));
+  AssertEquals('the children are gone', 0,
+    DbScalar('select count(*) from uoworder'));
+  // the person's link rows went with the person, the tag row lives on
+  AssertEquals('the link rows are gone', 0,
+    DbScalar('select count(*) from uowpersontags'));
+  AssertEquals('the tag row lives on', 1,
     DbScalar('select count(*) from uowtags'));
 end;
 

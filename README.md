@@ -360,9 +360,20 @@ Loading:
   children through their write targets, the link sync as one entry of the delete
   phase — the diff recomputes itself at Flush, so it sees the keys the same flush's
   inserts have just read back (see *Deferred writes*).
-- `DeleteWithCascade` removes the main row; the cascade over the relations is not
-  implemented yet (a TODO in the source) — delete the children yourself or let the
-  database's `ON DELETE CASCADE` do it.
+- `DeleteWithCascade` deletes the entity's row and, over the declared relations,
+  everything that hangs off it in the database. The owner must carry a key (an
+  unset one refuses with `EdOpf` — the relations are resolved by it). The walk
+  reads the database, not the loaded relation values: every HasMany/HasOne relation
+  whose target inherits `TdRelationalEntity` has its rows loaded (the lazy loader's
+  own SELECT), recursed into depth-first and deleted post-order — the deepest rows
+  go first, the owner's row last, through `Remove`. Every BelongsToMany relation of
+  every deleted row clears its link rows (the target rows live on), every BelongsTo
+  target is left alone, a plain-target relation is left to the database's own
+  `ON DELETE` rules, rows met over two paths die once and a cycle of relations ends
+  at the visited set. Under a deferred session the loads run at once and the
+  deletes queue — grandchildren, children and owner land in the delete phase in
+  that order. Wrap the call in a transaction (`RunInTransaction` or the session)
+  when atomicity matters: the cascade runs no transaction management of its own.
 
 The section below covers `LoadWith`, the one-query eager JOIN of the HasMany/HasOne
 relations; `BelongsTo` and `BelongsToMany` load through the lazy and the batch loaders

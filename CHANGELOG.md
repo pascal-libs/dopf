@@ -10,6 +10,24 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- DeleteWithCascade deletes the cascade for real: the owner's key is required (an
+  unset one refuses with EdOpf - the relations are resolved by it), and the walk
+  reads the database, not the loaded relation values - every HasMany/HasOne
+  relation whose target is relational has its rows loaded behind the foreign key
+  (the lazy loader's own SELECT), recursed into depth-first and deleted
+  post-order, so the deepest rows go first and the owner's row goes last through
+  the ordinary Remove. Every BelongsToMany relation of every deleted row clears
+  its link rows (one DELETE of the owner's pairs; the target rows live on), every
+  BelongsTo target is left alone, a plain-target relation is left to the
+  database's own ON DELETE rules, rows met over two paths die once (the visited
+  set of class name + framed key) and a cycle of relations ends. Under a deferred
+  session the loads run at once and the deletes queue - grandchildren, children
+  and owner land in the delete phase in that order, the link clears among them as
+  ClearOnly jobs of the link-sync target; the entity-level facade gains the
+  argument-less DeleteWithCascade next to SaveWithRelations. The cascade runs no
+  transaction management of its own - wrap it in a transaction when atomicity
+  matters.
+
 - SaveWithRelations writes the whole graph: the BelongsTo targets save first and
   the owner's reference property takes the target's key (only into a still-unset
   property), the main entity writes by the rule of Save, then the HasOne targets

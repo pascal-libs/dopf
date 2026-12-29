@@ -385,6 +385,9 @@ type
     // The immediate write: runs the body directly, the exceptions fly
     // like they do out of Add/Modify; AInsert carries the key decision
     procedure WriteNow(AEntity: TObject; const AInsert: Boolean);
+    // The immediate delete: runs the body directly, the exceptions fly
+    // (the cascade's immediate path)
+    procedure DeleteNow(AEntity: TObject);
   end;
 
   { TdLinkSyncTarget - the deferred executor of the BelongsToMany link
@@ -420,6 +423,11 @@ type
     FWriteApplied: Boolean;
     FWritten: string;
     FStatementEpoch: Integer;
+    // True when the job clears every pair of the owner instead of diffing
+    // (the cascade's shape): the DeleteWithCascade walk runs it for every
+    // BelongsToMany relation of every row it deletes - a deleted row's
+    // links go with it, the target rows live on
+    FClearOnly: Boolean;
     // The declaration of FRelationName on the entity's class metadata;
     // refused by name when the relation is gone (the metadata is final
     // once built, so this refuses only a job that outlived its recipe)
@@ -427,6 +435,10 @@ type
     // The framed key of AEntity by its metadata primary keys, '' when a
     // key property is missing or carries no value
     function IdentityKeyOf(AEntity: TObject): string;
+    // The clear of the cascade shape: one DELETE of every pair of the
+    // owner, no diff, no refusal on a missing target - the owner key is
+    // all the statement needs
+    procedure RunClear;
     // The diff itself: the current pairs of the owner are read fresh from
     // the link table, the surplus ones are deleted per pair, the missing
     // ones inserted per pair - statements over the declaration's own
@@ -447,6 +459,9 @@ type
     function TakeFailure(out AMsg: string; out AApplied: Boolean): TClass;
     function WrittenSnapshot: string;
     function StatementEpoch: Integer;
+    // The cascade's shape: when True the queued entry clears every pair
+    // of the owner instead of diffing (see FClearOnly)
+    property ClearOnly: Boolean read FClearOnly write FClearOnly;
     // IInterface of the COM IdOpfWorkTarget, by hand like
     // TdRelatedWriteTarget's: no reference counting, QueryInterface
     // through the class' interface table
@@ -461,6 +476,9 @@ type
       AEntity: TObject; const ARelationName: string);
     // The immediate sync: runs the diff directly, the exceptions fly
     procedure RunSyncNow;
+    // The immediate clear: runs the cascade's one DELETE directly, the
+    // exceptions fly
+    procedure RunClearNow;
   end;
 
   { TdGRelationalOpf - extended OPF with relation support }
@@ -516,6 +534,33 @@ type
     // updates of the same Flush, so the diff sees the keys the child
     // writes of the same call have just read back
     procedure QueueLinkSync(ARelation: TdRelationInfo; AOwner: T3);
+    // Deletes one related entity of the cascade walk: immediate through a
+    // fresh target, deferred through an owned one whose delete executor
+    // the queue entry stores (the owner entity travels along for the
+    // write target's constructor - a delete needs no propagation)
+    procedure DeleteChild(ARelation: TdRelationInfo; AChild: TObject;
+      AOwner: TObject);
+    // Clears every link row of AOwner for ARelation (the cascade's
+    // BelongsToMany branch): deferred as one ClearOnly delete-kind entry,
+    // immediate as one statement
+    procedure ClearBelongsToMany(ARelation: TdRelationInfo; AOwner: TObject);
+    // The walk of the cascade: for every HasMany/HasOne relation of the
+    // entity's class metadata whose target is relational, the rows the
+    // database actually holds behind the foreign key are loaded (the
+    // loaded relation values are not consulted - the database is the
+    // truth a cascade deletes by), recursed into depth-first and deleted
+    // post-order, so the deepest rows go first; every BelongsToMany
+    // relation clears its link rows (the target rows live on) and every
+    // BelongsTo target is left alone. A plain-target relation is left to
+    // the database's own ON DELETE rules. AVisited guards the rows
+    // already met (className + framed key), so two paths to one row
+    // delete it once and a cycle of relations ends
+    procedure CascadeInto(AEntity: TObject; AVisited: TStringList);
+    // The visited-set entry of AEntity: its class name plus the framed
+    // metadata key, '' when the class is not relational or a key property
+    // is missing or unset (an unidentified row is left unguarded - it has
+    // no key to recurse by, so its own walk is empty and bounded)
+    function VisitedKeyOf(AEntity: TObject): string;
   public
     destructor Destroy; override;
     // Loading related data
@@ -614,7 +659,29 @@ type
     // identity-map maintenance with their writes.
     procedure SaveWithRelations(AEntity: T3);
 
-    // Cascade deletion
+    // Cascade deletion: deletes the entity's row and, over the class'
+    // declared relations, everything that hangs off it in the database.
+    // The owner must carry a key - the relations are resolved by it, and
+    // an unset one refuses with EdOpf naming the entity.
+    //
+    // The walk reads the database, not the loaded relation values: for
+    // every HasMany/HasOne relation of the class metadata, the rows behind
+    // the foreign key are loaded (the lazy loader's own SELECT), recursed
+    // into depth-first and deleted post-order - the deepest rows go
+    // first, the owner's row goes last, through Remove (its deferred
+    // behavior and identity-map eviction included). Every BelongsToMany
+    // relation of every deleted row clears its link rows (one DELETE of
+    // the owner's pairs; the target rows live on, like Django's m2m) and
+    // every BelongsTo target is left alone. Rows met over two paths die
+    // once; a cycle of relations ends at the visited set. The relations'
+    // targets must inherit TdRelationalEntity (the metadata carries their
+    // keys); a child whose key components are not all published stops its
+    // own walk (nothing to recurse by) but is still deleted. Under a
+    // deferred session the loads run at once and the deletes queue -
+    // grandchildren, children and owner land in the delete phase in that
+    // order, the link clears among them; the write events fire for the
+    // deleted rows through their write targets' protocol, no exceptions
+    // cross the executor frames.
     procedure DeleteWithCascade(AEntity: T3);
   end;
 
@@ -652,6 +719,8 @@ type
     function GetRelatedObjectList(aEntity: T3; const ARelationName: string): TObjectList;
     function GetRelatedObjectListForEntity(AEntity: T3; const ARelationName: string): TObjectList;
     procedure SaveWithRelations;
+    // Cascade deletion over the entity, see TdGRelationalOpf.DeleteWithCascade
+    procedure DeleteWithCascade;
   end;
 
   { Typed helper classes for safe type casting }
@@ -1593,6 +1662,11 @@ begin
     DoUpdate(AEntity, True);
 end;
 
+procedure TdRelatedWriteTarget.DeleteNow(AEntity: TObject);
+begin
+  DoDelete(AEntity, True);
+end;
+
 function TdRelatedWriteTarget.QueryInterface(constref IID: TGuid;
   out Obj): LongInt; stdcall;
 begin
@@ -1669,6 +1743,30 @@ begin
   // the transaction the statement ran in, noted right after it - the
   // journal records it, so a rollback puts the entry back for a re-run
   FStatementEpoch := FConnection.TransactionsEnded;
+end;
+
+procedure TdLinkSyncTarget.RunClear;
+var
+  Rel: TdRelationInfo;
+  OwnerKey: string;
+  Q: T2;
+begin
+  Rel := Relation;
+  OwnerKey := GetKeyPropValue(FEntity, Rel.LocalKey);
+  if (OwnerKey = '') or (OwnerKey = '0') then
+    Exit; // nothing to clear for an owner without a key
+  Q := T2.Create(FConnection);
+  try
+    Q.SQL.Text := 'delete from ' + Rel.MappingTable + ' where ' +
+      Rel.LocalColumn + ' = :d_link_owner';
+    Q.Params.CreateParam(ftUnknown, 'd_link_owner', ptInput).AsString := OwnerKey;
+    Q.Execute;
+    // the transaction the statement ran in, noted right after it - the
+    // journal records it, so a rollback puts the entry back for a re-run
+    FStatementEpoch := FConnection.TransactionsEnded;
+  finally
+    Q.Free;
+  end;
 end;
 
 procedure TdLinkSyncTarget.RunDiff;
@@ -1773,7 +1871,10 @@ begin
     Exit;
   end;
   try
-    RunDiff;
+    if FClearOnly then
+      RunClear
+    else
+      RunDiff;
     // ran clean: the sync is done, whether it wrote statements or not.
     // A failure leaves the flag False - the entry stays queued for the
     // retry, and the retry's diff recomputes itself, so the pairs an
@@ -1831,6 +1932,11 @@ end;
 procedure TdLinkSyncTarget.RunSyncNow;
 begin
   RunDiff;
+end;
+
+procedure TdLinkSyncTarget.RunClearNow;
+begin
+  RunClear;
 end;
 
 function TdLinkSyncTarget.QueryInterface(constref IID: TGuid;
@@ -3215,9 +3321,178 @@ begin
     Target.DeleteExecutor, Target);
 end;
 
-procedure TdGRelationalOpf.DeleteWithCascade(AEntity: T3);
+function TdGRelationalOpf.VisitedKeyOf(AEntity: TObject): string;
+var
+  Meta: TdClassMetadata;
+  I: Integer;
+  V: string;
 begin
-  // TODO: Implement cascade deletion
+  Result := '';
+  if not AEntity.ClassType.InheritsFrom(TdRelationalEntity) then
+    Exit;
+  Meta := TdMetadataRegistry.MetadataFor(AEntity.ClassType);
+  for I := 0 to Pred(Meta.PrimaryKeys.Count) do
+  begin
+    V := GetKeyPropValue(AEntity, Meta.PrimaryKeys[I]);
+    if (V = '') or (V = '0') then
+      Exit('');
+    Result := Result + dFrameKeyComponent(V);
+  end;
+  // the class name keeps two classes' identical keys apart
+  Result := AEntity.ClassName + '|' + Result;
+end;
+
+procedure TdGRelationalOpf.DeleteChild(ARelation: TdRelationInfo;
+  AChild: TObject; AOwner: TObject);
+var
+  Target: TRelatedTarget;
+begin
+  Target := TRelatedTarget.Create(Connection, Query.UseUtf8, IdentityMap,
+    ARelation, AOwner);
+  if (WorkQueue <> nil) and WorkQueue.GetDeferred then
+  begin
+    // the target must outlive the call - its executor runs at Flush, in
+    // the delete phase, after the entries the deeper rows queued
+    OwnRelatedTarget(Target);
+    WorkQueue.EnqueueDelete(AChild, AChild.ClassType, True,
+      Target.DeleteExecutor, Target);
+  end
+  else
+  begin
+    try
+      Target.DeleteNow(AChild);
+    finally
+      Target.Free;
+    end;
+  end;
+end;
+
+procedure TdGRelationalOpf.ClearBelongsToMany(ARelation: TdRelationInfo;
+  AOwner: TObject);
+var
+  Target: TLinkSyncTarget;
+begin
+  Target := TLinkSyncTarget.Create(Connection, Query.UseUtf8, AOwner,
+    ARelation.PropertyName);
+  Target.ClearOnly := True;
+  if (WorkQueue <> nil) and WorkQueue.GetDeferred then
+  begin
+    OwnRelatedTarget(Target);
+    // one delete-kind entry: the pairs of the owner go at Flush, with the
+    // deletes of the rows the walk queued
+    WorkQueue.EnqueueDelete(Target, TLinkSyncTarget, False,
+      Target.DeleteExecutor, Target);
+  end
+  else
+  begin
+    try
+      Target.RunClearNow;
+    finally
+      Target.Free;
+    end;
+  end;
+end;
+
+procedure TdGRelationalOpf.CascadeInto(AEntity: TObject;
+  AVisited: TStringList);
+var
+  Meta: TdClassMetadata;
+  RelInfo: TdRelationInfo;
+  RelEntity: IdRelationalEntity;
+  Key, TargetTableName, ParamName, ChildKey: string;
+  Q: T2;
+  Child: TObject;
+  I, Idx: Integer;
+begin
+  if not Supports(AEntity, IdRelationalEntity, RelEntity) then
+    Exit; // a plain entity carries no relation map: nothing to walk
+  Meta := TdMetadataRegistry.MetadataFor(AEntity.ClassType);
+  for I := 0 to Meta.Relations.Count - 1 do
+  begin
+    RelInfo := Meta.Relations[I];
+    case RelInfo.RelationType of
+      rtOneToMany, rtOneToOne:
+        begin
+          // a plain target carries no metadata: its children cannot be
+          // identified or deleted by the library - the relation is left
+          // to the database's own ON DELETE rules (or the user)
+          if not RelInfo.TargetClass.InheritsFrom(TdRelationalEntity) then
+            Continue;
+          // the rows the database holds behind the foreign key - the
+          // lazy loader's own SELECT, not the relation's loaded value
+          Key := GetKeyPropValue(AEntity, RelInfo.LocalKey);
+          if (Key = '') or (Key = '0') then
+            Continue;
+          TargetTableName := RelInfo.TargetTableName;
+          if TargetTableName.IsEmpty then
+            TargetTableName := GetTableNameForClass(RelInfo.TargetClass);
+          Q := T2.Create(FConnection);
+          try
+            Q.SQL.Text := TdRelationSelectBuilder.BuildSelect(TargetTableName,
+              RelInfo.ForeignKey, True);
+            ParamName := TdRelationSelectBuilder.SelectParamName(RelInfo.ForeignKey);
+            Q.Params.CreateParam(ftUnknown, ParamName, ptInput).AsString := Key;
+            Q.Open;
+            while not Q.EOF do
+            begin
+              // RelatedRowInstance resolves the row to the identity map's
+              // instance when a session tracks it, like every load
+              Child := RelatedRowInstance(RelInfo.TargetClass, Q.Fields, nil, '');
+              ChildKey := VisitedKeyOf(Child);
+              if (ChildKey = '') or (not AVisited.Find(ChildKey, Idx)) then
+              begin
+                if ChildKey <> '' then
+                  AVisited.Add(ChildKey);
+                // depth first: the rows this child holds go before it
+                CascadeInto(Child, AVisited);
+                DeleteChild(RelInfo, Child, AEntity);
+              end;
+              Q.Next;
+            end;
+          finally
+            Q.Free;
+          end;
+        end;
+      rtManyToMany:
+        // a deleted row's links go with it, the target rows live on
+        ClearBelongsToMany(RelInfo, AEntity);
+      rtManyToOne:
+        ; // the referenced rows live on
+    end;
+  end;
+end;
+
+procedure TdGRelationalOpf.DeleteWithCascade(AEntity: T3);
+var
+  Visited: TStringList;
+  K: string;
+begin
+  // the relations are resolved by the owner's key: an unset one would
+  // walk nothing and delete by nothing
+  if FTable.PrimaryKeys.Count < 1 then
+    raise EdOpf.CreateFmt('Table "%s" declares no primary keys: the cascade resolves its relations by them.',
+      [FTable.Name]);
+  K := GetKeyPropValue(AEntity, FTable.PrimaryKeys[0]);
+  if (K = '') or (K = '0') then
+    raise EdOpf.CreateFmt('Entity "%s" carries no key: the cascade resolves its relations by it.',
+      [AEntity.ClassName]);
+
+  Visited := TStringList.Create;
+  try
+    Visited.CaseSensitive := True;
+    Visited.Sorted := True;
+    Visited.Duplicates := dupIgnore;
+    // the owner itself starts guarded, so a relation cycle cannot walk
+    // back into it
+    K := VisitedKeyOf(AEntity);
+    if K <> '' then
+      Visited.Add(K);
+    CascadeInto(AEntity, Visited);
+  finally
+    Visited.Free;
+  end;
+  // the owner's row goes last, through the ordinary Remove: its deferred
+  // behavior and identity-map eviction included
   Remove(AEntity);
 end;
 
@@ -3349,6 +3624,11 @@ end;
 procedure TdGRelationalEntityOpf.SaveWithRelations;
 begin
   RelEngine.SaveWithRelations(FEntity);
+end;
+
+procedure TdGRelationalEntityOpf.DeleteWithCascade;
+begin
+  RelEngine.DeleteWithCascade(FEntity);
 end;
 
 { TdGRelatedObjectHelper }

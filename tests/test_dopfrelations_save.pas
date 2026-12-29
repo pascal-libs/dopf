@@ -15,11 +15,13 @@ type
   private
     FId: Int64;
     FName: string;
+    FCompanyId: Int64;
   public
     procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
   published
     property Id: Int64 read FId write FId;
     property Name: string read FName write FName;
+    property CompanyId: Int64 read FCompanyId write FCompanyId;
   end;
 
   { TSaveOrder }
@@ -34,6 +36,45 @@ type
     property Id: Int64 read FId write FId;
     property PersonId: Int64 read FPersonId write FPersonId;
     property Amount: Double read FAmount write FAmount;
+  end;
+
+  { TSaveCompany - the BelongsTo target: a cascade of the person leaves
+    the company the person references alive }
+  TSaveCompany = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+  end;
+
+  { TSaveLine - the grandchild: a cascade of the person deletes the
+    orders' lines before the orders themselves }
+  TSaveLine = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FOrderId: Int64;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property OrderId: Int64 read FOrderId write FOrderId;
+  end;
+
+  { TSaveCoupon - the BelongsToMany target of an order: a cascade of the
+    person clears the orders' link rows, the coupons live on }
+  TSaveCoupon = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
   end;
 
   { TSaveProfile - the HasOne target: the owner's key travels into its
@@ -121,6 +162,10 @@ type
     procedure TestBelongsToManySyncIsIdempotent;
     procedure TestBelongsToManyKeylessTargetRefuses;
     procedure TestPlainTargetChildRefuses;
+    procedure TestCascadeDeletesChildrenRecursively;
+    procedure TestCascadeSparesReferencedRows;
+    procedure TestCascadeRefusesOwnerWithoutKey;
+    procedure TestEntityOpfCascadeForwards;
   end;
 
 implementation
@@ -136,6 +181,9 @@ begin
   HasMany('Orders', TSaveOrder, 'orders', 'personid', 'id');
   HasOne('Profile', TSaveProfile, 'profiles', 'personid', 'id');
   BelongsToMany('Tags', TSaveTag, 'tags', 'person_tags', 'tag_id', 'person_id', 'id');
+  // the company the person works for: a cascade of the person leaves it
+  // alive (a BelongsTo target is referenced, not owned)
+  BelongsTo('Company', TSaveCompany, 'company', 'id', 'companyid');
 end;
 
 { TSaveOrder }
@@ -143,6 +191,31 @@ end;
 procedure TSaveOrder.ConfigureRelations(ARelations: TdRelationList);
 begin
   BelongsTo('Person', TSavePerson, 'person', 'id', 'personid');
+  // the cascade of the order deletes its lines; the coupons are linked
+  // over a mapping table: the links go, the coupons stay
+  HasMany('Lines', TSaveLine, 'order_lines', 'orderid', 'id');
+  BelongsToMany('Coupons', TSaveCoupon, 'coupons', 'order_coupons', 'couponid', 'orderid', 'id');
+end;
+
+{ TSaveCompany }
+
+procedure TSaveCompany.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the person names this relation from its side
+end;
+
+{ TSaveLine }
+
+procedure TSaveLine.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the order names this relation from its side
+end;
+
+{ TSaveCoupon }
+
+procedure TSaveCoupon.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the order names this relation from its side
 end;
 
 { TSaveProfile }
@@ -182,7 +255,8 @@ begin
   Q := TdSQLdbQuery.Create(FCon);
   try
     Q.SQL.Text :=
-      'create table person (id integer primary key autoincrement, name varchar(100))';
+      'create table person (id integer primary key autoincrement, ' +
+      'name varchar(100), companyid integer)';
     Q.Execute;
     // the column names are the published property names, lowercased: the
     // child writes go over class-driven statements that name the columns
@@ -203,6 +277,22 @@ begin
     Q.SQL.Text :=
       'create table person_tags (person_id integer not null, ' +
       'tag_id integer not null, primary key (person_id, tag_id))';
+    Q.Execute;
+    // the cascade fixture: the company a person references, the orders'
+    // lines (the grandchildren a cascade deletes first) and the orders'
+    // coupons over their link table
+    Q.SQL.Text :=
+      'create table company (id integer primary key autoincrement, name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table order_lines (id integer primary key autoincrement, orderid integer)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table coupons (id integer primary key autoincrement, name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table order_coupons (orderid integer not null, ' +
+      'couponid integer not null, primary key (orderid, couponid))';
     Q.Execute;
   finally
     Q.Free;
@@ -594,6 +684,97 @@ begin
     EntityOpf.Free;
   end;
   AssertSinglePerson('Wrapped');
+end;
+
+procedure TTestSaveWithRelations.TestCascadeDeletesChildrenRecursively;
+var
+  Person: TSavePerson;
+begin
+  Exec('insert into tags (name) values (''a''), (''b'')');
+  Exec('insert into person (name) values (''Cascaded'')');
+  Exec('insert into orders (id, personid, amount) values (1, 1, 10), (2, 1, 20)');
+  Exec('insert into order_lines (id, orderid) values (1, 1), (2, 1), (3, 2)');
+  Exec('insert into profiles (personid, bio) values (1, ''the bio'')');
+  Exec('insert into person_tags (person_id, tag_id) values (1, 1), (1, 2)');
+  Person := TSavePerson.Create;
+  try
+    Person.Id := 1;
+    FOpf.DeleteWithCascade(Person);
+    AssertEquals('The person row is gone', 0, Scalar('select count(*) from person'));
+    AssertEquals('The orders are gone', 0, Scalar('select count(*) from orders'));
+    // the grandchildren went before the orders: the whole subtree is out
+    AssertEquals('The lines are gone', 0,
+      Scalar('select count(*) from order_lines'));
+    AssertEquals('The profile is gone', 0, Scalar('select count(*) from profiles'));
+    // the person's link rows went with the person
+    AssertEquals('The person''s link rows are gone', 0, LinkCount(1));
+    // the linked target rows live on
+    AssertEquals('The tags live on', 2, Scalar('select count(*) from tags'));
+  finally
+    Person.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestCascadeSparesReferencedRows;
+var
+  Person: TSavePerson;
+begin
+  Exec('insert into company (id, name) values (1, ''ACME'')');
+  Exec('insert into coupons (id, name) values (1, ''SPRING'')');
+  Exec('insert into person (id, name, companyid) values (1, ''Employed'', 1)');
+  Exec('insert into orders (id, personid, amount) values (1, 1, 10)');
+  Exec('insert into order_coupons (orderid, couponid) values (1, 1)');
+  Person := TSavePerson.Create;
+  try
+    Person.Id := 1;
+    FOpf.DeleteWithCascade(Person);
+    // everything the person owns went...
+    AssertEquals('The person row is gone', 0, Scalar('select count(*) from person'));
+    AssertEquals('The person''s orders are gone', 0, Scalar('select count(*) from orders'));
+    AssertEquals('The order''s link rows are gone', 0,
+      Scalar('select count(*) from order_coupons'));
+    // ...everything the person and its children merely REFERENCE lives on
+    AssertEquals('The company the person referenced lives on', 1,
+      Scalar('select count(*) from company'));
+    AssertEquals('The coupons live on', 1, Scalar('select count(*) from coupons'));
+  finally
+    Person.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestCascadeRefusesOwnerWithoutKey;
+var
+  Person: TSavePerson;
+begin
+  Person := TSavePerson.Create;
+  try
+    try
+      FOpf.DeleteWithCascade(Person);
+      Fail('a keyless owner must be refused');
+    except
+      on E: EdOpf do
+        AssertTrue('Expected the key refusal, got: ' + E.Message,
+          Pos('carries no key', E.Message) > 0);
+    end;
+  finally
+    Person.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestEntityOpfCascadeForwards;
+var
+  EntityOpf: TSavePersonEntityOpf;
+begin
+  Exec('insert into person (name) values (''Wrapped'')');
+  EntityOpf := TSavePersonEntityOpf.Create(FCon, 'person');
+  try
+    EntityOpf.Entity.Id := 1;
+    EntityOpf.DeleteWithCascade; // forwards to TdGRelationalOpf.DeleteWithCascade
+  finally
+    EntityOpf.Free;
+  end;
+  AssertEquals('The entity-level facade cascades too', 0,
+    Scalar('select count(*) from person'));
 end;
 
 initialization
