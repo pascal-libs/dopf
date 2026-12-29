@@ -10,6 +10,26 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- SaveWithRelations writes the whole graph: the BelongsTo targets save first and
+  the owner's reference property takes the target's key (only into a still-unset
+  property), the main entity writes by the rule of Save, then the HasOne targets
+  and the to-many children take the owner's key into their unset foreign-key
+  properties and save by their own key decisions - children absent from a loaded
+  list are never deleted. A BelongsToMany relation syncs its link table to exactly
+  the loaded list, the semantics of Django's `.set()`: the diff is read fresh from
+  the link table, missing pairs are inserted and surplus pairs deleted per pair,
+  existing pairs are never touched, a nil relation value syncs nothing and an
+  empty loaded list is an explicit "no links". The related entities are written
+  over class-driven statements (`TdRelationWriteBuilder` over the target class'
+  published properties and the relation's own table name, executed through
+  `TdRelatedWriteTarget`) - they must inherit `TdRelationalEntity`, and no session
+  OPF is needed for a target class. Under a deferred session everything queues:
+  the children as work-queue entries of their write targets (the foreign-key
+  propagation runs at Flush, when the keys exist), the link sync as one entry of
+  the delete phase whose diff recomputes itself at execution time - so it sees the
+  keys the same flush's inserts have read back and re-runs cleanly after a
+  rollback. The write events fire for the main entity only.
+
 - The README in Russian: `README.ru.md` mirrors the English README section
   for section — prose translated, code and identifiers untouched — with a
   language switcher at the top of both files.

@@ -60,6 +60,20 @@ type
   TPlainUowOrderOpf = specialize TdGSQLdbEntityOpf<TUowOrder>;
   // the relational session OPF: the lazy relation loader for the person
   TUowPersonRelOpf = specialize TdGSQLdbRelationalSessionOpf<TUowPerson>;
+  // the relational session OPF of the order (the deferred BelongsTo test)
+  TUowOrderRelOpf = specialize TdGSQLdbRelationalSessionOpf<TUowOrder>;
+
+  { TUowTag - the BelongsToMany target of the deferred link-sync test }
+  TUowTag = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+  end;
 
   { EUowCallback - raised by the write-event handlers of the tests, a
     class of their own so the tests can tell the callback error from
@@ -101,6 +115,9 @@ type
     // The row AId as the database holds it, through a session-less OPF
     procedure LoadPersonFromDb(AId: Int64; out AName: string;
       out AAmount: Double);
+    // The first column of ASql's first row as an integer (the row-count
+    // and pair assertions of the relation tests)
+    function DbScalar(const ASql: string): Int64;
     // The OnUpdating/OnUpdated handlers of the callback tests - each
     // acts on its FIRST call only, so the statements it causes get
     // through: RaiseOnce raises EUowCallback; the others touch the
@@ -217,6 +234,9 @@ type
     procedure TestSaveDeferredInsert;
     procedure TestSaveDeferredUpdate;
     procedure TestFreeingRelationalOpfDropsItsQueuedWork;
+    procedure TestDeferredSaveWithRelationsWritesChildrenAtFlush;
+    procedure TestDeferredBelongsToChildKeyReachesOwnerAtFlush;
+    procedure TestDeferredLinkSyncRunsAfterChildInserts;
     procedure TestScopeRollbackRestoresFlushedInsert;
     procedure TestScopeRollbackRestoresFlushedUpdate;
     procedure TestScopeRollbackRequeuesFlushedDelete;
@@ -244,11 +264,25 @@ begin
   // a to-many to a plain (non-relational) target: the lazy loader must
   // load it without relational metadata (see the plain-target test)
   HasMany('Notes', TUowPlainNote, 'uownotes', 'personid', 'id');
+  // the relations the deferred SaveWithRelations tests write: relational
+  // children that carry the owner key, and a BelongsToMany whose link
+  // table is synced at Flush
+  HasMany('Orders', TUowOrder, 'uoworder', 'personid', 'id');
+  BelongsToMany('Tags', TUowTag, 'uowtags', 'uowpersontags', 'tagid', 'personid', 'id');
 end;
 
 procedure TUowOrder.ConfigureRelations(ARelations: TdRelationList);
 begin
-  // no relations of its own
+  // the deferred BelongsTo test saves an order whose Person value is a
+  // brand-new person: the child row goes first and its generated key
+  // reaches the order's personid
+  BelongsTo('Person', TUowPerson, 'uowperson', 'id', 'personid');
+end;
+
+{ TUowTag - the BelongsToMany target of the deferred link-sync test }
+procedure TUowTag.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the person names this relation from its side
 end;
 
 procedure TTestSessionUow.SetUp;
@@ -1892,6 +1926,158 @@ begin
 end;
 
 { A scope that rolls back }
+
+function TTestSessionUow.DbScalar(const ASql: string): Int64;
+var
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text := ASql;
+    Q.Open;
+    Result := Q.Fields[0].AsLargeInt;
+  finally
+    Q.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestDeferredSaveWithRelationsWritesChildrenAtFlush;
+var
+  RelOpf: TUowPersonRelOpf;
+  Orders: TObjectList;
+  Order: TUowOrder;
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Name := 'With Children';
+  Orders := TObjectList.Create(True);
+  Order := TUowOrder.Create;
+  Order.Amount := 42.5;
+  Orders.Add(Order);
+  Order := TUowOrder.Create;
+  Order.Amount := 11.0;
+  Orders.Add(Order);
+  RelOpf.Entity.SetRelationValue('Orders', Orders);
+  StartCounting;
+  RelOpf.SaveWithRelations;
+  AssertEquals('no SQL ran while deferred', 0, ExecutedCount);
+  AssertOrderCount(0, 'nothing is in the database yet');
+  FSess.Flush;
+  // the person INSERT ran before the children INSERTs: their personid
+  // carries the key the person row got on its own insert
+  AssertTrue('person insert before children',
+    SqlIndex('INSERT INTO uowperson') < SqlIndex('INSERT INTO uoworder'));
+  AssertTrue('the DB key lands in the queued entity', RelOpf.Entity.Id > 0);
+  AssertOrderCount(2, 'both children are in the database');
+  AssertEquals('a child carries the owner key', RelOpf.Entity.Id,
+    DbScalar('select personid from uoworder where amount > 40'));
+  AssertEquals('no further statements', 3, SqlCount('INSERT INTO'));
+end;
+
+procedure TTestSessionUow.TestDeferredBelongsToChildKeyReachesOwnerAtFlush;
+var
+  OrderOpf: TUowOrderRelOpf;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  OrderOpf.Entity.Amount := 5.0;
+  Person := TUowPerson.Create;
+  Person.Name := 'Parent';
+  // the BelongsTo value rides the relation storage, not a published
+  // property - SetRelationValue is how the loaders put it there too
+  OrderOpf.Entity.SetRelationValue('Person', Person);
+  StartCounting;
+  OrderOpf.SaveWithRelations;
+  AssertEquals('no SQL ran while deferred', 0, ExecutedCount);
+  AssertPersonCount(0, 'nothing is in the database yet');
+  FSess.Flush;
+  // the child person INSERT ran before the owner order INSERT: the
+  // order's personid carries the person's generated key
+  AssertTrue('person insert before order',
+    SqlIndex('INSERT INTO uowperson') < SqlIndex('INSERT INTO uoworder'));
+  AssertTrue('the person row got a key', Person.Id > 0);
+  AssertEquals('one order row', 1, DbScalar('select count(*) from uoworder'));
+  AssertEquals('the order row references the person key', Person.Id,
+    DbScalar('select personid from uoworder'));
+end;
+
+procedure TTestSessionUow.TestDeferredLinkSyncRunsAfterChildInserts;
+var
+  RelOpf: TUowPersonRelOpf;
+  Tags: TObjectList;
+  Tag: TUowTag;
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text := 'create table uowtags (id integer primary key, name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowpersontags (personid integer not null, ' +
+      'tagid integer not null, primary key (personid, tagid))';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowtags (id, name) values (1, ''a''), (2, ''b'')';
+    Q.Execute;
+    // two pre-existing pairs of owner row 1: the loaded list keeps the
+    // first, the sync removes the second at Flush
+    Q.SQL.Text :=
+      'insert into uowpersontags (personid, tagid) values (1, 1), (1, 2)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Name := 'Tagged';
+  Tags := TObjectList.Create(True);
+  Tag := TUowTag.Create;
+  Tag.Id := 1;
+  Tag.Name := 'a';
+  Tags.Add(Tag);
+  RelOpf.Entity.SetRelationValue('Tags', Tags);
+  StartCounting;
+  RelOpf.SaveWithRelations;
+  AssertEquals('no SQL ran while deferred', 0, ExecutedCount);
+  FSess.Flush;
+  // the sync rides the delete phase: its statements run after the
+  // person's INSERT of the same Flush
+  AssertTrue('link sync after the owner insert',
+    SqlIndex('INSERT INTO uowperson') < SqlIndex('delete from uowpersontags'));
+  // the surplus pair went, the kept pair and the target rows stay
+  AssertEquals('one pair left', 1,
+    DbScalar('select count(*) from uowpersontags'));
+  AssertEquals('the kept pair is tag 1', 1,
+    DbScalar('select count(*) from uowpersontags where tagid = 1'));
+  AssertEquals('the target rows are untouched', 2,
+    DbScalar('select count(*) from uowtags'));
+end;
 
 procedure TTestSessionUow.TestScopeRollbackRestoresFlushedInsert;
 begin

@@ -343,10 +343,23 @@ Loading:
   typed, non-owning `TFPGObjectList<T>` view of the list — entries of another class
   are skipped — that is the caller's to free.
   `demos/relations` builds typed `TFPGObjectList<T>` accessors on them.
-- `SaveWithRelations` writes the main entity only — an insert for an unset key, an
-  update for any other value — and does not save the related entities (a TODO in the
-  source). Under a deferred session it queues like `Add`/`Modify` (see
-  *Deferred writes*).
+- `SaveWithRelations` writes the whole graph the loaded relation values describe.
+  The BelongsTo targets save first (a new one inserts with its generated key read
+  back, and the owner's reference property takes that key when it is still unset),
+  then the main entity (the insert-or-update rule of `Save`), then the HasOne
+  targets and the to-many children with the owner's key carried into their unset
+  foreign-key properties, each saved by its own key decision. Children absent from
+  a loaded list are never deleted. A BelongsToMany relation syncs its link table to
+  exactly the loaded list — the semantics of Django's `.set()`: missing pairs are
+  added, surplus pairs are removed per pair, existing ones are never touched; a
+  relation whose value is nil syncs nothing (never loaded, never assigned — no
+  intent), an empty loaded list is an explicit "no links". A target whose key stays
+  unknown after its write refuses with `EdOpf`. The targets are written over
+  class-driven statements: they must inherit `TdRelationalEntity`, and no session
+  OPF is needed for a target class. Under a deferred session everything queues: the
+  children through their write targets, the link sync as one entry of the delete
+  phase — the diff recomputes itself at Flush, so it sees the keys the same flush's
+  inserts have just read back (see *Deferred writes*).
 - `DeleteWithCascade` removes the main row; the cascade over the relations is not
   implemented yet (a TODO in the source) — delete the children yourself or let the
   database's `ON DELETE CASCADE` do it.

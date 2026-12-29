@@ -279,9 +279,204 @@ type
     class procedure ClearRegistry;
   end;
 
+  { TdRelatedWriteTarget - the write executor of the related-entity saves
+    of TdGRelationalOpf.SaveWithRelations. The OPF cannot specialize a
+    typed OPF for a relation's target class at run time (FPC generics are
+    a compile-time shape), so the child rows are written over class-driven
+    statements: TdRelationWriteBuilder builds the INSERT/UPDATE/DELETE
+    from the target class' published properties, the table is the one the
+    relation declaration names (an empty name resolves through the
+    class-to-table registry, like every relation load does), and
+    dSetParams fills the parameters from the child's published values.
+    One instance serves one relation of one SaveWithRelations call. It
+    carries the relation declaration (its target table and the foreign
+    key sides) and the owner entity, because the foreign-key propagation
+    lives here: a to-one target hands its key to the owner's reference
+    property, a to-many child takes the owner's key into its own
+    foreign-key property - both only into a still-unset ('' or '0')
+    property, so a reference the caller assigned deliberately is never
+    overwritten. In the deferred mode the propagation runs at Flush, when
+    the keys it reads have really been written.
+    The class implements IdOpfWorkTarget, so a deferred session can queue
+    the child writes through it: the queue stores its executor method
+    pointers, DropEntriesOf drops the entries it queued when it dies, and
+    the whole failure protocol is its own - a failure is recorded, never
+    raised out of an executor (the FPC 3.2.2 win64 unwinding cannot carry
+    an exception across these frames upward), and read back through
+    TakeFailure after the call. The immediate path runs the same bodies
+    through WriteNow and lets their exceptions fly, like Add/Modify do.
+    The inserted child is tracked in the identity map when one is set (a
+    stub twin under its new key, the first load refills it) and the
+    deleted child's lookup entry is evicted - the maintenance the typed
+    write path does, at the class-driven level. The write events
+    (OnUpdating/OnUpdated) fire for the main entity only. }
+  generic TdRelatedWriteTarget<T1, T2> = class(TdObject, IdOpfWorkTarget)
+  private
+    FRelation: TdRelationInfo;   // the declaration served, not owned
+    FOwner: TObject;             // the owner entity of the call, not owned
+    FConnection: T1;
+    FUseUtf8: Boolean;
+    FIdentityMap: IdOpfIdentityMap;
+    // the failure the last executor call recorded instead of raising it,
+    // read back through TakeFailure by the work queue (see TdGOpf)
+    FFailureClass: TClass;
+    FFailureMsg: string;
+    FWriteApplied: Boolean;
+    FWritten: string;
+    FStatementEpoch: Integer;
+    // The target table: the declaration's own name, the class-to-table
+    // registry otherwise - the same resolution the relation loads use
+    function TargetTable: string;
+    // The class metadata of AEntity's class; a plain class is refused -
+    // a related entity is written over its metadata keys
+    function MetadataOf(AEntity: TObject): TdClassMetadata;
+    // The framed identity key of AEntity by its metadata primary keys,
+    // '' when a key property is missing on the class or carries no value
+    function IdentityKeyOf(AEntity: TObject): string;
+    // The foreign-key propagation of one written child: a to-one target
+    // hands its key to the owner's reference property, a to-many child
+    // takes the owner's key into its foreign-key property - both only
+    // into a still-unset property. The value crosses as text and lands
+    // typed: integer key properties take StrToInt64Def, string ones the
+    // text as it is
+    procedure SetReference(AEntity: TObject; const APropName: string;
+      const AValue: string);
+    procedure PropagateKeys(AEntity: TObject);
+    // The identity-map maintenance of one written child: an inserted row
+    // is tracked as a stub twin under its new key (the first load refills
+    // it, the map owns the twin), a deleted row's lookup entry is evicted
+    // - the instance itself stays in the map's storage
+    procedure TrackWrittenChild(AEntity: TObject);
+    procedure EvictRemovedChild(AEntity: TObject);
+    // The write bodies behind both paths: the executors wrap them into
+    // the failure protocol, WriteNow calls them directly
+    procedure DoInsert(AEntity: TObject; const AIgnorePK: Boolean);
+    procedure DoUpdate(AEntity: TObject; const AIgnorePK: Boolean);
+    procedure DoDelete(AEntity: TObject; const AIgnoreProps: Boolean);
+    // The IdOpfWorkTarget executor bodies of the queued entries: failures
+    // recorded, never raised (see the class comment)
+    procedure ExecInsert(AEntity: TObject; AFlag: Boolean);
+    procedure ExecUpdate(AEntity: TObject; AFlag: Boolean);
+    procedure ExecDelete(AEntity: TObject; AFlag: Boolean);
+    function InsertExecutor: TdWorkExec;
+    function UpdateExecutor: TdWorkExec;
+    function DeleteExecutor: TdWorkExec;
+    function TakeFailure(out AMsg: string; out AApplied: Boolean): TClass;
+    function WrittenSnapshot: string;
+    function StatementEpoch: Integer;
+    // IInterface of the COM IdOpfWorkTarget, implemented by hand: the
+    // unit compiles under {$interfaces corba}, so the compiler brings no
+    // automatic stubs, and the base TdObject carries none. No reference
+    // counting - the OPF owns the target and frees it; QueryInterface
+    // resolves through the class' interface table, so the work queue's
+    // FillTarget (a Supports call) finds it
+    function QueryInterface(constref IID: TGuid; out Obj): LongInt; stdcall;
+    function _AddRef: LongInt; stdcall;
+    function _Release: LongInt; stdcall;
+  public
+    // AConnection is the OPF's connection, AUseUtf8 its query's codec
+    // setting, AIdentityMap the OPF's identity map (nil outside a
+    // session), ARelation the declaration served, AOwner the owner entity
+    // of the call - the relation and the entity live longer than the
+    // target and are not owned by it
+    constructor Create(AConnection: T1; const AUseUtf8: Boolean;
+      AIdentityMap: IdOpfIdentityMap; ARelation: TdRelationInfo;
+      AOwner: TObject);
+    // The immediate write: runs the body directly, the exceptions fly
+    // like they do out of Add/Modify; AInsert carries the key decision
+    procedure WriteNow(AEntity: TObject; const AInsert: Boolean);
+  end;
+
+  { TdLinkSyncTarget - the deferred executor of the BelongsToMany link
+    sync behind TdGRelationalOpf.SaveWithRelations, the Django .set()
+    semantics: the link table ends up holding exactly the pairs of the
+    relation's current value for this owner - missing pairs are added,
+    surplus pairs are removed per pair, existing ones are never touched.
+    The sync of one relation of one SaveWithRelations call is one queued
+    operation, and it rides the work queue as a DELETE-kind entry: the
+    delete phase runs last of a Flush, after the inserts and the dirty
+    updates, so the child rows the same call queued carry their generated
+    keys when the diff runs. The diff itself is recomputed at execution
+    time from the database (one SELECT of the link table's current pairs
+    for the owner), not captured at call time, and the sync writes only
+    the difference - so the same call re-runs cleanly after a partial
+    write or a rollback, it stays idempotent, and a pair the database
+    already holds costs no INSERT.
+    A relation whose value is not set (nil - never loaded, never
+    assigned) syncs nothing: an unloaded relation carries no intent. An
+    empty loaded list is an explicit "no links": every pair of the owner
+    is removed. The class implements IdOpfWorkTarget like
+    TdRelatedWriteTarget: the queue reads its failure protocol, the
+    executor records failures instead of raising them, and the immediate
+    path (RunSyncNow) lets the exceptions fly. }
+  generic TdLinkSyncTarget<T1, T2> = class(TdObject, IdOpfWorkTarget)
+  private
+    FEntity: TObject;        // the owner entity of the call, not owned
+    FRelationName: string;   // the relation of the call
+    FConnection: T1;
+    FUseUtf8: Boolean;
+    FFailureClass: TClass;
+    FFailureMsg: string;
+    FWriteApplied: Boolean;
+    FWritten: string;
+    FStatementEpoch: Integer;
+    // The declaration of FRelationName on the entity's class metadata;
+    // refused by name when the relation is gone (the metadata is final
+    // once built, so this refuses only a job that outlived its recipe)
+    function Relation: TdRelationInfo;
+    // The framed key of AEntity by its metadata primary keys, '' when a
+    // key property is missing or carries no value
+    function IdentityKeyOf(AEntity: TObject): string;
+    // The diff itself: the current pairs of the owner are read fresh from
+    // the link table, the surplus ones are deleted per pair, the missing
+    // ones inserted per pair - statements over the declaration's own
+    // names, all of them vetted plain identifiers at the declaration
+    procedure RunDiff;
+    // One pair statement over the reused query: an INSERT of the pair or
+    // a DELETE of it, the parameters bound by their two d_ names (the
+    // declaration vetted the columns distinct)
+    procedure RunPair(AQ: T2; ARel: TdRelationInfo; const AInsert: Boolean;
+      const AOwnerKey, ATargetKey: string);
+    // The IdOpfWorkTarget executor bodies of the queued entry: failures
+    // recorded, never raised (see the class comment). The entry's entity
+    // is this target itself, the flag is unused
+    procedure ExecSync(AEntity: TObject; AFlag: Boolean);
+    function InsertExecutor: TdWorkExec;
+    function UpdateExecutor: TdWorkExec;
+    function DeleteExecutor: TdWorkExec;
+    function TakeFailure(out AMsg: string; out AApplied: Boolean): TClass;
+    function WrittenSnapshot: string;
+    function StatementEpoch: Integer;
+    // IInterface of the COM IdOpfWorkTarget, by hand like
+    // TdRelatedWriteTarget's: no reference counting, QueryInterface
+    // through the class' interface table
+    function QueryInterface(constref IID: TGuid; out Obj): LongInt; stdcall;
+    function _AddRef: LongInt; stdcall;
+    function _Release: LongInt; stdcall;
+  public
+    // AConnection is the OPF's connection, AUseUtf8 its query's codec
+    // setting, AEntity the owner entity of the call (not owned),
+    // ARelationName the relation of the call
+    constructor Create(AConnection: T1; const AUseUtf8: Boolean;
+      AEntity: TObject; const ARelationName: string);
+    // The immediate sync: runs the diff directly, the exceptions fly
+    procedure RunSyncNow;
+  end;
+
   { TdGRelationalOpf - extended OPF with relation support }
   generic TdGRelationalOpf<T1, T2; T3: TObject> = class(specialize TdGOpf<T1, T2, T3>)
+  private type
+    // Named aliases of the relation write executors: inline specializations
+    // cannot be referenced twice in one scope (the same construct as the
+    // TEngine alias of the entity OPF below)
+    TRelatedTarget = specialize TdRelatedWriteTarget<T1, T2>;
+    TLinkSyncTarget = specialize TdLinkSyncTarget<T1, T2>;
   private
+    // The write targets of the SaveWithRelations calls in the deferred
+    // mode: owned here, and their queued entries are dropped in the
+    // destructor before the targets die (the entries store the targets'
+    // method pointers)
+    FRelatedTargets: TObjectList;
     function IsRelationalEntity(AEntity: T3): Boolean;
     function GetRelationalEntity(AEntity: T3): IdRelationalEntity;
     // Creates an instance of ATargetClass with its virtual constructor
@@ -306,7 +501,23 @@ type
     function RelatedRowInstance(ATargetClass: TClass; AFields: TFields;
       AResolved: TdFieldProps; const AKey: string;
       const AKeyFramed: Boolean = False): TObject;
+    // Takes ownership of a write target of the deferred mode (the targets
+    // of an immediate call are local to it)
+    procedure OwnRelatedTarget(ATarget: TObject);
+    // Saves one related entity of ARelation: the insert-or-update decision
+    // by the child's first metadata key ('' or '0' is a new row, the rule
+    // of Save), immediate through a fresh target, deferred through an
+    // owned one whose executors the queue entries store. The owner entity
+    // travels along: the target's foreign-key propagation needs it
+    procedure SaveChild(ARelation: TdRelationInfo; AChild: TObject;
+      AOwner: T3);
+    // Queues the link sync of a BelongsToMany relation as one delete-kind
+    // entry - the delete phase runs after the inserts and the dirty
+    // updates of the same Flush, so the diff sees the keys the child
+    // writes of the same call have just read back
+    procedure QueueLinkSync(ARelation: TdRelationInfo; AOwner: T3);
   public
+    destructor Destroy; override;
     // Loading related data
     procedure LoadRelation(AEntity: T3; const ARelationName: string);
     procedure LoadAllRelations(AEntity: T3);
@@ -361,10 +572,46 @@ type
     function GetRelatedObject(AEntity: T3; const ARelationName: string): TObject;
     function GetRelatedObjectList(AEntity: T3; const ARelationName: string): TObjectList;
 
-    // Saving with relations: writes the main entity - an insert for an
-    // unset key, an update otherwise; related entities are not saved. A
-    // session in deferred mode queues the write like Add/Modify, and its
-    // Flush runs it
+    // Saving with relations: one call writes the entity graph the loaded
+    // relation values describe.
+    //
+    // The write order makes the keys meet. The BelongsTo targets save
+    // FIRST - a new one is inserted with its generated key read back, an
+    // existing one updated - and the owner's reference property takes the
+    // target's key (only when that property is still unset, so a
+    // reference the caller assigned deliberately is never overwritten).
+    // Then the main entity: an insert for an unset key, an update for any
+    // other value, the rule of Save. Then the HasOne targets and the
+    // to-many children, whose foreign-key properties take the OWNER's key
+    // (again only into an unset one), each saved by its own key decision.
+    // Children absent from a loaded list are never deleted - the call
+    // saves, it does not reconcile.
+    //
+    // A BelongsToMany relation saves its target rows the same way and then
+    // syncs the link table to exactly the loaded list - the semantics of
+    // Django's .set(): the current pairs of the owner are read fresh from
+    // the link table, missing pairs are added, surplus pairs are removed
+    // per pair, existing ones are never touched. A relation whose value is
+    // not set (nil - never loaded, never assigned) syncs nothing: an
+    // unloaded relation carries no intent; an empty loaded list is an
+    // explicit "no links" and removes every pair of the owner. A target
+    // whose key stays unknown after its write (the broker could not report
+    // the generated one) refuses the save with EdOpf - a link row must not
+    // reference nothing.
+    //
+    // Related entities are written over class-driven statements (see
+    // TdRelatedWriteTarget): the target classes must inherit
+    // TdRelationalEntity (the metadata carries their keys), their table is
+    // the one the relation declaration names. No session OPF is needed for
+    // a target class - the writes need no typed OPF at all.
+    //
+    // Under a deferred session everything queues: the children through
+    // TdRelatedWriteTarget's executors, the link sync as one entry of the
+    // delete phase (the diff runs last of a Flush and recomputes itself
+    // from the database, so it sees the keys the same Flush's inserts have
+    // just read back and re-runs cleanly after a rollback). The write
+    // events fire for the main entity only, the children carry the
+    // identity-map maintenance with their writes.
     procedure SaveWithRelations(AEntity: T3);
 
     // Cascade deletion
@@ -1000,6 +1247,610 @@ begin
 end;
 
 { TdGRelationalOpf }
+
+{ TdRelatedWriteTarget }
+
+constructor TdRelatedWriteTarget.Create(AConnection: T1;
+  const AUseUtf8: Boolean; AIdentityMap: IdOpfIdentityMap;
+  ARelation: TdRelationInfo; AOwner: TObject);
+begin
+  inherited Create;
+  FConnection := AConnection;
+  FUseUtf8 := AUseUtf8;
+  FIdentityMap := AIdentityMap;
+  FRelation := ARelation;
+  FOwner := AOwner;
+end;
+
+function TdRelatedWriteTarget.TargetTable: string;
+begin
+  Result := FRelation.TargetTableName;
+  if Result.IsEmpty then
+    Result := GetTableNameForClass(FRelation.TargetClass);
+end;
+
+function TdRelatedWriteTarget.MetadataOf(AEntity: TObject): TdClassMetadata;
+begin
+  if not AEntity.ClassType.InheritsFrom(TdRelationalEntity) then
+    raise EdOpf.CreateFmt('Related entity "%s" is not a relational entity: saving with relations needs TdRelationalEntity targets.',
+      [AEntity.ClassName]);
+  Result := TdMetadataRegistry.MetadataFor(AEntity.ClassType);
+end;
+
+function TdRelatedWriteTarget.IdentityKeyOf(AEntity: TObject): string;
+var
+  Pks: TStrings;
+  I: Integer;
+  Value: string;
+begin
+  Result := '';
+  Pks := MetadataOf(AEntity).PrimaryKeys;
+  for I := 0 to Pred(Pks.Count) do
+  begin
+    Value := GetKeyPropValue(AEntity, Pks[I]);
+    if (Value = '') or (Value = '0') then
+      Exit('');
+    Result := Result + dFrameKeyComponent(Value);
+  end;
+end;
+
+procedure TdRelatedWriteTarget.SetReference(AEntity: TObject;
+  const APropName: string; const AValue: string);
+var
+  PI: PPropInfo;
+begin
+  PI := GetPropInfo(PTypeInfo(AEntity.ClassInfo), APropName);
+  if PI = nil then
+    Exit;
+  case PI^.PropType^.Kind of
+    tkInteger, tkInt64, tkQWord:
+      SetOrdProp(AEntity, PI, StrToInt64Def(AValue, 0));
+    tkAString, tkLString, tkUString:
+      SetStrProp(AEntity, PI, AValue);
+  end;
+end;
+
+procedure TdRelatedWriteTarget.PropagateKeys(AEntity: TObject);
+var
+  ChildValue, OwnerValue: string;
+
+  // '' and '0' both mean "no value yet", the rule of the key decisions
+  function Unset(const AValue: string): Boolean;
+  begin
+    Result := (AValue = '') or (AValue = '0');
+  end;
+
+begin
+  case FRelation.RelationType of
+    rtManyToOne:
+      begin
+        // the saved target hands its key to the owner's reference
+        // property (BelongsTo sides: AForeignKey names the target's key
+        // column, ALocalKey the owner's reference property)
+        ChildValue := GetKeyPropValue(AEntity, FRelation.ForeignKey);
+        if Unset(ChildValue) then
+          Exit;
+        if Unset(GetKeyPropValue(FOwner, FRelation.LocalKey)) then
+          SetReference(FOwner, FRelation.LocalKey, ChildValue);
+      end;
+    rtOneToMany, rtOneToOne:
+      begin
+        // the owner's key travels into the child's foreign-key property
+        // (HasMany/HasOne sides: AForeignKey names the child's column
+        // holding the owner key, ALocalKey the owner's key property)
+        OwnerValue := GetKeyPropValue(FOwner, FRelation.LocalKey);
+        if Unset(OwnerValue) then
+          Exit;
+        if Unset(GetKeyPropValue(AEntity, FRelation.ForeignKey)) then
+          SetReference(AEntity, FRelation.ForeignKey, OwnerValue);
+      end;
+  end;
+end;
+
+procedure TdRelatedWriteTarget.TrackWrittenChild(AEntity: TObject);
+var
+  Key: string;
+  Twin: TObject;
+begin
+  if FIdentityMap = nil then
+    Exit;
+  Key := IdentityKeyOf(AEntity);
+  if Key = '' then
+    Exit;
+  if FIdentityMap.FindInstance(AEntity.ClassType, Key) <> nil then
+    Exit; // the row is already tracked (a save can re-run over a tracked child)
+  // a stub is enough: the session owns it and the first load refills it
+  // from its row (row wins state), like IdentityTrackAdded tracks the
+  // main entity
+  Twin := TdRelationalEntityClass(AEntity.ClassType).Create;
+  try
+    FIdentityMap.TrackInstance(AEntity.ClassType, Key, Twin);
+  except
+    Twin.Free;
+    raise;
+  end;
+end;
+
+procedure TdRelatedWriteTarget.EvictRemovedChild(AEntity: TObject);
+var
+  Key: string;
+begin
+  if FIdentityMap = nil then
+    Exit;
+  Key := IdentityKeyOf(AEntity);
+  if Key <> '' then
+    // only the lookup entry goes; the instance itself stays in the map's
+    // storage until the session dies, like every eviction
+    FIdentityMap.EvictInstance(AEntity.ClassType, Key, FStatementEpoch);
+end;
+
+procedure TdRelatedWriteTarget.DoInsert(AEntity: TObject;
+  const AIgnorePK: Boolean);
+var
+  Meta: TdClassMetadata;
+  Q: T2;
+  NewId: Int64;
+begin
+  Meta := MetadataOf(AEntity);
+  // the owner's key lands in the child's unset foreign-key property
+  // BEFORE the statement is built - the parameters read the values as
+  // they are
+  if FRelation.RelationType in [rtOneToMany, rtOneToOne] then
+    PropagateKeys(AEntity);
+  Q := T2.Create(FConnection);
+  try
+    Q.SQL.Text := TdRelationWriteBuilder.InsertSql(AEntity.ClassType,
+      TargetTable, Meta.PrimaryKeys, AIgnorePK);
+    dSetParams(AEntity, Q.Params, FUseUtf8);
+    Q.Execute;
+    FStatementEpoch := FConnection.TransactionsEnded;
+    FWriteApplied := True;
+    // the generated key of the FIRST key column comes back, like the
+    // typed Add path reads it; 0 means the broker cannot report it and
+    // the entity keeps its value
+    if AIgnorePK and (Meta.PrimaryKeys.Count > 0) then
+    begin
+      NewId := Q.GetLastInsertId;
+      if NewId <> 0 then
+        SetKeyPropValue(AEntity, Meta.PrimaryKeys[0], NewId);
+    end;
+    FWritten := dSnapshotValues(AEntity);
+  finally
+    Q.Free;
+  end;
+  // the saved target's key lands in the owner's unset reference property
+  // AFTER the statement - the generated key is in by now (and before the
+  // owner write in both modes: immediate, the call order; deferred, the
+  // enqueue order of the insert phase)
+  if FRelation.RelationType = rtManyToOne then
+    PropagateKeys(AEntity);
+  TrackWrittenChild(AEntity);
+end;
+
+procedure TdRelatedWriteTarget.DoUpdate(AEntity: TObject;
+  const AIgnorePK: Boolean);
+var
+  Meta: TdClassMetadata;
+  Q: T2;
+begin
+  Meta := MetadataOf(AEntity);
+  // the unset foreign keys fill the same way an insert fills them: the
+  // values the statement writes are the ones the propagation set, and a
+  // reference the caller assigned deliberately is never overwritten
+  if FRelation.RelationType in [rtOneToMany, rtOneToOne] then
+    PropagateKeys(AEntity);
+  Q := T2.Create(FConnection);
+  try
+    Q.SQL.Text := TdRelationWriteBuilder.UpdateSql(AEntity.ClassType,
+      TargetTable, Meta.PrimaryKeys, AIgnorePK);
+    dSetParams(AEntity, Q.Params, FUseUtf8);
+    Q.Execute;
+    FStatementEpoch := FConnection.TransactionsEnded;
+    FWriteApplied := True;
+    FWritten := dSnapshotValues(AEntity);
+  finally
+    Q.Free;
+  end;
+  if FRelation.RelationType = rtManyToOne then
+    PropagateKeys(AEntity);
+end;
+
+procedure TdRelatedWriteTarget.DoDelete(AEntity: TObject;
+  const AIgnoreProps: Boolean);
+var
+  Meta: TdClassMetadata;
+  Q: T2;
+begin
+  Meta := MetadataOf(AEntity);
+  Q := T2.Create(FConnection);
+  try
+    // the WHERE is the metadata's primary keys (every one of them must be
+    // published, the builder refuses otherwise) - AIgnoreProps is the
+    // queue entry's payload and stays unused: a delete deletes by key
+    Q.SQL.Text := TdRelationWriteBuilder.DeleteSql(AEntity.ClassType,
+      TargetTable, Meta.PrimaryKeys);
+    dSetParams(AEntity, Q.Params, FUseUtf8);
+    Q.Execute;
+    FStatementEpoch := FConnection.TransactionsEnded;
+    FWriteApplied := True;
+    FWritten := '';
+  finally
+    Q.Free;
+  end;
+  EvictRemovedChild(AEntity);
+end;
+
+procedure TdRelatedWriteTarget.ExecInsert(AEntity: TObject; AFlag: Boolean);
+begin
+  FFailureClass := nil;
+  FFailureMsg := '';
+  FWriteApplied := False;
+  FWritten := '';
+  if AEntity = nil then
+  begin
+    FFailureClass := EdOpf;
+    FFailureMsg := 'Related insert: entity must not be nil.';
+    Exit;
+  end;
+  try
+    DoInsert(AEntity, AFlag);
+  except
+    on E: Exception do
+    begin
+      FFailureClass := E.ClassType;
+      FFailureMsg := E.Message;
+    end;
+  end;
+end;
+
+procedure TdRelatedWriteTarget.ExecUpdate(AEntity: TObject; AFlag: Boolean);
+begin
+  FFailureClass := nil;
+  FFailureMsg := '';
+  FWriteApplied := False;
+  FWritten := '';
+  if AEntity = nil then
+  begin
+    FFailureClass := EdOpf;
+    FFailureMsg := 'Related update: entity must not be nil.';
+    Exit;
+  end;
+  try
+    DoUpdate(AEntity, AFlag);
+  except
+    on E: Exception do
+    begin
+      FFailureClass := E.ClassType;
+      FFailureMsg := E.Message;
+    end;
+  end;
+end;
+
+procedure TdRelatedWriteTarget.ExecDelete(AEntity: TObject; AFlag: Boolean);
+begin
+  FFailureClass := nil;
+  FFailureMsg := '';
+  FWriteApplied := False;
+  FWritten := '';
+  if AEntity = nil then
+  begin
+    FFailureClass := EdOpf;
+    FFailureMsg := 'Related delete: entity must not be nil.';
+    Exit;
+  end;
+  try
+    DoDelete(AEntity, AFlag);
+  except
+    on E: Exception do
+    begin
+      FFailureClass := E.ClassType;
+      FFailureMsg := E.Message;
+    end;
+  end;
+end;
+
+function TdRelatedWriteTarget.InsertExecutor: TdWorkExec;
+begin
+  Result := @ExecInsert;
+end;
+
+function TdRelatedWriteTarget.UpdateExecutor: TdWorkExec;
+begin
+  Result := @ExecUpdate;
+end;
+
+function TdRelatedWriteTarget.DeleteExecutor: TdWorkExec;
+begin
+  Result := @ExecDelete;
+end;
+
+function TdRelatedWriteTarget.TakeFailure(out AMsg: string;
+  out AApplied: Boolean): TClass;
+begin
+  Result := FFailureClass;
+  AMsg := FFailureMsg;
+  AApplied := FWriteApplied;
+  FFailureClass := nil;
+  FFailureMsg := '';
+end;
+
+function TdRelatedWriteTarget.WrittenSnapshot: string;
+begin
+  Result := FWritten;
+end;
+
+function TdRelatedWriteTarget.StatementEpoch: Integer;
+begin
+  Result := FStatementEpoch;
+end;
+
+procedure TdRelatedWriteTarget.WriteNow(AEntity: TObject;
+  const AInsert: Boolean);
+begin
+  if AInsert then
+    DoInsert(AEntity, True)
+  else
+    DoUpdate(AEntity, True);
+end;
+
+function TdRelatedWriteTarget.QueryInterface(constref IID: TGuid;
+  out Obj): LongInt; stdcall;
+begin
+  if GetInterface(IID, Obj) then
+    Result := 0
+  else
+    Result := -2147467262; // E_NOINTERFACE
+end;
+
+function TdRelatedWriteTarget._AddRef: LongInt; stdcall;
+begin
+  // the OPF owns the target: no reference counting, like a TComponent's
+  Result := -1;
+end;
+
+function TdRelatedWriteTarget._Release: LongInt; stdcall;
+begin
+  Result := -1;
+end;
+
+{ TdLinkSyncTarget }
+
+constructor TdLinkSyncTarget.Create(AConnection: T1;
+  const AUseUtf8: Boolean; AEntity: TObject; const ARelationName: string);
+begin
+  inherited Create;
+  FConnection := AConnection;
+  FUseUtf8 := AUseUtf8;
+  FEntity := AEntity;
+  FRelationName := ARelationName;
+end;
+
+function TdLinkSyncTarget.Relation: TdRelationInfo;
+begin
+  Result := TdMetadataRegistry.RelationsOf(FEntity.ClassType).FindByProperty(FRelationName);
+  if Result = nil then
+    raise EdOpf.CreateFmt('Relation "%s" not found in entity "%s"',
+      [FRelationName, FEntity.ClassName]);
+end;
+
+function TdLinkSyncTarget.IdentityKeyOf(AEntity: TObject): string;
+var
+  Pks: TStrings;
+  I: Integer;
+  Value: string;
+begin
+  Result := '';
+  Pks := TdMetadataRegistry.MetadataFor(AEntity.ClassType).PrimaryKeys;
+  for I := 0 to Pred(Pks.Count) do
+  begin
+    Value := GetKeyPropValue(AEntity, Pks[I]);
+    if (Value = '') or (Value = '0') then
+      Exit('');
+    Result := Result + dFrameKeyComponent(Value);
+  end;
+end;
+
+procedure TdLinkSyncTarget.RunPair(AQ: T2; ARel: TdRelationInfo;
+  const AInsert: Boolean; const AOwnerKey, ATargetKey: string);
+begin
+  AQ.Close;
+  AQ.Params.Clear;
+  if AInsert then
+    AQ.SQL.Text := 'insert into ' + ARel.MappingTable + ' (' +
+      ARel.LocalColumn + ', ' + ARel.ForeignKey + ')' +
+      ' values (:d_link_owner, :d_link_target)'
+  else
+    AQ.SQL.Text := 'delete from ' + ARel.MappingTable + ' where ' +
+      ARel.LocalColumn + ' = :d_link_owner and ' + ARel.ForeignKey +
+      ' = :d_link_target';
+  AQ.Params.CreateParam(ftUnknown, 'd_link_owner', ptInput).AsString := AOwnerKey;
+  AQ.Params.CreateParam(ftUnknown, 'd_link_target', ptInput).AsString := ATargetKey;
+  AQ.Execute;
+  // the transaction the statement ran in, noted right after it - the
+  // journal records it, so a rollback puts the entry back for a re-run
+  FStatementEpoch := FConnection.TransactionsEnded;
+end;
+
+procedure TdLinkSyncTarget.RunDiff;
+var
+  Rel: TdRelationInfo;
+  RelEntity: IdRelationalEntity;
+  RelObj: TObject;
+  Children: TObjectList;
+  TargetPks: TStrings;
+  OwnerKey, Key: string;
+  Desired, Current: TStringList;
+  Q: T2;
+  I, Idx: Integer;
+begin
+  Rel := Relation;
+  if not Supports(FEntity, IdRelationalEntity, RelEntity) then
+    raise EdOpf.CreateFmt('Entity "%s" does not support relations',
+      [FEntity.ClassName]);
+  RelObj := RelEntity.GetRelationValue(Rel.PropertyName);
+  if RelObj = nil then
+    Exit; // never loaded, never assigned: no intent, no statements
+  if not (RelObj is TObjectList) then
+    raise EdOpf.CreateFmt('Relation "%s" of "%s" holds no object list: the link sync syncs a BelongsToMany list.',
+      [Rel.PropertyName, FEntity.ClassName]);
+  OwnerKey := GetKeyPropValue(FEntity, Rel.LocalKey);
+  if (OwnerKey = '') or (OwnerKey = '0') then
+    raise EdOpf.CreateFmt('Relation "%s": the owner carries no key, its link rows cannot be resolved.',
+      [Rel.PropertyName]);
+  if not Rel.TargetClass.InheritsFrom(TdRelationalEntity) then
+    raise EdOpf.CreateFmt('Target "%s" of relation "%s" is not a relational entity: the link sync needs TdRelationalEntity targets.',
+      [Rel.TargetClass.ClassName, Rel.PropertyName]);
+  TargetPks := TdMetadataRegistry.MetadataFor(Rel.TargetClass).PrimaryKeys;
+  if TargetPks.Count < 1 then
+    raise EdOpf.CreateFmt('Target "%s" of relation "%s" declares no primary keys: its link rows cannot be built.',
+      [Rel.TargetClass.ClassName, Rel.PropertyName]);
+  Desired := TStringList.Create;
+  Current := TStringList.Create;
+  try
+    // keys compare exactly, like the identity map keys and the eager
+    // split's attached-child bookkeeping
+    Desired.CaseSensitive := True;
+    Desired.Sorted := True;
+    Desired.Duplicates := dupIgnore;
+    Current.CaseSensitive := True;
+    Current.Sorted := True;
+    Current.Duplicates := dupIgnore;
+    // the desired pairs: one target key per child of the loaded list
+    // (duplicate children collapse, a link table holds the pair once)
+    Children := TObjectList(RelObj);
+    for I := 0 to Children.Count - 1 do
+    begin
+      if Children[I] = nil then
+        Continue;
+      Key := GetKeyPropValue(Children[I], TargetPks[0]);
+      if (Key = '') or (Key = '0') then
+        raise EdOpf.CreateFmt('Relation "%s": a target of "%s" carries no key, a link row would reference nothing.',
+          [Rel.PropertyName, Rel.TargetClass.ClassName]);
+      Desired.Add(Key);
+    end;
+    Q := T2.Create(FConnection);
+    try
+      // the current pairs, read fresh from the database: the diff follows
+      // what is really there, so a re-run after a partial write or a
+      // rollback rebuilds its statements from the state as it is
+      Q.SQL.Text := 'select ' + Rel.ForeignKey + ' from ' + Rel.MappingTable +
+        ' where ' + Rel.LocalColumn + ' = :' + Rel.LocalColumn;
+      Q.Params.CreateParam(ftUnknown, Rel.LocalColumn, ptInput).AsString := OwnerKey;
+      Q.Open;
+      while not Q.EOF do
+      begin
+        Current.Add(Q.Fields[0].AsString);
+        Q.Next;
+      end;
+      // surplus pairs: removed per pair, an existing pair is never touched
+      for I := 0 to Pred(Current.Count) do
+        if not Desired.Find(Current[I], Idx) then
+          RunPair(Q, Rel, False, OwnerKey, Current[I]);
+      // missing pairs: added per pair
+      for I := 0 to Pred(Desired.Count) do
+        if not Current.Find(Desired[I], Idx) then
+          RunPair(Q, Rel, True, OwnerKey, Desired[I]);
+    finally
+      Q.Free;
+    end;
+  finally
+    Current.Free;
+    Desired.Free;
+  end;
+end;
+
+procedure TdLinkSyncTarget.ExecSync(AEntity: TObject; AFlag: Boolean);
+begin
+  FFailureClass := nil;
+  FFailureMsg := '';
+  FWriteApplied := False;
+  FWritten := '';
+  // the entry's entity is this target itself; the flag is unused
+  if FEntity = nil then
+  begin
+    FFailureClass := EdOpf;
+    FFailureMsg := 'Link sync: the owner entity must not be nil.';
+    Exit;
+  end;
+  try
+    RunDiff;
+    // ran clean: the sync is done, whether it wrote statements or not.
+    // A failure leaves the flag False - the entry stays queued for the
+    // retry, and the retry's diff recomputes itself, so the pairs an
+    // earlier attempt managed to write cost nothing the second time
+    FWriteApplied := True;
+  except
+    on E: Exception do
+    begin
+      FFailureClass := E.ClassType;
+      FFailureMsg := E.Message;
+    end;
+  end;
+end;
+
+function TdLinkSyncTarget.InsertExecutor: TdWorkExec;
+begin
+  // the sync never rides an insert-kind entry; the interface wants all
+  // three, and a nil pointer would be worse than a wrong one
+  Result := @ExecSync;
+end;
+
+function TdLinkSyncTarget.UpdateExecutor: TdWorkExec;
+begin
+  Result := @ExecSync;
+end;
+
+function TdLinkSyncTarget.DeleteExecutor: TdWorkExec;
+begin
+  // the sync's own shape: a delete-kind entry runs in the delete phase,
+  // after the inserts and the dirty updates of the same Flush
+  Result := @ExecSync;
+end;
+
+function TdLinkSyncTarget.TakeFailure(out AMsg: string;
+  out AApplied: Boolean): TClass;
+begin
+  Result := FFailureClass;
+  AMsg := FFailureMsg;
+  AApplied := FWriteApplied;
+  FFailureClass := nil;
+  FFailureMsg := '';
+end;
+
+function TdLinkSyncTarget.WrittenSnapshot: string;
+begin
+  // a link sync writes no entity values
+  Result := FWritten;
+end;
+
+function TdLinkSyncTarget.StatementEpoch: Integer;
+begin
+  Result := FStatementEpoch;
+end;
+
+procedure TdLinkSyncTarget.RunSyncNow;
+begin
+  RunDiff;
+end;
+
+function TdLinkSyncTarget.QueryInterface(constref IID: TGuid;
+  out Obj): LongInt; stdcall;
+begin
+  if GetInterface(IID, Obj) then
+    Result := 0
+  else
+    Result := -2147467262; // E_NOINTERFACE
+end;
+
+function TdLinkSyncTarget._AddRef: LongInt; stdcall;
+begin
+  Result := -1;
+end;
+
+function TdLinkSyncTarget._Release: LongInt; stdcall;
+begin
+  Result := -1;
+end;
 
 function TdGRelationalOpf.IsRelationalEntity(AEntity: T3): Boolean;
 begin
@@ -2178,13 +3029,50 @@ end;
 procedure TdGRelationalOpf.SaveWithRelations(AEntity: T3);
 var
   RelEntity: IdRelationalEntity;
-  I: Integer;
   RelInfo: TdRelationInfo;
   RelObj: TObject;
   RelList: TObjectList;
-  J: Integer;
+  SyncTarget: TLinkSyncTarget;
+  I, J: Integer;
   K: string;
 begin
+  if not IsRelationalEntity(AEntity) then
+  begin
+    // a plain entity has no relations to walk: it saves like Save does
+    if FTable.PrimaryKeys.Count > 0 then
+    begin
+      K := GetKeyPropValue(AEntity, FTable.PrimaryKeys[0]);
+      if (K = '') or (K = '0') then
+        Add(AEntity)
+      else
+        Modify(AEntity);
+    end
+    else
+      Add(AEntity);
+    Exit;
+  end;
+
+  RelEntity := GetRelationalEntity(AEntity);
+
+  // The BelongsTo targets save first: a new one is inserted with its
+  // generated key read back (at Flush in the deferred mode), so the
+  // owner's reference property can take it into the owner write that
+  // follows. The propagation into the still-unset reference property is
+  // the write target's job (TdRelatedWriteTarget.PropagateKeys). HasOne
+  // targets hold the OWNER's key in their own foreign-key property, so
+  // they wait for the owner write below - they save with the to-many
+  // children, whose shape they share
+  for I := 0 to RelEntity.GetRelations.Count - 1 do
+  begin
+    RelInfo := RelEntity.GetRelations[I];
+    if RelInfo.RelationType <> rtManyToOne then
+      Continue;
+    RelObj := RelEntity.GetRelationValue(RelInfo.PropertyName);
+    if RelObj = nil then
+      Continue;
+    SaveChild(RelInfo, RelObj, AEntity);
+  end;
+
   // First save the main entity. TdGTable always populates PrimaryKeys with
   // the default key, so decide by the entity's key value instead: an unset
   // key (empty or 0) is a new row to insert, any other value is an update.
@@ -2199,41 +3087,132 @@ begin
   else
     Add(AEntity);
 
-  if not IsRelationalEntity(AEntity) then
-    Exit;
-
-  RelEntity := GetRelationalEntity(AEntity);
-
-  // Save related entities
+  // The HasOne targets and the to-many children save after the owner: its
+  // key (read back when the owner row was new) travels into their unset
+  // foreign-key properties. Children absent from a loaded list are never
+  // deleted - the call saves, it does not reconcile. A BelongsToMany
+  // relation syncs its link table after its targets saved: missing pairs
+  // are added, surplus pairs are removed per pair, existing ones are
+  // never touched (the semantics of Django's .set()); a relation whose
+  // value is nil syncs nothing
   for I := 0 to RelEntity.GetRelations.Count - 1 do
   begin
     RelInfo := RelEntity.GetRelations[I];
+    // the BelongsTo relations were saved above, their single values are
+    // not this loop's business; HasOne belongs HERE - its children carry
+    // the owner's key, which only exists after the owner write
+    if not (RelInfo.RelationType in [rtOneToMany, rtManyToMany, rtOneToOne]) then
+      Continue;
     RelObj := RelEntity.GetRelationValue(RelInfo.PropertyName);
-
     if RelObj = nil then
       Continue;
-
     case RelInfo.RelationType of
-      rtOneToOne, rtManyToOne:
-        begin
-          // Save related entity
-          // TODO: Need to create OPF for target class and save
-        end;
-
+      rtOneToOne:
+        SaveChild(RelInfo, RelObj, AEntity);
       rtOneToMany, rtManyToMany:
         begin
-          if RelObj is TObjectList then
+          if not (RelObj is TObjectList) then
+            raise EdOpf.CreateFmt('Relation "%s" of "%s" holds no object list: a to-many relation saves a list.',
+              [RelInfo.PropertyName, AEntity.ClassName]);
+          RelList := TObjectList(RelObj);
+          for J := 0 to RelList.Count - 1 do
+            if RelList[J] <> nil then
+              SaveChild(RelInfo, RelList[J], AEntity);
+          if RelInfo.RelationType = rtManyToMany then
           begin
-            RelList := TObjectList(RelObj);
-            for J := 0 to RelList.Count - 1 do
+            if (WorkQueue <> nil) and WorkQueue.GetDeferred then
+              QueueLinkSync(RelInfo, AEntity)
+            else
             begin
-              // Save each related entity
-              // TODO: Need to create OPF for target class and save
+              SyncTarget := TLinkSyncTarget.Create(Connection, Query.UseUtf8,
+                AEntity, RelInfo.PropertyName);
+              try
+                SyncTarget.RunSyncNow;
+              finally
+                SyncTarget.Free;
+              end;
             end;
           end;
         end;
     end;
   end;
+end;
+
+destructor TdGRelationalOpf.Destroy;
+var
+  I: Integer;
+begin
+  // the deferred targets die before their entries do: the queued entries
+  // call the targets' methods, so every entry a target queued goes first
+  // (the OPF's own entries are dropped by the inherited destructor)
+  if (FRelatedTargets <> nil) and (WorkQueue <> nil) then
+    for I := 0 to Pred(FRelatedTargets.Count) do
+      WorkQueue.DropEntriesOf(FRelatedTargets[I]);
+  FreeAndNil(FRelatedTargets);
+  inherited Destroy;
+end;
+
+procedure TdGRelationalOpf.OwnRelatedTarget(ATarget: TObject);
+begin
+  if FRelatedTargets = nil then
+    FRelatedTargets := TObjectList.Create(True);
+  FRelatedTargets.Add(ATarget);
+end;
+
+procedure TdGRelationalOpf.SaveChild(ARelation: TdRelationInfo;
+  AChild: TObject; AOwner: T3);
+var
+  Deferred: Boolean;
+  Key: string;
+  Pks: TStrings;
+  Target: TRelatedTarget;
+begin
+  Deferred := (WorkQueue <> nil) and WorkQueue.GetDeferred;
+  // the insert-or-update decision by the child's first metadata key - the
+  // same '' or '0' rule the main entity's Save makes. The metadata lookup
+  // refuses a plain target class by name: a related entity is written
+  // over its metadata keys
+  Pks := TdMetadataRegistry.MetadataFor(AChild.ClassType).PrimaryKeys;
+  if Pks.Count > 0 then
+    Key := GetKeyPropValue(AChild, Pks[0])
+  else
+    Key := '';
+  Target := TRelatedTarget.Create(Connection, Query.UseUtf8, IdentityMap,
+    ARelation, AOwner);
+  if Deferred then
+  begin
+    // the target must outlive the call - its executors run at Flush
+    OwnRelatedTarget(Target);
+    if (Key = '') or (Key = '0') then
+      WorkQueue.EnqueueInsert(AChild, AChild.ClassType, True,
+        Target.InsertExecutor, Target)
+    else
+      WorkQueue.EnqueueUpdate(AChild, AChild.ClassType, True,
+        Target.UpdateExecutor, Target);
+  end
+  else
+  begin
+    try
+      Target.WriteNow(AChild, (Key = '') or (Key = '0'));
+    finally
+      Target.Free;
+    end;
+  end;
+end;
+
+procedure TdGRelationalOpf.QueueLinkSync(ARelation: TdRelationInfo;
+  AOwner: T3);
+var
+  Target: TLinkSyncTarget;
+begin
+  Target := TLinkSyncTarget.Create(Connection, Query.UseUtf8, AOwner,
+    ARelation.PropertyName);
+  OwnRelatedTarget(Target);
+  // one delete-kind entry: never dirty-checked, and the delete phase
+  // runs after the inserts and the dirty updates of the same Flush - the
+  // diff sees the keys the child writes of this call have read back
+  WorkQueue.EnqueueDelete(Target, TLinkSyncTarget, False,
+    Target.DeleteExecutor, Target);
 end;
 
 procedure TdGRelationalOpf.DeleteWithCascade(AEntity: T3);

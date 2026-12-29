@@ -5,8 +5,8 @@ unit test_dopfrelations_save;
 interface
 
 uses
-  fpcunit, testregistry, dOpfRelations, dSQLdbBroker, sqlite3conn, sqldb,
-  Classes, Contnrs
+  fpcunit, testregistry, dOpf, dOpfRelations, dSQLdbBroker, sqlite3conn,
+  sqldb, Classes, Contnrs
   ;
 
 type
@@ -36,17 +36,75 @@ type
     property Amount: Double read FAmount write FAmount;
   end;
 
+  { TSaveProfile - the HasOne target: the owner's key travels into its
+    personid property on the save }
+  TSaveProfile = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FPersonId: Int64;
+    FBio: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property PersonId: Int64 read FPersonId write FPersonId;
+    property Bio: string read FBio write FBio;
+  end;
+
+  { TSaveTag - the BelongsToMany target }
+  TSaveTag = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+  end;
+
+  { TKeylessTag - publishes no key: its target rows insert fine, but a
+    link row cannot be built and the sync refuses them }
+  TKeylessTag = class(TdRelationalEntity)
+  private
+    FName: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Name: string read FName write FName;
+  end;
+
+  { TPlainThing - a plain (non-relational) child: the save refuses it, a
+    related entity is written over its metadata keys }
+  TPlainThing = class(TPersistent)
+  private
+    FTitle: string;
+  published
+    property Title: string read FTitle write FTitle;
+  end;
+
   TSavePersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSavePerson>;
   TSavePersonEntityOpf = specialize TdGRelationalEntityOpf<TdSQLdbConnector, TdSQLdbQuery, TSavePerson>;
+  TSaveOrderOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSaveOrder>;
 
-  { TTestSaveWithRelations - SaveWithRelations insert/update decision by the
-    primary key value, on a real SQLite database }
+  { TTestSaveWithRelations - SaveWithRelations writes the whole graph the
+    loaded relation values describe: the children by their own key
+    decision, the BelongsToMany link table synced to the loaded list
+    (Django .set()), on a real SQLite database }
   TTestSaveWithRelations = class(TTestCase)
   private
     FCon: TdSQLdbConnector;
     FOpf: TSavePersonOpf;
     procedure AssertSinglePerson(const AName: string);
     procedure AddOrdersRelation(APerson: TSavePerson);
+    procedure AddTagsRelation(APerson: TSavePerson;
+      const ATagIds: array of Int64);
+    // Runs ASql with no result set
+    procedure Exec(const ASql: string);
+    // The first column of ASql's first row as an integer
+    function Scalar(const ASql: string): Int64;
+    // How many link rows person_tags holds for the owner AId
+    function LinkCount(const AOwnerId: Int64): Int64;
   public
     procedure SetUp; override;
     procedure TearDown; override;
@@ -54,6 +112,15 @@ type
     procedure TestSaveNewEntityInserts;
     procedure TestSaveExistingEntityUpdates;
     procedure TestEntityOpfWrapperInsertsNewEntity;
+    procedure TestSavesHasManyChildrenWithOwnerKey;
+    procedure TestSavesHasOneChildWithOwnerKey;
+    procedure TestBelongsToChildKeyReachesOwner;
+    procedure TestBelongsToManyAddsMissingAndRemovesSurplus;
+    procedure TestBelongsToManyNilValueLeavesLinks;
+    procedure TestBelongsToManyEmptyListClearsLinks;
+    procedure TestBelongsToManySyncIsIdempotent;
+    procedure TestBelongsToManyKeylessTargetRefuses;
+    procedure TestPlainTargetChildRefuses;
   end;
 
 implementation
@@ -66,14 +133,37 @@ uses
 
 procedure TSavePerson.ConfigureRelations(ARelations: TdRelationList);
 begin
-  HasMany('Orders', TSaveOrder, 'orders', 'person_id', 'id');
+  HasMany('Orders', TSaveOrder, 'orders', 'personid', 'id');
+  HasOne('Profile', TSaveProfile, 'profiles', 'personid', 'id');
+  BelongsToMany('Tags', TSaveTag, 'tags', 'person_tags', 'tag_id', 'person_id', 'id');
 end;
 
 { TSaveOrder }
 
 procedure TSaveOrder.ConfigureRelations(ARelations: TdRelationList);
 begin
-  BelongsTo('Person', TSavePerson, 'person', 'id', 'person_id');
+  BelongsTo('Person', TSavePerson, 'person', 'id', 'personid');
+end;
+
+{ TSaveProfile }
+
+procedure TSaveProfile.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the person names this relation from its side
+end;
+
+{ TSaveTag }
+
+procedure TSaveTag.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the person names this relation from its side
+end;
+
+{ TKeylessTag }
+
+procedure TKeylessTag.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare
 end;
 
 { TTestSaveWithRelations }
@@ -94,9 +184,25 @@ begin
     Q.SQL.Text :=
       'create table person (id integer primary key autoincrement, name varchar(100))';
     Q.Execute;
+    // the column names are the published property names, lowercased: the
+    // child writes go over class-driven statements that name the columns
+    // after the properties, exactly like the typed path does
     Q.SQL.Text :=
       'create table orders (id integer primary key autoincrement, ' +
-      'person_id integer not null, amount decimal(10,2))';
+      'personid integer not null, amount decimal(10,2))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table profiles (id integer primary key autoincrement, ' +
+      'personid integer, bio varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table tags (id integer primary key autoincrement, name varchar(100))';
+    Q.Execute;
+    // the link table's columns are the declaration's own (person_id,
+    // tag_id) - no property coupling on the link table
+    Q.SQL.Text :=
+      'create table person_tags (person_id integer not null, ' +
+      'tag_id integer not null, primary key (person_id, tag_id))';
     Q.Execute;
   finally
     Q.Free;
@@ -144,6 +250,59 @@ begin
   end;
 end;
 
+procedure TTestSaveWithRelations.Exec(const ASql: string);
+var
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text := ASql;
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+end;
+
+function TTestSaveWithRelations.Scalar(const ASql: string): Int64;
+var
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text := ASql;
+    Q.Open;
+    Result := Q.Fields[0].AsLargeInt;
+  finally
+    Q.Free;
+  end;
+end;
+
+function TTestSaveWithRelations.LinkCount(const AOwnerId: Int64): Int64;
+begin
+  Result := Scalar('select count(*) from person_tags where person_id = ' +
+    IntToStr(AOwnerId));
+end;
+
+procedure TTestSaveWithRelations.AddTagsRelation(APerson: TSavePerson;
+  const ATagIds: array of Int64);
+var
+  Tags: TObjectList;
+  Tag: TSaveTag;
+  I: Integer;
+begin
+  // the entity takes ownership of the relation value, the tags carry
+  // their seeded ids directly
+  Tags := TObjectList.Create(True);
+  for I := 0 to High(ATagIds) do
+  begin
+    Tag := TSaveTag.Create;
+    Tag.Id := ATagIds[I];
+    Tag.Name := 'tag' + IntToStr(ATagIds[I]);
+    Tags.Add(Tag);
+  end;
+  APerson.SetRelationValue('Tags', Tags);
+end;
+
 procedure TTestSaveWithRelations.TestSaveNewEntityInserts;
 var
   Person: TSavePerson;
@@ -162,6 +321,238 @@ begin
   end;
   // A new entity (unset key) must be readable back from the database
   AssertSinglePerson('New Person');
+end;
+
+procedure TTestSaveWithRelations.TestSavesHasManyChildrenWithOwnerKey;
+var
+  Person: TSavePerson;
+  Orders: TObjectList;
+  Order: TSaveOrder;
+begin
+  Person := TSavePerson.Create;
+  try
+    Person.Name := 'With Children';
+    AddOrdersRelation(Person);
+    Orders := TObjectList(Person.GetRelationValue('Orders'));
+    Order := TSaveOrder.Create;
+    Order.PersonId := 0;
+    Order.Amount := 11.0;
+    Orders.Add(Order);
+    FOpf.SaveWithRelations(Person);
+    AssertTrue('The owner row carries its generated key', Person.Id > 0);
+    // both children inserted, each carrying the owner key the owner row
+    // got on its own insert
+    AssertEquals('Two order rows', 2, Scalar('select count(*) from orders'));
+    AssertEquals('First child carries the owner key', Person.Id,
+      Scalar('select personid from orders where amount > 40'));
+    AssertEquals('Second child carries the owner key', Person.Id,
+      Scalar('select personid from orders where amount < 40'));
+  finally
+    Person.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestSavesHasOneChildWithOwnerKey;
+var
+  Person: TSavePerson;
+  Profile: TSaveProfile;
+begin
+  Person := TSavePerson.Create;
+  try
+    Person.Name := 'With Profile';
+    Profile := TSaveProfile.Create;
+    Profile.Bio := 'the bio';
+    Person.SetRelationValue('Profile', Profile);
+    FOpf.SaveWithRelations(Person);
+    AssertTrue('The owner row carries its generated key', Person.Id > 0);
+    AssertEquals('One profile row', 1, Scalar('select count(*) from profiles'));
+    AssertEquals('The profile carries the owner key', Person.Id,
+      Scalar('select personid from profiles where bio = ''the bio'''));
+  finally
+    Person.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestBelongsToChildKeyReachesOwner;
+var
+  OrderOpf: TSaveOrderOpf;
+  Order: TSaveOrder;
+  Person: TSavePerson;
+  PersonId: Int64;
+begin
+  OrderOpf := TSaveOrderOpf.Create(FCon, 'orders');
+  try
+    Order := TSaveOrder.Create;
+    Order.Amount := 5.0;
+    Person := TSavePerson.Create;
+    Person.Name := 'Parent';
+    // the BelongsTo value rides the relation storage, not a published
+    // property: SetRelationValue is how the loaders put it there too
+    Order.SetRelationValue('Person', Person);
+    OrderOpf.SaveWithRelations(Order);
+    // the child person row went in first, its generated key reached the
+    // owner's reference property, and the owner row carried it
+    AssertEquals('One person row', 1, Scalar('select count(*) from person'));
+    PersonId := Scalar('select id from person');
+    AssertTrue('The person row got a key', PersonId > 0);
+    AssertEquals('The order row references the person key', PersonId,
+      Scalar('select personid from orders'));
+  finally
+    OrderOpf.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestBelongsToManyAddsMissingAndRemovesSurplus;
+var
+  Person: TSavePerson;
+begin
+  Exec('insert into tags (name) values (''a''), (''b''), (''c'')');
+  Person := TSavePerson.Create;
+  try
+    Person.Name := 'Tagged';
+    AddTagsRelation(Person, [1]);
+    FOpf.SaveWithRelations(Person);
+    AssertTrue('The owner row carries its generated key', Person.Id > 0);
+    AssertEquals('One link row after the first save', 1, LinkCount(Person.Id));
+    // the list grows: the missing pair is added, the pair already in the
+    // database is never touched
+    AddTagsRelation(Person, [1, 2]);
+    FOpf.SaveWithRelations(Person);
+    AssertEquals('Two link rows after the growth', 2, LinkCount(Person.Id));
+    // the list shrinks to a different member: the surplus pair goes, the
+    // kept pair stays, and the TARGET rows all stay
+    AddTagsRelation(Person, [2]);
+    FOpf.SaveWithRelations(Person);
+    AssertEquals('One link row after the shrink', 1, LinkCount(Person.Id));
+    AssertEquals('The kept pair is the surviving member', 1,
+      Scalar('select count(*) from person_tags where person_id = ' +
+        IntToStr(Person.Id) + ' and tag_id = 2'));
+    AssertEquals('The target rows are never deleted', 3,
+      Scalar('select count(*) from tags'));
+  finally
+    Person.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestBelongsToManyNilValueLeavesLinks;
+var
+  Person: TSavePerson;
+begin
+  Exec('insert into tags (name) values (''a'')');
+  Exec('insert into person (name) values (''Untouched'')');
+  Exec('insert into person_tags (person_id, tag_id) values (1, 1)');
+  Person := TSavePerson.Create;
+  try
+    Person.Id := 1;
+    Person.Name := 'Untouched';
+    // no Tags value at all: never loaded, never assigned - no intent
+    FOpf.SaveWithRelations(Person);
+    AssertEquals('The unassigned relation synced nothing', 1, LinkCount(1));
+  finally
+    Person.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestBelongsToManyEmptyListClearsLinks;
+var
+  Person: TSavePerson;
+begin
+  Exec('insert into tags (name) values (''a'')');
+  Exec('insert into person (name) values (''Cleared'')');
+  Exec('insert into person_tags (person_id, tag_id) values (1, 1)');
+  Person := TSavePerson.Create;
+  try
+    Person.Id := 1;
+    Person.Name := 'Cleared';
+    // an assigned EMPTY list is an explicit "no links": every pair of
+    // the owner goes, the target rows stay
+    Person.SetRelationValue('Tags', TObjectList.Create(True));
+    FOpf.SaveWithRelations(Person);
+    AssertEquals('The explicit empty list removed the pair', 0, LinkCount(1));
+    AssertEquals('The target row stays', 1, Scalar('select count(*) from tags'));
+  finally
+    Person.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestBelongsToManySyncIsIdempotent;
+var
+  Person: TSavePerson;
+begin
+  Exec('insert into tags (name) values (''a''), (''b'')');
+  Person := TSavePerson.Create;
+  try
+    Person.Name := 'Idempotent';
+    AddTagsRelation(Person, [1, 2]);
+    FOpf.SaveWithRelations(Person);
+    AssertEquals('Two link rows after the first save', 2, LinkCount(Person.Id));
+    // the same graph saved again: the diff finds nothing to write, the
+    // link table holds exactly its two pairs (the composite primary key
+    // would refuse a duplicate insert)
+    FOpf.SaveWithRelations(Person);
+    AssertEquals('Still two rows after the second save', 2,
+      LinkCount(Person.Id));
+  finally
+    Person.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestBelongsToManyKeylessTargetRefuses;
+var
+  Person: TSavePerson;
+  Tags: TObjectList;
+  Tag: TKeylessTag;
+begin
+  Person := TSavePerson.Create;
+  try
+    Person.Name := 'Keyless';
+    Tags := TObjectList.Create(True);
+    Tag := TKeylessTag.Create;
+    Tag.Name := 'no id';
+    Tags.Add(Tag);
+    Person.SetRelationValue('Tags', Tags);
+    try
+      FOpf.SaveWithRelations(Person);
+      Fail('a keyless target must be refused');
+    except
+      on E: EdOpf do
+        AssertTrue('Expected the key refusal, got: ' + E.Message,
+          Pos('carries no key', E.Message) > 0);
+    end;
+    // the target row itself went in - the save stops at the link sync,
+    // where the keyless row cannot be referenced
+    AssertEquals('The target row was written before the refusal', 1,
+      Scalar('select count(*) from tags'));
+  finally
+    Person.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestPlainTargetChildRefuses;
+var
+  Person: TSavePerson;
+  Orders: TObjectList;
+  Thing: TPlainThing;
+begin
+  Person := TSavePerson.Create;
+  try
+    Person.Name := 'Plain Child';
+    Orders := TObjectList.Create(True);
+    Thing := TPlainThing.Create;
+    Thing.Title := 'no keys';
+    Orders.Add(Thing);
+    Person.SetRelationValue('Orders', Orders);
+    try
+      FOpf.SaveWithRelations(Person);
+      Fail('a plain target must be refused');
+    except
+      on E: EdOpf do
+        AssertTrue('Expected the relational refusal, got: ' + E.Message,
+          Pos('relational', E.Message) > 0);
+    end;
+  finally
+    Person.Free;
+  end;
 end;
 
 procedure TTestSaveWithRelations.TestSaveExistingEntityUpdates;
