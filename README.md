@@ -1,7 +1,23 @@
 # dOPF
+
+[![Make](https://github.com/pascal-libs/dopf/actions/workflows/make.yml/badge.svg)](https://github.com/pascal-libs/dopf/actions/workflows/make.yml)
+
 ## General description
 Sleek, intuitive, and fast object persistence (OPF / ORM) for faster and easier database development.
 It is designed to simplify working with databases by allowing developers to interact with data at the object level, which makes the code cleaner and more understandable.
+A Free Pascal ORM (Lazarus ORM) over SQLite, PostgreSQL and MySQL/MariaDB — and over any other database the `sqldb` FPC package can drive.
+
+## Quick start
+
+Install from the Online Package Manager (Lazarus: *Packages → Online Package Manager*, search `dOPF`, *Install*), or clone the repository and open `packages/dopfrt.lpk`. Then the whole circle — create, insert, read the generated key back:
+
+```pascal
+opf.Entity.Name := 'Waldir';
+opf.Add; // the database generates the key, the entity receives it
+WriteLn('New Id: ', opf.Entity.Id);
+```
+
+These lines are taken verbatim from the [Simple example](#simple-example) below — the smallest complete program (connection, entity class, explicit transaction, the full CRUD cycle) — which compiles word for word as `demos/opf/readme/demo1.lpr`. The `demos/` folder runs one topic per project: the plain and entity-level OPF, sessions with deferred writes, relations, typed criteria, the SQL builder, DDL and the schema diff.
 
 ## Main characteristics
 1. Object-relational mapping: dOPF allows developers to work with objects that are automatically mapped to database tables, simplifying the process of data manipulation.
@@ -12,7 +28,7 @@ Many classes including various generic classes.
 4. It has maximum compatibility with native classes due to the use of TSQLQuery and corresponding database connections.
 
 ## IDE
-Lazarus IDE / Freepascal
+Lazarus IDE / Freepascal. Requires FPC 3.2.2 or newer — the version the suite is developed and tested against; CI builds every demo and runs the FPCUnit test suite on the runners' Ubuntu apt toolchains (ubuntu-latest gates a release, an older LTS image runs as an allowed-to-fail experimental leg).
 
 ## Simple example
 
@@ -1316,6 +1332,16 @@ into the generic core, and the `TdGSQLdbOpf` / `TdGSQLdbEntityOpf` /
 broker follows the same recipe; take the SQLdb broker as the reference for everything a
 full adapter overrides, from the `UseUtf8` switch through `LastInsertIdSql` to the
 criteria-pagination refusal.
+
+## Comparison
+
+When dOPF, and when something else:
+
+- **Raw SQLdb (`TSQLConnection` / `TSQLQuery`):** dOPF is built on it and hands the same dataset objects back — the connection and the query stay reachable, and a statement the criteria API cannot express goes to the explicit `Search`/`List` overloads. Stay on raw SQLdb when you want every statement hand-written and no mapping at all; take dOPF when you want entities, sessions with an identity map, relations, typed criteria and migrations without writing that plumbing yourself.
+- **tiOPF:** an older, pattern-heavy OPF (mediators, visitors, a GUI tier of its own) — a framework to adopt whole. dOPF is deliberately smaller: published properties, generics and two broker objects, nothing beyond the fcl-db units.
+- **mORMot (2):** a much larger integrated framework — REST/SOA server, ORM, authentication, logging, dependency injection. Its ORM is geared to its own stack, and for heavy client-server and REST services it is the stronger tool. dOPF is the lean persistence layer for a Lazarus/FPC application that already sits on SQLdb datasets and wants object mapping, relations and migrations, installable from OPM with no dependencies beyond fcl-db.
+
+The honest boundary of dOPF itself: small and mid-size applications, one developer or a small team, databases reachable through SQLdb — the sections above state what it does not do.
 
 ## FAQ
 
