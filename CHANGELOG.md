@@ -10,6 +10,20 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- LoadWith eager-joins BelongsTo relations: a BelongsTo leg is a single LEFT JOIN
+  of exactly the same shape as the HasMany/HasOne ones (the target's key column =
+  the owner's reference column, the declaration's own sides), so the refusal
+  shrinks to BelongsToMany - the only relation without a single-join shape - and
+  the mixed-leg queries compose it with the other relations in one statement. The
+  child loads like a HasOne one: entity-owned, not identity-map tracked, the
+  first matching row wins, an order without an owner keeps the value unset, a
+  reloaded parent gets this load's owner in place of the previous one, and a
+  target whose row is gone leaves the relation empty. Four tests on the orders
+  fixture pin the one-query eager (an owner-less order included, the relation
+  marked loaded), the mixed BelongsTo+HasMany legs over one query, the marks and
+  the session flavor (the tracked order comes back, the gone owner leaves the
+  relation empty); the refusal test loses its BelongsTo case.
+
 - DeleteWithCascade deletes the cascade for real: the owner's key is required (an
   unset one refuses with EdOpf - the relations are resolved by it), and the walk
   reads the database, not the loaded relation values - every HasMany/HasOne

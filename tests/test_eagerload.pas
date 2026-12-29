@@ -204,6 +204,8 @@ type
   TEPersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerPerson>;
   // the session-backed flavor: LoadWith over the session's identity map
   TEPersonSessionOpf = specialize TdGSQLdbRelationalSessionOpf<TEagerPerson>;
+  // the session-backed flavor of the order (the BelongsTo eager tests)
+  TEOrderSessionOpf = specialize TdGSQLdbRelationalSessionOpf<TEagerOrder>;
   TEOrderOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerOrder>;
   TEMemberOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerMember>;
   TEDocOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TEagerDoc>;
@@ -228,6 +230,8 @@ type
     procedure Exec(const ASql: string);
     procedure StartCounting;
     function OrdersOf(AEntity: TEagerPerson): TObjectList;
+    function OwnerOf(AEntity: TEagerOrder): TEagerPerson;
+    function LooseListOf(AEntity: TEagerOrder): TObjectList;
     function OrdersArchiveOf(AEntity: TEagerPerson): TObjectList;
     function InvoicesOf(AEntity: TEagerPerson): TObjectList;
     function ProfileOf(AEntity: TEagerPerson): TEagerProfile;
@@ -249,6 +253,10 @@ type
     procedure TestSharedPrefixAliasesStaySeparate;
     procedure TestLongNamesLoadUnderIndexAliases;
     procedure TestOneToOneEager;
+    procedure TestBelongsToEager;
+    procedure TestBelongsToEagerMixedWithHasMany;
+    procedure TestBelongsToEagerMarksLoaded;
+    procedure TestBelongsToEagerGoneOnReload;
     procedure TestEagerToOneRefreshedOnTrackedParent;
     procedure TestEagerToOneGoneOnTrackedParent;
     procedure TestSessionKeepsKeylessChildrenDistinct;
@@ -324,8 +332,12 @@ end;
 
 procedure TEagerOrder.ConfigureRelations({%H-}ARelations: TdRelationList);
 begin
-  // declared to prove the eager JOIN refuses a BelongsTo relation
+  // the BelongsTo: its eager leg joins ON epersons.id = orders.personid,
+  // the declaration's own sides
   BelongsTo('Owner', TEagerPerson, 'epersons', 'id', 'personid');
+  // a HasMany on the same class: the mixed-legs test eager-joins both in
+  // one query
+  HasMany('Loose', TEagerLoose, 'looses', 'ownerid', 'id');
 end;
 
 { TEagerInvoice }
@@ -457,6 +469,16 @@ end;
 function TTestEagerLoad.OrdersOf(AEntity: TEagerPerson): TObjectList;
 begin
   Result := TObjectList(AEntity.GetRelationValue('Orders'));
+end;
+
+function TTestEagerLoad.OwnerOf(AEntity: TEagerOrder): TEagerPerson;
+begin
+  Result := TEagerPerson(AEntity.GetRelationValue('Owner'));
+end;
+
+function TTestEagerLoad.LooseListOf(AEntity: TEagerOrder): TObjectList;
+begin
+  Result := TObjectList(AEntity.GetRelationValue('Loose'));
 end;
 
 function TTestEagerLoad.OrdersArchiveOf(AEntity: TEagerPerson): TObjectList;
@@ -951,6 +973,124 @@ begin
   finally
     Persons.Free;
     Opf.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestBelongsToEager;
+var
+  Opf: TEOrderOpf;
+  Orders: TEOrderOpf.TEntities;
+begin
+  // one query brings the orders and their owners: a BelongsTo leg joins
+  // ON epersons.id = orders.personid, the declaration's own sides
+  Exec('insert into epersons (id, name) values (1, ''Ada''), (2, ''Grace'')');
+  Exec('insert into orders (id, personid, amount) values ' +
+    '(1, 1, 100), (2, 2, 200), (3, NULL, 300)');
+  Opf := TEOrderOpf.Create(FConnection, 'orders');
+  Orders := TEOrderOpf.TEntities.Create;
+  try
+    StartCounting;
+    AssertTrue('parents found', Opf.LoadWith(Orders, ['Owner']));
+    AssertEquals('one query', 1, FQueries);
+    AssertEquals('all three orders arrived', 3, Orders.Count);
+    AssertEquals('first owner by id', 1, OwnerOf(Orders[0]).Id);
+    AssertEquals('first owner by name', 'Ada', OwnerOf(Orders[0]).Name);
+    AssertEquals('second owner by id', 2, OwnerOf(Orders[1]).Id);
+    AssertEquals('second owner by name', 'Grace', OwnerOf(Orders[1]).Name);
+    // an order without an owner keeps its BelongsTo unset
+    AssertTrue('the owner-less order keeps it unset',
+      OwnerOf(Orders[2]) = nil);
+    // the relation is marked loaded: a later LoadRelation does not query
+    StartCounting;
+    Opf.LoadRelation(Orders[0], 'Owner');
+    AssertEquals('no query ran for the loaded relation', 0, FQueries);
+    AssertEquals('and the value stays', 'Ada', OwnerOf(Orders[0]).Name);
+  finally
+    Orders.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestBelongsToEagerMixedWithHasMany;
+var
+  Opf: TEOrderOpf;
+  Orders: TEOrderOpf.TEntities;
+begin
+  // a BelongsTo leg and a HasMany leg of one class in ONE query: the
+  // Cartesian rows of the two legs split correctly per relation
+  Exec('insert into epersons (id, name) values (1, ''Ada'')');
+  Exec('insert into orders (id, personid, amount) values ' +
+    '(10, 1, 100), (11, 1, 110)');
+  Exec('insert into looses (id, ownerid, title) values ' +
+    '(1, 10, ''o10a''), (2, 10, ''o10b''), (3, 11, ''o11a'')');
+  Opf := TEOrderOpf.Create(FConnection, 'orders');
+  Orders := TEOrderOpf.TEntities.Create;
+  try
+    StartCounting;
+    AssertTrue('parents found', Opf.LoadWith(Orders, ['Owner', 'Loose']));
+    AssertEquals('one query', 1, FQueries);
+    AssertEquals('two orders', 2, Orders.Count);
+    AssertEquals('first order owner', 'Ada', OwnerOf(Orders[0]).Name);
+    AssertEquals('first order loose rows', 2, LooseListOf(Orders[0]).Count);
+    AssertEquals('second order owner', 'Ada', OwnerOf(Orders[1]).Name);
+    AssertEquals('second order loose rows', 1, LooseListOf(Orders[1]).Count);
+  finally
+    Orders.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestBelongsToEagerMarksLoaded;
+var
+  Opf: TEOrderOpf;
+  Orders: TEOrderOpf.TEntities;
+begin
+  Exec('insert into epersons (id, name) values (1, ''Ada'')');
+  Exec('insert into orders (id, personid, amount) values (1, 1, 100)');
+  Opf := TEOrderOpf.Create(FConnection, 'orders');
+  Orders := TEOrderOpf.TEntities.Create;
+  try
+    AssertTrue(Opf.LoadWith(Orders, ['Owner']));
+    AssertTrue('the relation is marked loaded', Orders[0].IsRelationLoaded('Owner'));
+  finally
+    Orders.Free;
+    Opf.Free;
+  end;
+end;
+
+procedure TTestEagerLoad.TestBelongsToEagerGoneOnReload;
+var
+  Sess: TdSQLdbSession;
+  Opf: TEOrderSessionOpf;
+  L1, L2: TEOrderSessionOpf.TEntities;
+begin
+  // the owner row disappears between the loads: the reloaded order must
+  // not keep the previous load's owner either, and the empty relation is
+  // the loaded state - like a lazy load that finds no row
+  Exec('insert into epersons (id, name) values (1, ''Ada'')');
+  Exec('insert into orders (id, personid, amount) values (1, 1, 100)');
+  TdTableRegistry.RegisterTable(TEagerOrder, 'orders'); // see above
+  Sess := TdSQLdbSession.Create(FConnection);
+  try
+    Opf := TEOrderSessionOpf.Create(Sess);
+    L1 := TEOrderSessionOpf.TEntities.Create;
+    L2 := TEOrderSessionOpf.TEntities.Create;
+    try
+      AssertTrue(Opf.LoadWith(L1, ['Owner']));
+      AssertNotNull('loaded the first time', OwnerOf(L1[0]));
+      Exec('delete from epersons where id = 1');
+      AssertTrue(Opf.LoadWith(L2, ['Owner']));
+      AssertTrue('the tracked order comes back', L2[0] = L1[0]);
+      AssertNull('a target that is gone leaves the relation empty',
+        OwnerOf(L2[0]));
+      AssertTrue('and the relation is marked loaded',
+        L2[0].IsRelationLoaded('Owner'));
+    finally
+      L2.Free;
+      L1.Free;
+    end;
+  finally
+    Sess.Free;
   end;
 end;
 
@@ -1523,16 +1663,12 @@ end;
 procedure TTestEagerLoad.TestRejections;
 var
   PersonOpf: TEPersonOpf;
-  OrderOpf: TEOrderOpf;
   MemberOpf: TEMemberOpf;
   Persons: TEPersonOpf.TEntities;
-  Orders: TEOrderOpf.TEntities;
   Members: TEMemberOpf.TEntities;
 begin
   PersonOpf := TEPersonOpf.Create(FConnection, 'epersons');
   Persons := TEPersonOpf.TEntities.Create;
-  OrderOpf := TEOrderOpf.Create(FConnection, 'orders');
-  Orders := TEOrderOpf.TEntities.Create;
   MemberOpf := TEMemberOpf.Create(FConnection, 'members');
   Members := TEMemberOpf.TEntities.Create;
   try
@@ -1592,21 +1728,10 @@ begin
         AssertTrue('Expected the plain-target refusal, got: ' + E.Message,
           Pos('needs TdRelationalEntity targets', E.Message) > 0);
     end;
-
-    try
-      OrderOpf.LoadWith(Orders, ['Owner']);
-      Fail('a BelongsTo relation must be refused');
-    except
-      on E: EdOpf do
-        AssertTrue('Expected the eager-join refusal, got: ' + E.Message,
-          Pos('LoadRelationForList', E.Message) > 0);
-    end;
   finally
     Persons.Free;
     Members.Free;
-    Orders.Free;
     PersonOpf.Free;
-    OrderOpf.Free;
     MemberOpf.Free;
   end;
 end;

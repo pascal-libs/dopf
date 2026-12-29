@@ -583,33 +583,39 @@ type
       const AMaxInParams: Integer = dMaxRelationInParams;
       const AKeyCaseInsensitive: Boolean = False);
 
-    // Eager loading: the parents of AEntities and their HasMany/HasOne
-    // relations arrive in ONE query - every requested relation adds a
-    // LEFT JOIN leg to the parent select and its columns come back aliased
-    // under the relation name (d_Orders_id, ...), never longer than a
-    // server keeps it (dEagerAliasMaxLength in dSqlBuilder). Parents are
-    // created here (deduplicated by the primary key, ordered by it) and
-    // appended to AEntities like List does; children are split off the
-    // wide result and attached to the parent of their row, so no key
-    // matching is needed.
+    // Eager loading: the parents of AEntities and their HasMany/HasOne/
+    // BelongsTo relations arrive in ONE query - every requested relation
+    // adds a LEFT JOIN leg to the parent select and its columns come back
+    // aliased under the relation name (d_Orders_id, ...), never longer
+    // than a server keeps it (dEagerAliasMaxLength in dSqlBuilder).
+    // Parents are created here (deduplicated by the primary key, ordered
+    // by it) and appended to AEntities like List does; children are split
+    // off the wide result and attached to the parent of their row, so no
+    // key matching is needed.
     // A HasMany parent keeps an empty list when no child rows exist; a
-    // HasOne without a matching row keeps its value unset, and duplicated
-    // target rows load the first one only. Returns True when parents were
-    // found, like List. ACondition filters the parent rows (qualify parent
-    // columns with the table name when a joined child table carries a
-    // same-named column), AParams supplies its parameter values.
+    // HasOne or BelongsTo without a matching row keeps its value unset,
+    // and duplicated target rows load the first one only. Returns True
+    // when parents were found, like List. ACondition filters the parent
+    // rows (qualify parent columns with the table name when a joined
+    // child table carries a same-named column), AParams supplies its
+    // parameter values.
     //
-    // Only HasMany (rtOneToMany) and HasOne (rtOneToOne) relations are
-    // supported: BelongsTo/BelongsToMany have no single-join shape - load
-    // them with LoadRelationForList. The entity class and every requested
-    // relation's target must inherit TdRelationalEntity: the relations
-    // come from the class metadata, the targets are built through the
-    // typed class reference and identified by their configured key
-    // columns (plain targets load with LoadRelation/LoadRelationForList).
-    // Children load shallow (their own relations stay unloaded); the
-    // parents' requested relations are marked loaded, so a later
-    // LoadRelation does not re-query. Child order within a relation is
-    // unspecified - one ORDER BY cannot sort every relation at once.
+    // Only HasMany (rtOneToMany), HasOne (rtOneToOne) and BelongsTo
+    // (rtManyToOne) relations are supported: all three join one target
+    // table by one key pair (a BelongsTo leg joins ON the target's key
+    // column = the owner's reference column, the declaration's own
+    // sides). BelongsToMany has no single-join shape - load it with
+    // LoadRelationForList. A BelongsTo child loads like a HasOne one:
+    // entity-owned, not identity-map tracked, the first matching row
+    // wins. The entity class and every requested relation's target must
+    // inherit TdRelationalEntity: the relations come from the class
+    // metadata, the targets are built through the typed class reference
+    // and identified by their configured key columns (plain targets load
+    // with LoadRelation/LoadRelationForList). Children load shallow
+    // (their own relations stay unloaded); the parents' requested
+    // relations are marked loaded, so a later LoadRelation does not
+    // re-query. Child order within a relation is unspecified - one ORDER
+    // BY cannot sort every relation at once.
     function LoadWith(AEntities: TEntities; const ARelationNames: array of string;
       AParams: TObject = nil; const ACondition: string = ''): Boolean;
 
@@ -2701,10 +2707,12 @@ begin
     if Rels[I] = nil then
       raise EdOpf.CreateFmt('Relation "%s" not found in entity "%s"',
         [ARelationNames[I], T3.ClassName]);
-    // A single LEFT JOIN leg pairs the parent with the child rows of one
-    // table; BelongsTo/BelongsToMany have no such shape - the batch loader
-    // is their one-query path
-    if not (Rels[I].RelationType in [rtOneToMany, rtOneToOne]) then
+    // A single LEFT JOIN leg pairs the parent with the joined rows of one
+    // table; all of HasMany, HasOne and BelongsTo have exactly that shape
+    // (a BelongsTo leg joins ON the target's key column = the owner's
+    // reference column, the declaration's own sides) - only BelongsToMany
+    // has none, the batch loader is its one-query path
+    if not (Rels[I].RelationType in [rtOneToMany, rtOneToOne, rtManyToOne]) then
       raise EdOpf.CreateFmt('Relation "%s" cannot be eager-joined: load it with LoadRelationForList.',
         [ARelationNames[I]]);
     // The eager path is metadata-driven end to end: the children are
@@ -2953,12 +2961,12 @@ begin
           // session's identity map (the map owns the children); on a
           // reloaded parent SetRelationValue replaces the previous load's
           // list - the instances themselves stay with the map. A HasOne
-          // value is dropped as well: the rows of this load refill it the
-          // way they fill a fresh parent, so a reloaded parent does not
-          // keep the previous load's child. The child is entity-owned, so
-          // it dies here; the parent is marked loaded below either way, and
-          // no lazy load would repair a stale value - a target that is
-          // gone leaves the relation empty
+          // or BelongsTo value is dropped as well: the rows of this load
+          // refill it the way they fill a fresh parent, so a reloaded
+          // parent does not keep the previous load's child. The child is
+          // entity-owned, so it dies here; the parent is marked loaded
+          // below either way, and no lazy load would repair a stale value
+          // - a target that is gone leaves the relation empty
           Rel := TdRelationalEntity(Parent);
           for R := 0 to High(Rels) do
             if Rels[R].RelationType = rtOneToMany then
@@ -3056,7 +3064,7 @@ begin
             end
             else
             begin
-              // a HasOne target stays owned by the entity
+              // a HasOne or BelongsTo target stays owned by the entity
               // (SetRelationValue frees it), so it is not tracked; the
               // first matching row wins, like the single-entity LoadRelation
               // reading one record. The relation was emptied when the

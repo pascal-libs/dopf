@@ -375,9 +375,8 @@ Loading:
   that order. Wrap the call in a transaction (`RunInTransaction` or the session)
   when atomicity matters: the cascade runs no transaction management of its own.
 
-The section below covers `LoadWith`, the one-query eager JOIN of the HasMany/HasOne
-relations; `BelongsTo` and `BelongsToMany` load through the lazy and the batch loaders
-only.
+The section below covers `LoadWith`, the one-query eager JOIN of the HasMany/HasOne/
+BelongsTo relations; `BelongsToMany` loads through the lazy and the batch loaders only.
 
 ## Eager loading (JOIN)
 
@@ -411,10 +410,13 @@ opf.LoadWith(persons, ['Orders'], params, 'person.name like :name');
 
 Semantics and limits:
 
-- Only HasMany (one-to-many) and HasOne (one-to-one) relations are eager
-  joined. BelongsTo and BelongsToMany have no single-join shape - load
-  them with `LoadRelationForList`, the one-query `WHERE ... IN (...)`
-  batch loader.
+- Only HasMany (one-to-many), HasOne (one-to-one) and BelongsTo (many-to-one)
+  relations are eager joined — all three join one target table by one key pair
+  (a BelongsTo leg joins `ON` the target's key column = the owner's reference
+  column, the declaration's own sides). BelongsToMany has no single-join shape -
+  load it with `LoadRelationForList`, the one-query `WHERE ... IN (...)`
+  batch loader. A BelongsTo child loads like a HasOne one: entity-owned, not
+  identity-map tracked, the first matching row wins.
 - `LoadWith` reads the relations from the class' shared metadata, so the
   entity class must inherit `TdRelationalEntity`, and so must the target
   of every requested relation - plain targets load with `LoadRelation`
