@@ -103,6 +103,8 @@ type
     procedure TestResolvedLengthMismatchRaises;
     procedure TestGetFillsEntity;
     procedure TestAddModifyRemoveRoundtrip;
+    procedure TestSaveInsertsAnUnsetKey;
+    procedure TestSaveUpdatesASetKey;
     // write statement reuse (no builder instances, cached SQL per OPF)
     procedure TestAddSqlReusedAcrossCalls;
     procedure TestAddAlternatesIgnorePrimaryKeys;
@@ -445,6 +447,40 @@ begin
   FOpf.Entity.Name := 'Uno';
   FOpf.Modify;
   FOpf.Remove;
+end;
+
+procedure TTestReadPath.TestSaveInsertsAnUnsetKey;
+begin
+  // a zero key is an insert: the row lands and the generated key comes
+  // back, exactly like Add, every Save over a zero key inserts anew
+  FOpf.Entity.Name := 'One';
+  FOpf.Save;
+  AssertEquals('the generated key lands in the entity', 1, FOpf.Entity.Id);
+  FOpf.Entity.Id := 0;
+  FOpf.Entity.Name := 'Two';
+  FOpf.Save;
+  AssertEquals('the second insert takes the next key', 2, FOpf.Entity.Id);
+end;
+
+procedure TTestReadPath.TestSaveUpdatesASetKey;
+var
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text := 'insert into person (id, name) values (7, ''Seven'')';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  FOpf.Entity.Id := 7;
+  FOpf.Entity.Name := 'Seventh';
+  FOpf.Save;
+  // one row only - the set key updated instead of inserting a second
+  AssertEquals('no second row', 1, FOpf.Count(nil));
+  FOpf.Entity.Id := 7;
+  AssertTrue('read back by the key', FOpf.Get);
+  AssertEquals('the update went through', 'Seventh', FOpf.Entity.Name);
 end;
 
 procedure TTestReadPath.TestAddSqlReusedAcrossCalls;

@@ -694,6 +694,14 @@ type
     // statement, never a silent override
     function Page(AEntities: TEntities; ACriteria: TdCriteria;
       const APage, APageSize: Integer; out ATotal: Int64): Boolean; virtual;
+    // Save writes the entity the way SaveWithRelations writes its main
+    // one: an unset key ('' or '0' on the first primary key property,
+    // the key with no value a table without primary keys implies) is a
+    // new row - Add inserts it and reads the generated key back - any
+    // other value updates the row. Under a deferred session the decision
+    // is made now and the Add/Modify it took queue as theirs
+    procedure Save(AEntity: T3;
+      const AIgnorePrimaryKeys: Boolean = True); virtual;
     procedure Add(AEntity: T3;
       const AIgnorePrimaryKeys: Boolean = True); virtual;
     procedure Modify(AEntity: T3;
@@ -784,6 +792,7 @@ type
     procedure Add(const AIgnorePrimaryKeys: Boolean = True); overload;
     procedure Modify(const AIgnorePrimaryKeys: Boolean = True); overload;
     procedure Remove(const AIgnoreProperties: Boolean = True); overload;
+    procedure Save(const AIgnorePrimaryKeys: Boolean = True); overload;
     property Entity: T3 read FEntity write FEntity;
   end;
 
@@ -3025,6 +3034,29 @@ begin
     PopulateEntities(AEntities);
 end;
 
+procedure TdGOpf.Save(AEntity: T3; const AIgnorePrimaryKeys: Boolean);
+var
+  K: string;
+begin
+  CheckEntity(AEntity);
+  // the decision SaveWithRelations makes for its main entity: an unset
+  // key ('' or '0' on the first primary key property) is a new row, any
+  // other value updates the row - a composite key decides by its first
+  // component. Add and Modify carry the deferred diversion themselves,
+  // so a session queues whatever the decision took, and a table without
+  // primary keys has nothing to update: it inserts
+  if FTable.PrimaryKeys.Count > 0 then
+  begin
+    K := dUtils.GetKeyPropValue(AEntity, FTable.PrimaryKeys[0]);
+    if (K = '') or (K = '0') then
+      Add(AEntity, AIgnorePrimaryKeys)
+    else
+      Modify(AEntity, AIgnorePrimaryKeys);
+  end
+  else
+    Add(AEntity, AIgnorePrimaryKeys);
+end;
+
 procedure TdGOpf.Add(AEntity: T3; const AIgnorePrimaryKeys: Boolean);
 begin
   CheckEntity(AEntity);
@@ -3429,6 +3461,11 @@ end;
 procedure TdGEntityOpf.Remove(const AIgnoreProperties: Boolean);
 begin
   inherited Remove(FEntity, AIgnoreProperties);
+end;
+
+procedure TdGEntityOpf.Save(const AIgnorePrimaryKeys: Boolean);
+begin
+  inherited Save(FEntity, AIgnorePrimaryKeys);
 end;
 
 initialization

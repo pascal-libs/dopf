@@ -214,6 +214,8 @@ type
     procedure TestSaveWithRelationsFollowsDeferred;
     procedure TestSaveWithRelationsUpdateFollowsDeferred;
     procedure TestSaveWithRelationsImmediateByDefault;
+    procedure TestSaveDeferredInsert;
+    procedure TestSaveDeferredUpdate;
     procedure TestFreeingRelationalOpfDropsItsQueuedWork;
     procedure TestScopeRollbackRestoresFlushedInsert;
     procedure TestScopeRollbackRestoresFlushedUpdate;
@@ -1725,6 +1727,58 @@ begin
   AssertEquals('nothing is queued', 0, FSess.PendingCount);
   AssertTrue('the DB key is in the entity', RelOpf.Entity.Id > 0);
   AssertPersonCount(1);
+end;
+
+procedure TTestSessionUow.TestSaveDeferredInsert;
+begin
+  // the Save decision lands in the queue: a zero key is an insert - the
+  // same queued path an Add takes, nothing runs until the Flush, the
+  // generated key lands in the queued entity, the row is tracked
+  FSess.Deferred := True;
+  PersonOpf.Entity.Name := 'Waldir';
+  StartCounting;
+  PersonOpf.Save;
+  AssertEquals('no SQL ran yet', 0, ExecutedCount);
+  AssertEquals('the work is queued', 1, FSess.PendingCount);
+  AssertPersonCount(0, 'the row is not in the database');
+  FSess.Flush;
+  AssertEquals('one INSERT on flush', 1, SqlCount('INSERT'));
+  AssertTrue('the DB key lands in the queued entity', PersonOpf.Entity.Id > 0);
+  AssertEquals('the inserted row is tracked in the identity map', 1,
+    TrackedPersons);
+  AssertPersonCount(1, 'the row is in the database');
+end;
+
+procedure TTestSessionUow.TestSaveDeferredUpdate;
+var
+  Q: TdSQLdbQuery;
+  DbName: string;
+  DbAmount: Double;
+begin
+  // a set key is an update: the same queue path as SaveWithRelations'
+  // update branch, the flush writes the dirt measured from registration
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text := 'insert into uowperson (id, name) values (1, ''Waldir'')';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  PersonOpf.Entity.Id := 1;
+  StartCounting;
+  PersonOpf.Save;
+  AssertEquals('no SQL ran yet', 0, ExecutedCount);
+  AssertEquals('the work is queued', 1, FSess.PendingCount);
+  PersonOpf.Entity.Name := 'Later';
+  FSess.Flush;
+  AssertEquals('one UPDATE on flush', 1, SqlCount('UPDATE'));
+  AssertEquals('no INSERT ran', 0, SqlCount('INSERT'));
+  LoadPersonFromDb(1, DbName, DbAmount);
+  AssertEquals('Later', DbName);
+  AssertPersonCount(1, 'still one row');
 end;
 
 procedure TTestSessionUow.TestFreeingRelationalOpfDropsItsQueuedWork;

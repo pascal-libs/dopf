@@ -10,6 +10,13 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- Save on the OPF - the insert-or-update by key: an unset key (`''` or `0`
+  on the first primary key property, the decision SaveWithRelations has
+  made for its main entity all along) is a new row the Add path inserts
+  with the generated key read back, any other value updates the row. Under
+  a deferred session the decision is made at the call and the Add/Modify
+  it took queue as theirs; a composite key decides by its first component,
+  a table without primary keys inserts.
 - Page on the OPF: `Page(list, criteria, pageIndex, pageSize, total)` runs
   two statements — `select count(*)` lands the where's row count in
   `total`, then the paged select fills the list over the same where, the

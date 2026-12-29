@@ -51,6 +51,16 @@ Add: Adds a new record to the database.
 Modify: Updates an existing record based on the entity's ID.
 Remove: Deletes a record identified by the entity's ID.
 
+### Save:
+Save inserts or updates by the key: an unset key (`''` or `0` on the first
+primary key property) is a new row — the insert runs like `Add` and the
+generated key lands in the entity — any other value updates the row like
+`Modify`. A composite key decides by its first component; a table without
+primary keys has nothing to update, so it inserts. Under a deferred
+session the decision is made at the call and the insert/update queues as
+its own (see *Deferred writes*). `SaveWithRelations` makes the same
+decision for its main entity before the relations.
+
 ### Generated primary keys
 `Add` with the default parameters does not send the entity's key to the
 database. After the INSERT, dOPF reads the key the database generated back
