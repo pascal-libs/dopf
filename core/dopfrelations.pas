@@ -279,6 +279,21 @@ type
     class procedure ClearRegistry;
   end;
 
+  { TdKeyPropagation - one owner the written child hands its key to (or
+    takes the owner's key from): the relation declaration served and the
+    owner entity of the SaveChild call that queued it. A child several
+    calls share (two orders over one BelongsTo target) carries one pair
+    per call, and every pair gets its key }
+  TdKeyPropagation = class(TdObject)
+  public
+    Relation: TdRelationInfo; // the declaration served, not owned
+    Owner: TObject;           // the owner entity of the call, not owned
+  end;
+
+  // named, not inline: FPC 3.2.2 refuses one inline specialization used
+  // both as a field type and in an expression (Duplicate identifier)
+  TdKeyPropagationList = specialize TFPGObjectList<TdKeyPropagation>;
+
   { TdRelatedWriteTarget - the write executor of the related-entity saves
     of TdGRelationalOpf.SaveWithRelations. The OPF cannot specialize a
     typed OPF for a relation's target class at run time (FPC generics are
@@ -288,15 +303,20 @@ type
     relation declaration names (an empty name resolves through the
     class-to-table registry, like every relation load does), and
     dSetParams fills the parameters from the child's published values.
-    One instance serves one relation of one SaveWithRelations call. It
-    carries the relation declaration (its target table and the foreign
-    key sides) and the owner entity, because the foreign-key propagation
-    lives here: a to-one target hands its key to the owner's reference
-    property, a to-many child takes the owner's key into its own
+    One instance serves one child of the SaveWithRelations calls: the
+    first call that queues the child creates it, a later SaveChild over
+    the SAME child instance adds its owner to the propagations - the
+    queue holds one entry per entity, so a second executor would have
+    replaced the first call's and the first owner's row was written
+    with no reference. It carries the relation declarations (the first
+    pair's is the one whose target table the statements write) and the
+    owner entities, because the foreign-key propagation lives here: a
+    to-one pair hands the child's key to the owner's reference
+    property, a to-many pair takes the owner's key into the child's own
     foreign-key property - both only into a still-unset ('' or '0')
     property, so a reference the caller assigned deliberately is never
-    overwritten. In the deferred mode the propagation runs at Flush, when
-    the keys it reads have really been written.
+    overwritten. In the deferred mode the propagation runs at Flush,
+    when the keys it reads have really been written.
     The class implements IdOpfWorkTarget, so a deferred session can queue
     the child writes through it: the queue stores its executor method
     pointers, DropEntriesOf drops the entries it queued when it dies, and
@@ -312,8 +332,15 @@ type
     (OnUpdating/OnUpdated) fire for the main entity only. }
   generic TdRelatedWriteTarget<T1, T2> = class(TdObject, IdOpfWorkTarget)
   private
-    FRelation: TdRelationInfo;   // the declaration served, not owned
-    FOwner: TObject;             // the owner entity of the call, not owned
+    // one pair per SaveChild call that queued this target (the first
+    // call created it): a child several calls share - two orders over
+    // one BelongsTo target - gets every owner its key. The relation of
+    // the first pair is also the one whose target table the statements
+    // write
+    FPropagations: TdKeyPropagationList;
+    // the child entity the queued statements write (the reuse lookup
+    // of SaveChild)
+    FChild: TObject;
     FConnection: T1;
     FUseUtf8: Boolean;
     // the OPF's FieldQuote, handed to the class-driven statement builder:
@@ -329,8 +356,9 @@ type
     FWriteApplied: Boolean;
     FWritten: string;
     FStatementEpoch: Integer;
-    // The target table: the declaration's own name, the class-to-table
-    // registry otherwise - the same resolution the relation loads use
+    // The target table: the first pair's declaration's own name, the
+    // class-to-table registry otherwise - the same resolution the
+    // relation loads use
     function TargetTable: string;
     // The class metadata of AEntity's class; a plain class is refused -
     // a related entity is written over its metadata keys
@@ -338,15 +366,26 @@ type
     // The framed identity key of AEntity by its metadata primary keys,
     // '' when a key property is missing on the class or carries no value
     function IdentityKeyOf(AEntity: TObject): string;
-    // The foreign-key propagation of one written child: a to-one target
-    // hands its key to the owner's reference property, a to-many child
-    // takes the owner's key into its foreign-key property - both only
-    // into a still-unset property. The value crosses as text and lands
-    // typed: integer key properties take StrToInt64Def, string ones the
-    // text as it is
+    // Writes AValue into the published property APropName of AEntity,
+    // like the propagation hands a key over: integer properties take
+    // StrToInt64Def, string ones the text as it is
     procedure SetReference(AEntity: TObject; const APropName: string;
       const AValue: string);
-    procedure PropagateKeys(AEntity: TObject);
+    // Registers one more owner the written child propagates its keys
+    // for (the second SaveChild call over the same child instance)
+    procedure AddPropagation(ARelation: TdRelationInfo; AOwner: TObject);
+    // The foreign-key propagations of one written child, one per queued
+    // call: a to-many pair takes the OWNER's key into the child's
+    // foreign-key property - before the statement builds its parameters,
+    // the values it writes are the ones the propagation set; a to-one
+    // pair hands the child's (generated) key to the owner's reference
+    // property after the statement. Both only into a still-unset ('' or
+    // '0') property, so a reference the caller assigned deliberately is
+    // never overwritten. The value crosses as text and lands typed:
+    // integer key properties take StrToInt64Def, string ones the text
+    // as it is
+    procedure PropagateChildForeignKeys(AEntity: TObject);
+    procedure PropagateOwnerReferences(AEntity: TObject);
     // The identity-map maintenance of one written child: an inserted row
     // is tracked as a stub twin under its new key (the first load refills
     // it, the map owns the twin), a deleted row's lookup entry is evicted
@@ -389,13 +428,18 @@ type
   public
     // AConnection is the OPF's connection, AUseUtf8 its query's codec
     // setting, AIdentityMap the OPF's identity map (nil outside a
-    // session), ARelation the declaration served, AOwner the owner entity
-    // of the call, AFieldQuote the OPF's FieldQuote for the statements -
-    // the relation and the entity live longer than the target and are
-    // not owned by it
+    // session), ARelation the declaration served (its pair is the first
+    // propagation, and its target table is the one the statements
+    // write), AOwner the owner entity of the call, AFieldQuote the
+    // OPF's FieldQuote for the statements, AChild the entity the queued
+    // statements write - the relations, the owners and the child live
+    // longer than the target and are not owned by it
     constructor Create(AConnection: T1; const AUseUtf8: Boolean;
       AIdentityMap: IdOpfIdentityMap; ARelation: TdRelationInfo;
-      AOwner: TObject; const AFieldQuote: string);
+      AOwner: TObject; const AFieldQuote: string; AChild: TObject);
+    destructor Destroy; override;
+    // the child the queued statements write (SaveChild's reuse lookup)
+    property ChildEntity: TObject read FChild;
     // The immediate write: runs the body directly, the exceptions fly
     // like they do out of Add/Modify; AInsert carries the key decision
     procedure WriteNow(AEntity: TObject; const AInsert: Boolean);
@@ -544,6 +588,12 @@ type
     // Takes ownership of a write target of the deferred mode (the targets
     // of an immediate call are local to it)
     procedure OwnRelatedTarget(ATarget: TObject);
+    // The deferred write target a previous SaveChild call queued for
+    // AChild, or nil: a child several calls share (two orders over one
+    // BelongsTo target) is served by the one target - the queue holds
+    // one entry per entity, so a second executor would have replaced
+    // the first call's and its owner's key propagation never ran
+    function RelatedTargetOf(AChild: TObject): TRelatedTarget;
     // Saves one related entity of ARelation: the insert-or-update decision
     // by the child's first metadata key ('' or '0' is a new row, the rule
     // of Save), immediate through a fresh target, deferred through an
@@ -1355,22 +1405,41 @@ end;
 
 constructor TdRelatedWriteTarget.Create(AConnection: T1;
   const AUseUtf8: Boolean; AIdentityMap: IdOpfIdentityMap;
-  ARelation: TdRelationInfo; AOwner: TObject; const AFieldQuote: string);
+  ARelation: TdRelationInfo; AOwner: TObject; const AFieldQuote: string;
+  AChild: TObject);
 begin
   inherited Create;
   FConnection := AConnection;
   FUseUtf8 := AUseUtf8;
   FFieldQuote := AFieldQuote;
   FIdentityMap := AIdentityMap;
-  FRelation := ARelation;
-  FOwner := AOwner;
+  FChild := AChild;
+  FPropagations := TdKeyPropagationList.Create(True);
+  AddPropagation(ARelation, AOwner);
+end;
+
+destructor TdRelatedWriteTarget.Destroy;
+begin
+  FPropagations.Free;
+  inherited Destroy;
+end;
+
+procedure TdRelatedWriteTarget.AddPropagation(ARelation: TdRelationInfo;
+  AOwner: TObject);
+var
+  Pair: TdKeyPropagation;
+begin
+  Pair := TdKeyPropagation.Create;
+  Pair.Relation := ARelation;
+  Pair.Owner := AOwner;
+  FPropagations.Add(Pair);
 end;
 
 function TdRelatedWriteTarget.TargetTable: string;
 begin
-  Result := FRelation.TargetTableName;
+  Result := FPropagations[0].Relation.TargetTableName;
   if Result.IsEmpty then
-    Result := GetTableNameForClass(FRelation.TargetClass);
+    Result := GetTableNameForClass(FPropagations[0].Relation.TargetClass);
 end;
 
 function TdRelatedWriteTarget.MetadataOf(AEntity: TObject): TdClassMetadata;
@@ -1414,9 +1483,11 @@ begin
   end;
 end;
 
-procedure TdRelatedWriteTarget.PropagateKeys(AEntity: TObject);
+procedure TdRelatedWriteTarget.PropagateChildForeignKeys(AEntity: TObject);
 var
-  ChildValue, OwnerValue: string;
+  I: Integer;
+  Pair: TdKeyPropagation;
+  OwnerValue: string;
 
   // '' and '0' both mean "no value yet", the rule of the key decisions
   function Unset(const AValue: string): Boolean;
@@ -1425,29 +1496,48 @@ var
   end;
 
 begin
-  case FRelation.RelationType of
-    rtManyToOne:
-      begin
-        // the saved target hands its key to the owner's reference
-        // property (BelongsTo sides: AForeignKey names the target's key
-        // column, ALocalKey the owner's reference property)
-        ChildValue := GetKeyPropValue(AEntity, FRelation.ForeignKey);
-        if Unset(ChildValue) then
-          Exit;
-        if Unset(GetKeyPropValue(FOwner, FRelation.LocalKey)) then
-          SetReference(FOwner, FRelation.LocalKey, ChildValue);
-      end;
-    rtOneToMany, rtOneToOne:
-      begin
-        // the owner's key travels into the child's foreign-key property
-        // (HasMany/HasOne sides: AForeignKey names the child's column
-        // holding the owner key, ALocalKey the owner's key property)
-        OwnerValue := GetKeyPropValue(FOwner, FRelation.LocalKey);
-        if Unset(OwnerValue) then
-          Exit;
-        if Unset(GetKeyPropValue(AEntity, FRelation.ForeignKey)) then
-          SetReference(AEntity, FRelation.ForeignKey, OwnerValue);
-      end;
+  // the owner's key travels into the child's foreign-key property
+  // (HasMany/HasOne pairs: the relation's ForeignKey names the child's
+  // column holding the owner key, LocalKey the owner's key property)
+  for I := 0 to Pred(FPropagations.Count) do
+  begin
+    Pair := FPropagations[I];
+    if not (Pair.Relation.RelationType in [rtOneToMany, rtOneToOne]) then
+      Continue;
+    OwnerValue := GetKeyPropValue(Pair.Owner, Pair.Relation.LocalKey);
+    if Unset(OwnerValue) then
+      Continue;
+    if Unset(GetKeyPropValue(AEntity, Pair.Relation.ForeignKey)) then
+      SetReference(AEntity, Pair.Relation.ForeignKey, OwnerValue);
+  end;
+end;
+
+procedure TdRelatedWriteTarget.PropagateOwnerReferences(AEntity: TObject);
+var
+  I: Integer;
+  Pair: TdKeyPropagation;
+  ChildValue: string;
+
+  // '' and '0' both mean "no value yet", the rule of the key decisions
+  function Unset(const AValue: string): Boolean;
+  begin
+    Result := (AValue = '') or (AValue = '0');
+  end;
+
+begin
+  // the saved target hands its key to every owner's reference property
+  // (BelongsTo pairs: the relation's ForeignKey names the target's key
+  // column, LocalKey the owner's reference property)
+  for I := 0 to Pred(FPropagations.Count) do
+  begin
+    Pair := FPropagations[I];
+    if Pair.Relation.RelationType <> rtManyToOne then
+      Continue;
+    ChildValue := GetKeyPropValue(AEntity, Pair.Relation.ForeignKey);
+    if Unset(ChildValue) then
+      Continue;
+    if Unset(GetKeyPropValue(Pair.Owner, Pair.Relation.LocalKey)) then
+      SetReference(Pair.Owner, Pair.Relation.LocalKey, ChildValue);
   end;
 end;
 
@@ -1499,8 +1589,7 @@ begin
   // the owner's key lands in the child's unset foreign-key property
   // BEFORE the statement is built - the parameters read the values as
   // they are
-  if FRelation.RelationType in [rtOneToMany, rtOneToOne] then
-    PropagateKeys(AEntity);
+  PropagateChildForeignKeys(AEntity);
   Q := T2.Create(FConnection);
   try
     Q.SQL.Text := TdRelationWriteBuilder.InsertSql(AEntity.ClassType,
@@ -1522,12 +1611,11 @@ begin
   finally
     Q.Free;
   end;
-  // the saved target's key lands in the owner's unset reference property
-  // AFTER the statement - the generated key is in by now (and before the
-  // owner write in both modes: immediate, the call order; deferred, the
-  // enqueue order of the insert phase)
-  if FRelation.RelationType = rtManyToOne then
-    PropagateKeys(AEntity);
+  // the saved target's key lands in every owner's unset reference
+  // property AFTER the statement - the generated key is in by now (and
+  // before the owner write in both modes: immediate, the call order;
+  // deferred, the enqueue order of the insert phase)
+  PropagateOwnerReferences(AEntity);
   TrackWrittenChild(AEntity);
 end;
 
@@ -1541,8 +1629,7 @@ begin
   // the unset foreign keys fill the same way an insert fills them: the
   // values the statement writes are the ones the propagation set, and a
   // reference the caller assigned deliberately is never overwritten
-  if FRelation.RelationType in [rtOneToMany, rtOneToOne] then
-    PropagateKeys(AEntity);
+  PropagateChildForeignKeys(AEntity);
   Q := T2.Create(FConnection);
   try
     Q.SQL.Text := TdRelationWriteBuilder.UpdateSql(AEntity.ClassType,
@@ -1555,8 +1642,7 @@ begin
   finally
     Q.Free;
   end;
-  if FRelation.RelationType = rtManyToOne then
-    PropagateKeys(AEntity);
+  PropagateOwnerReferences(AEntity);
 end;
 
 procedure TdRelatedWriteTarget.DoDelete(AEntity: TObject;
@@ -3227,7 +3313,8 @@ begin
   // generated key read back (at Flush in the deferred mode), so the
   // owner's reference property can take it into the owner write that
   // follows. The propagation into the still-unset reference property is
-  // the write target's job (TdRelatedWriteTarget.PropagateKeys). HasOne
+  // the write target's job (TdRelatedWriteTarget.PropagateOwnerReferences).
+  // HasOne
   // targets hold the OWNER's key in their own foreign-key property, so
   // they wait for the owner write below - they save with the to-many
   // children, whose shape they share
@@ -3328,6 +3415,19 @@ begin
   FRelatedTargets.Add(ATarget);
 end;
 
+function TdGRelationalOpf.RelatedTargetOf(AChild: TObject): TRelatedTarget;
+var
+  I: Integer;
+begin
+  Result := nil;
+  if FRelatedTargets = nil then
+    Exit;
+  for I := 0 to Pred(FRelatedTargets.Count) do
+    if (FRelatedTargets[I] is TRelatedTarget) and
+      (TRelatedTarget(FRelatedTargets[I]).ChildEntity = AChild) then
+      Exit(TRelatedTarget(FRelatedTargets[I]));
+end;
+
 procedure TdGRelationalOpf.SaveChild(ARelation: TdRelationInfo;
   AChild: TObject; AOwner: T3);
 var
@@ -3346,12 +3446,23 @@ begin
     Key := GetKeyPropValue(AChild, Pks[0])
   else
     Key := '';
-  Target := TRelatedTarget.Create(Connection, Query.UseUtf8, IdentityMap,
-    ARelation, AOwner, FieldQuote);
   if Deferred then
   begin
-    // the target must outlive the call - its executors run at Flush
-    OwnRelatedTarget(Target);
+    // the target must outlive the call - its executors run at Flush. A
+    // child several calls share (two orders over one BelongsTo target)
+    // is served by the target the first call created: the queue holds
+    // one entry per entity, so a second executor would have replaced
+    // the first call's - the first order's key propagation never ran
+    // and its row was written with no reference
+    Target := RelatedTargetOf(AChild);
+    if Target = nil then
+    begin
+      Target := TRelatedTarget.Create(Connection, Query.UseUtf8,
+        IdentityMap, ARelation, AOwner, FieldQuote, AChild);
+      OwnRelatedTarget(Target);
+    end
+    else
+      Target.AddPropagation(ARelation, AOwner);
     if (Key = '') or (Key = '0') then
       WorkQueue.EnqueueInsert(AChild, AChild.ClassType, True,
         Target.InsertExecutor, Target)
@@ -3362,20 +3473,25 @@ begin
       // owner's reference or the child's foreign key never lands
       WorkQueue.EnqueueUpdate(AChild, AChild.ClassType, True,
         Target.UpdateExecutor, Target, True);
-    // the phases run the entries in the queue's order, and the keys
-    // need a specific one: a BelongsTo target's statement must run
-    // before its owner's (the owner's statement writes the reference it
-    // propagates), a to-many child's after the owner's (it propagates
-    // the owner's key). Whoever was queued first, the pair is ordered
-    // here; an entry that is not queued at all (the owner write still
-    // ahead of this call, say) leaves the enqueue order as it is
+    // the keys need a specific order, and the pair becomes a dependency
+    // the Flush honors before it runs: a BelongsTo target's statement
+    // must run before its owner's (the owner's statement writes the
+    // reference it propagates), a to-many child's after the owner's (it
+    // propagates the owner's key). An edge, not a move: ordering one
+    // pair cannot break the order an earlier pair established. An entry
+    // that is not queued at all (the owner write still ahead of this
+    // call, say) registers nothing - the entry the call creates later
+    // lands behind the entry this call created, which is the order the
+    // pair needs
     if ARelation.RelationType = rtManyToOne then
-      WorkQueue.MoveEntryBefore(AChild, AOwner)
+      WorkQueue.OrderBefore(AChild, AOwner)
     else
-      WorkQueue.MoveEntryBefore(AOwner, AChild);
+      WorkQueue.OrderBefore(AOwner, AChild);
   end
   else
   begin
+    Target := TRelatedTarget.Create(Connection, Query.UseUtf8,
+      IdentityMap, ARelation, AOwner, FieldQuote, AChild);
     try
       Target.WriteNow(AChild, (Key = '') or (Key = '0'));
     finally
@@ -3426,7 +3542,7 @@ var
   Target: TRelatedTarget;
 begin
   Target := TRelatedTarget.Create(Connection, Query.UseUtf8, IdentityMap,
-    ARelation, AOwner, FieldQuote);
+    ARelation, AOwner, FieldQuote, AChild);
   if (WorkQueue <> nil) and WorkQueue.GetDeferred then
   begin
     // the target must outlive the call - its executor runs at Flush, in
@@ -3522,21 +3638,26 @@ begin
               // RelatedRowInstance resolves the row to the identity map's
               // instance when a session tracks it, like every load
               Child := RelatedRowInstance(RelInfo.TargetClass, Q.Fields, nil, '');
-              ChildKey := VisitedKeyOf(Child);
-              if (ChildKey = '') or (not AVisited.Find(ChildKey, Idx)) then
-              begin
-                if ChildKey <> '' then
-                  AVisited.Add(ChildKey);
-                // depth first: the rows this child holds go before it
-                CascadeInto(Child, AVisited);
-                DeleteChild(RelInfo, Child, AEntity);
+              try
+                ChildKey := VisitedKeyOf(Child);
+                if (ChildKey = '') or (not AVisited.Find(ChildKey, Idx)) then
+                begin
+                  if ChildKey <> '' then
+                    AVisited.Add(ChildKey);
+                  // depth first: the rows this child holds go before it
+                  CascadeInto(Child, AVisited);
+                  DeleteChild(RelInfo, Child, AEntity);
+                end;
+              finally
+                // the walk's own instance dies with its delete stated (or
+                // queued - a deferred walk always runs under a session,
+                // whose map owns the instances); a row met over two paths
+                // was skipped above and dies just the same. The finally
+                // keeps that true when the walk or the delete raises - a
+                // failed row used to leak its instance out of the walk
+                if OwnRows then
+                  Child.Free;
               end;
-              // the walk's own instance dies with its delete stated (or
-              // queued - a deferred walk always runs under a session,
-              // whose map owns the instances); a row met over two paths
-              // was skipped above and dies just the same
-              if OwnRows then
-                Child.Free;
               Q.Next;
             end;
           finally

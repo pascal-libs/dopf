@@ -508,7 +508,11 @@ type
     (TdGRelationalOpf.SaveWithRelations, DeleteWithCascade) meet their
     targets as plain TClass references at run time, where no generic can
     be specialized any more. This builder drives the same conventions off
-    the class' published properties instead: lowercase column names,
+    the class' published properties instead: the properties that carry a
+    column value (the scalar kinds and a nullable wrapper - an object
+    property, a relation value or a plain object field, has no column of
+    its own, the same kinds the snapshot and dSetParams skip), lowercase
+    column names,
     one :named parameter per column, primary keys left out of the INSERT
     (and of the UPDATE's SET) while AIgnorePrimaryKeys holds - the
     database-generated key comes back through the query's GetLastInsertId
@@ -1387,10 +1391,25 @@ end;
 
 { TdRelationWriteBuilder }
 
-// The published properties of AClass walked once, handing each name to
-// AVisit: the column list of every statement of this builder is the
-// property list dSetParams fills the parameters from, so the two can
-// never drift apart
+// A published property joins the column list when its kind carries a
+// column value: the scalars dSetParams fills parameters from, and a
+// nullable wrapper (its Value goes into the column). Every other kind -
+// a relation value, a plain object field, an interface - has no column
+// of its own: the snapshot and the parameter fill skip it, so the
+// statement does too (a column with no value would hold NULLs or fail
+// the statement outright)
+function RelationPropIsColumn(APropInfo: PPropInfo): Boolean;
+begin
+  case APropInfo^.PropType^.Kind of
+    tkAString, tkChar, tkInteger, tkInt64, tkQWord, tkBool, tkFloat,
+    tkEnumeration, tkSet:
+      Result := True;
+    tkClass:
+      Result := IsNullableProp(APropInfo);
+  else
+    Result := False;
+  end;
+end;
 
 class function TdRelationWriteBuilder.InsertSql(AClass: TClass;
   const ATable: string; const APrimaryKeys: TStrings;
@@ -1411,6 +1430,10 @@ begin
     for I := 0 to Pred(Count) do
     begin
       if AIgnorePrimaryKeys and (APrimaryKeys.IndexOf(Props^[I]^.Name) > -1) then
+        Continue;
+      // a published property without a column value (an object property -
+      // a relation value, a plain object field) takes no column
+      if not RelationPropIsColumn(Props^[I]) then
         Continue;
       FS := FS + AFieldQuote + Props^[I]^.Name + AFieldQuote + ', ';
       PS := PS + ':' + Props^[I]^.Name + ', ';
@@ -1459,6 +1482,11 @@ begin
         if AIgnorePrimaryKeys then
           Continue;
       end;
+      // a published property without a column value (an object property -
+      // a relation value, a plain object field) has no SET entry, exactly
+      // like it has no INSERT column
+      if not RelationPropIsColumn(Props^[I]) then
+        Continue;
       FS := FS + AFieldQuote + N + AFieldQuote + ' = :' + N + ', ';
     end;
   finally

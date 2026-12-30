@@ -10,6 +10,43 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- The relation-write ordering becomes dependencies instead of queue moves, the
+  shared BelongsTo target serves every owner, and the executed deletes come back
+  from a rollback in the order they ran (the PR #27 review, round 2). The pairs
+  the related-write saves need (a BelongsTo target's statement before its owner's,
+  a to-many child's after it) are registered through the new
+  IdOpfWorkQueue.OrderBefore and the Flush sorts the queue by them before it runs
+  - stable, the list order winning the ties - where the old physical moves let
+  one pair's ordering break an earlier pair's: an owner moved ahead of its
+  to-many child jumped over the BelongsTo target standing before it, its dirty
+  check ran before the target had propagated the key into it, found no change
+  and skipped the update - the reference never landed. RunPhase skips the
+  entries of the next Flush instead of stopping at the first one: a delete an
+  event requests carries its entry to the end of the queue, behind a fresh
+  entry, and the walk used to drop the older statement from this very Flush
+  silently - an Apply would have committed without it. RollbackExecuted
+  requeues the executed deletes in their statement order (children and link
+  clears before the owner) instead of the creation sequence the entries kept
+  through the moves - the owner used to stand ahead of its children again after
+  a rollback, and the re-run broke on the enforced foreign keys. A child
+  several SaveChild calls share (two orders over one BelongsTo target) is served
+  by the write target the first call created, each call adding its owner to the
+  propagations - the queue holds one entry per entity, so the second call's
+  executor used to replace the first call's and the first order's row was
+  written with no reference. Two carried-over fixes: TdRelationWriteBuilder
+  leaves the published properties that carry no column value out of the
+  statements (an object property - a relation value or a plain object field -
+  used to become a column, failing the write of an entity publishing one; the
+  same kinds the snapshot and dSetParams skip), and CascadeInto frees the row
+  instance it resolved in a finally, so a failed walk or delete no longer leaks
+  it. Five tests pin the fixes: the cascade rolled back and re-flushed with
+  foreign keys enforced, two orders sharing one BelongsTo target, the tracked
+  child of a save whose owner has a BelongsTo target, the mid-flush event
+  tracking a new entity and deleting an old one, and the object-property golden;
+  each fix was verified by reverting it and watching its test fail. The README
+  (both languages) describes the dependency order, the shared target and the
+  rollback replay instead of the queue moves.
+
 - The deferred relation writes keep their key and delete order in every queue
   shape. EnqueueDelete moves the entry to the end of the queue when a delete is
   requested: the delete order is the request order, not the order the entities

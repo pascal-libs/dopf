@@ -484,14 +484,16 @@ type
     procedure EnqueueUpdate(AEntity: TObject; AClass: TClass;
       AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject;
       AForceWrite: Boolean);
-    // Moves the pending entry of AEntity (when it has one) before the
-    // pending entry of ABefore (when that one sits after it in the
-    // queue): the phases run the entries in the queue's order, and a
-    // statement whose key propagation feeds another entity's statement
-    // must run ahead of it no matter which of the two was queued first.
-    // A nil entry on either side (nothing queued, or already executed)
-    // leaves everything as it stands
-    procedure MoveEntryBefore(AEntity, ABefore: TObject);
+    // Orders the pending entry of AFirst before the pending entry of
+    // AThen at the next Flush: the pair becomes a dependency the flush
+    // honors in its running order, whatever shape the queue's list
+    // holds - a statement whose key propagation feeds another entity's
+    // statement must run ahead of it, and ordering one pair cannot
+    // break the order an earlier pair established. An entry missing on
+    // either side (nothing queued, or already executed) registers
+    // nothing: the entry the save creates later joins the queue behind
+    // the entries this call made, which is the order the pair needs
+    procedure OrderBefore(AFirst, AThen: TObject);
     // Queues a DELETE of AEntity (executed at Flush, never dirty-checked)
     procedure EnqueueDelete(AEntity: TObject; AClass: TClass;
       AIgnoreProps: Boolean; AExec: TdWorkExec; AOwner: TObject);

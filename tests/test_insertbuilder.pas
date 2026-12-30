@@ -33,6 +33,19 @@ type
     property Name: string read FName write FName;
   end;
 
+  { TWithObject - publishes an object property besides the scalars: the
+    property has no column of its own, the statement must leave it out }
+  TWithObject = class(TObject)
+  private
+    FId: Int64;
+    FName: string;
+    FRef: TObject;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+    property Ref: TObject read FRef write FRef;
+  end;
+
   { TTestInsertBuilder }
   TTestInsertBuilder = class(TTestCase)
   published
@@ -54,6 +67,7 @@ type
     procedure TestUpdateSql;
     procedure TestDeleteSql;
     procedure TestUnpublishedKeyRefused;
+    procedure TestObjectPropertyStaysOut;
   end;
 
 implementation
@@ -300,6 +314,28 @@ begin
       on E: EdSqlBuilder do
         AssertEquals('Condition list must not be empty.', E.Message);
     end;
+  finally
+    Pks.Free;
+  end;
+end;
+
+procedure TTestRelationWriteBuilder.TestObjectPropertyStaysOut;
+var
+  Pks: TStringList;
+begin
+  // a published object property has no column of its own: the snapshot
+  // and the parameter fill skip it, and the statement used to carry a
+  // column for it anyway - an entity publishing one failed its relation
+  // write on the unknown column (the key keeps its WHERE entry all the
+  // same)
+  Pks := PersonPks;
+  try
+    AssertEquals('INSERT INTO person (id, name) VALUES (:id, :name)',
+      TdRelationWriteBuilder.InsertSql(TWithObject, 'person', Pks, False));
+    AssertEquals('UPDATE person SET name = :name WHERE id = :id',
+      TdRelationWriteBuilder.UpdateSql(TWithObject, 'person', Pks, True));
+    AssertEquals('DELETE FROM person WHERE id = :id',
+      TdRelationWriteBuilder.DeleteSql(TWithObject, 'person', Pks));
   finally
     Pks.Free;
   end;

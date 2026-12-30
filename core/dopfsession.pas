@@ -100,6 +100,10 @@ type
     function TrackedCount(AClass: TClass): Integer;
   end;
 
+  { TdUnitOfWork - declared below; the entries carry it as their queue
+    back-pointer (the dependency purge their destructor runs) }
+  TdUnitOfWork = class;
+
   { TdWorkKind - what a queued unit of work carries: the persistent
     dirty-check membership (wkTrack, written at Flush when the values
     differ from the snapshot) and the one-shot operations (wkInsert /
@@ -167,6 +171,16 @@ type
     // inside the ascending walk would shift the indexes above the walk
     // bound)
     Done: Boolean;
+    // The entries whose statements must run before this entry's (the
+    // related-write pairs, see IdOpfWorkQueue.OrderBefore): the Flush
+    // sorts the queue by them before it runs, the list order deciding
+    // the ties. References only - a dying entry is purged out of every
+    // list (TdUnitOfWork.PurgeDependencies), a partner that is no
+    // longer queued is skipped at the sort
+    WaitsFor: specialize TFPGList<TdWorkEntry>;
+    // The queue this entry sits in (nil once the queue dies): the
+    // destructor uses it to purge itself out of the others' WaitsFor
+    Queue: TdUnitOfWork;
     // Reads the executor's recorded failure, if any, taking it; False
     // when the entry has no reporting target or the last statement ran
     // clean. AApplied tells whether the statement had already run when
@@ -187,6 +201,12 @@ type
     // consumed it
     function Registration: TdWorkState;
     procedure Restore(const ARegistration: TdWorkState);
+    // Registers AEntry as one this entry waits for: no duplicates, the
+    // list created lazily (most entries carry no dependency at all)
+    procedure AddDependency(AEntry: TdWorkEntry);
+    // The entries the others wait for leave those lists behind: a
+    // stale reference would order a later Flush by a dead entry
+    destructor Destroy; override;
   end;
 
   { TdWorkOp - one statement a Flush ran while the transaction it wrote
@@ -252,6 +272,10 @@ type
     // (RetireEnded). The list owns the records, and through them the
     // entries they parked
     FOps: specialize TFPGObjectList<TdWorkOp>;
+    // True while the destructor frees the entry and journal lists: the
+    // entries' destructors purge their dependencies from the others,
+    // and the others are all going anyway - the purge is off
+    FPurging: Boolean;
     // The entry of AEntity or nil; with ACreate the (tracked, empty
     // snapshot) entry is added when no operation is queued for it yet
     function EntryOf(AEntity: TObject; AClass: TClass;
@@ -285,10 +309,21 @@ type
     // captured and left in FFailureClass for the walk to see
     procedure RunStatement(AEntry: TdWorkEntry; AKind: TdWorkKind;
       AFlag: Boolean; const ADeferRemoval: Boolean);
+    // The flush order over the list order: every queued dependency
+    // (the related-write pairs) is honored, everything else keeps its
+    // place - stable, the smallest list position wins the ties. A
+    // partner that is no longer queued does not block; a cycle of
+    // dependencies breaks at the entry the list order favors (the
+    // database has the last word on the keys)
+    procedure SortByDependencies;
+    // Removes the dead AEntry out of every WaitsFor list: the live
+    // entries' and the ones the journal's records hold
+    procedure PurgeDependencies(AEntry: TdWorkEntry);
     // One phase of the Flush over the entries created up to ASeq
-    // (TdWorkEntry.Seq), in enqueue order: what the write events create
-    // meanwhile goes to the next Flush. Stops with FFailureClass set
-    // when a statement fails
+    // (TdWorkEntry.Seq), in the order Flush sorted the queue into: what
+    // the write events create meanwhile goes to the next Flush,
+    // wherever in the list it sits. Stops with FFailureClass set when
+    // a statement fails
     procedure RunPhase(ASeq: Integer; APhase: TdFlushPhase);
     function GetExecuting: Boolean;
   public
@@ -305,12 +340,14 @@ type
       AForceWrite: Boolean);
     procedure EnqueueDelete(AEntity: TObject; AClass: TClass;
       AIgnoreProps: Boolean; AExec: TdWorkExec; AOwner: TObject);
-    // Moves the pending entry of AEntity before the pending entry of
-    // ABefore (see IdOpfWorkQueue.MoveEntryBefore): the related-write
-    // saves re-order their entries, so a BelongsTo target's key stands
-    // before the owner's statement and a to-many child's statement runs
-    // after the owner's, no matter which of the two was queued first
-    procedure MoveEntryBefore(AEntity, ABefore: TObject);
+    // Orders the pending entry of AFirst before the pending entry of
+    // AThen at the next Flush (see IdOpfWorkQueue.OrderBefore): the
+    // related-write saves register their pairs as dependencies - a
+    // BelongsTo target's key stands before the owner's statement and a
+    // to-many child's statement runs after the owner's, whatever shape
+    // the queue's list holds, and ordering one pair cannot break the
+    // order an earlier pair established
+    procedure OrderBefore(AFirst, AThen: TObject);
     // Drops every entry enqueued by AOwner (called by a session OPF's
     // destructor: its entries call its methods and must not outlive it)
     procedure DropEntriesOf(AOwner: TObject);
@@ -321,10 +358,16 @@ type
     // Executes the queue in phases: the queued inserts, then the
     // dirty-checked entities (only those whose current values differ
     // from their registration snapshot), then the deletes. Each phase
-    // runs the entries created before the Flush started in ENQUEUE
-    // order, so foreign-key dependencies between queued writes hold (a
-    // parent queued before its child inserts first). Entries the write
-    // events create go to the next Flush; what an event changes on an
+    // runs the entries created before the Flush started, in the order
+    // the queue was sorted into (SortByDependencies - the dependencies
+    // the related-write saves registered first, the list order between
+    // them), so foreign-key dependencies between queued writes hold (a
+    // BelongsTo target's statement runs before its owner's, a parent
+    // queued before its child inserts first). Entries the write events
+    // create go to the next Flush - wherever in the list the walk meets
+    // them (a delete an event requests carries its entry to the end of
+    // the queue, behind entries of the next Flush, and still runs in
+    // this very Flush); what an event changes on an
     // EXISTING entry takes effect in the phases still to come (a delete
     // queued from the OnUpdated of an insert runs in this very Flush).
     // A failure aborts the Flush: what did not run yet stays queued,
@@ -358,7 +401,10 @@ type
     // the pending operation it was (measured against the values it had),
     // unless a Delete was registered after its statement: that one
     // stands, a rolled-back insert leaves it nothing to delete. An
-    // executed delete is queued again, unless the entity was registered
+    // executed delete is queued again, in the order its statement ran
+    // among the rolled-back ones (the cascade's children before their
+    // owner - the stale shape the list held when they ran does not
+    // order the re-run), unless the entity was registered
     // again meanwhile - that later registration stands. The records of
     // AFromEpoch on come back; the rest goes with them - a transaction
     // that ended before is not restorable
@@ -778,6 +824,9 @@ end;
 
 destructor TdUnitOfWork.Destroy;
 begin
+  // the entries' destructors purge their dependencies from the others:
+  // off while the lists go down - every entry is going anyway
+  FPurging := True;
   FEntries.Free; // owns the entries; the entities stay with the map
   FOps.Free;     // owns the records, and the entries they parked
   inherited Destroy;
@@ -801,6 +850,9 @@ begin
   // saw at its start, however the indexes move below
   Inc(FSeq);
   Result.Seq := FSeq;
+  // the destructor purges the entry out of the others' dependencies:
+  // the entries know their queue for that
+  Result.Queue := Self;
   // the values snapshot lands here with the dirty check (Flush), a
   // delete entry keeps none
   Result.Snapshot := '';
@@ -864,6 +916,28 @@ begin
   IgnoreProps := ARegistration.IgnoreProps;
   ForceWrite := ARegistration.ForceWrite;
   Snapshot := ARegistration.Snapshot;
+end;
+
+procedure TdWorkEntry.AddDependency(AEntry: TdWorkEntry);
+begin
+  if AEntry = nil then
+    Exit;
+  if WaitsFor = nil then
+    WaitsFor := specialize TFPGList<TdWorkEntry>.Create;
+  if WaitsFor.IndexOf(AEntry) < 0 then
+    WaitsFor.Add(AEntry);
+end;
+
+destructor TdWorkEntry.Destroy;
+begin
+  // the entries the others wait for leave those lists behind: a stale
+  // reference would order a later Flush by a dead entry. The live
+  // entries and the ones the journal's records hold are both tidied
+  // (a parked delete's membership-time dependencies go the same way)
+  if (Queue <> nil) and not Queue.FPurging then
+    Queue.PurgeDependencies(Self);
+  WaitsFor.Free;
+  inherited Destroy;
 end;
 
 { TdWorkOp }
@@ -1038,9 +1112,20 @@ begin
   // produces no UPDATE, a refill from an identical row never looks like
   // a change. Deletes last: an insert deleted by its own event is one
   I := 0;
-  while (I < FEntries.Count) and (FEntries[I].Seq <= ASeq) do
+  while I < FEntries.Count do
   begin
     E := FEntries[I];
+    // the entries created after this Flush started go to the next one.
+    // Skipped, not stopped: the moves of the write events can put an
+    // older entry behind a newer one (a delete an event requests
+    // carries its entry to the end of the queue), and stopping at the
+    // newer one would silently drop the older statement from this very
+    // Flush - Apply would commit without it
+    if E.Seq > ASeq then
+    begin
+      Inc(I);
+      Continue;
+    end;
     case APhase of
       fpInsert:
         if E.Kind = wkInsert then
@@ -1224,32 +1309,139 @@ begin
   end;
 end;
 
-procedure TdUnitOfWork.MoveEntryBefore(AEntity, ABefore: TObject);
+procedure TdUnitOfWork.OrderBefore(AFirst, AThen: TObject);
 var
-  E, B: TdWorkEntry;
-  At, Before: Integer;
+  E, T: TdWorkEntry;
 begin
-  if (AEntity = nil) or (ABefore = nil) then
+  if (AFirst = nil) or (AThen = nil) then
     Exit;
-  E := EntryOf(AEntity, AEntity.ClassType, False);
-  // nothing queued (yet), or the entry is the statement running now -
-  // the walk sits on its index, the order stands
-  if (E = nil) or (E = FExecuting) then
+  E := EntryOf(AFirst, AFirst.ClassType, False);
+  T := EntryOf(AThen, AThen.ClassType, False);
+  // an entry that is not queued (yet) registers nothing: the save that
+  // creates the missing entry enqueues it behind the entries this call
+  // made, which is the order the pair needs (the owner write still
+  // ahead of the SaveChild call is that shape). The same entry on both
+  // sides needs no order. The entry of the statement running right now
+  // takes the registration all the same - the sort runs at the next
+  // Flush, when nothing is executing
+  if (E = nil) or (T = nil) or (E = T) then
     Exit;
-  B := EntryOf(ABefore, ABefore.ClassType, False);
-  if (B = nil) or (B = E) then
+  T.AddDependency(E);
+end;
+
+procedure TdUnitOfWork.SortByDependencies;
+var
+  Rest: array of TdWorkEntry;
+  Ordered: array of TdWorkEntry;
+  I, J, K, Taken, Met, Count: Integer;
+  AnyDependency, Blocked: Boolean;
+  E, W: TdWorkEntry;
+begin
+  // the flush order over the list order: every queued dependency (the
+  // related-write pairs, see IdOpfWorkQueue.OrderBefore) is honored,
+  // everything else keeps its place. Stable - the smallest list
+  // position wins the ties - so the enqueue order and the delete order
+  // the EnqueueDelete moves encode stand wherever no dependency says
+  // otherwise
+  Count := FEntries.Count;
+  if Count < 2 then
     Exit;
-  At := FEntries.IndexOf(E);
-  Before := FEntries.IndexOf(B);
-  // already ahead, or one of the two is parked out of the list (an
-  // executed delete held by its journal record): the relative order the
-  // phases need stands
-  if (At < 0) or (Before < 0) or (At <= Before) then
+  AnyDependency := False;
+  for I := 0 to Pred(Count) do
+    if (FEntries[I].WaitsFor <> nil) and (FEntries[I].WaitsFor.Count > 0) then
+      AnyDependency := True;
+  if not AnyDependency then
     Exit;
+  SetLength(Rest, Count);
+  SetLength(Ordered, Count);
+  for I := 0 to Pred(Count) do
+    Rest[I] := FEntries[I];
+  K := 0;
+  while K < Count do
+  begin
+    // the first remaining entry whose dependencies are met: already
+    // ordered, or no longer queued (dead, or parked out of the list -
+    // an executed delete held by its journal record; the constraint it
+    // carried is satisfied or moot)
+    Taken := -1;
+    for I := 0 to Pred(Count) do
+    begin
+      E := Rest[I];
+      if E = nil then
+        Continue;
+      Blocked := False;
+      if E.WaitsFor <> nil then
+        for J := 0 to Pred(E.WaitsFor.Count) do
+        begin
+          W := E.WaitsFor[J];
+          // a partner the queue no longer holds (dead, or parked out of
+          // the list - an executed delete held by its journal record)
+          // does not block: its constraint is satisfied or moot
+          if FEntries.IndexOf(W) < 0 then
+            Continue;
+          // a partner ordered already has its statement behind it: met.
+          // One still waiting blocks this entry
+          Met := 0;
+          while (Met < K) and (Ordered[Met] <> W) do
+            Inc(Met);
+          if Met = K then
+          begin
+            Blocked := True;
+            Break;
+          end;
+        end;
+      if not Blocked then
+      begin
+        Taken := I;
+        Break;
+      end;
+    end;
+    if Taken < 0 then
+      // nothing ready: a cycle of dependencies - the statements the
+      // pair's keys need cannot both precede each other. The list order
+      // breaks it: the first remaining entry goes next, whatever it
+      // still waits for, and the database has the last word on the keys
+      for I := 0 to Pred(Count) do
+        if Rest[I] <> nil then
+        begin
+          Taken := I;
+          Break;
+        end;
+    Ordered[K] := Rest[Taken];
+    Rest[Taken] := nil;
+    Inc(K);
+  end;
+  // the sorted order becomes the list's: the entries keep their
+  // objects, the list keeps the ownership (the same dance the moves of
+  // EnqueueDelete and Park do)
   FEntries.FreeObjects := False;
-  FEntries.Delete(At);
+  FEntries.Clear;
   FEntries.FreeObjects := True;
-  FEntries.Insert(Before, E);
+  for K := 0 to Pred(Count) do
+    FEntries.Add(Ordered[K]);
+end;
+
+procedure TdUnitOfWork.PurgeDependencies(AEntry: TdWorkEntry);
+var
+  I: Integer;
+  E: TdWorkEntry;
+begin
+  // AEntry died: every list that waits for it forgets it. The live
+  // entries first, then the ones the journal's records hold - a parked
+  // entry may still wait for the dead one (the membership of a
+  // later-restored delete carried the edges of its save)
+  for I := 0 to Pred(FEntries.Count) do
+  begin
+    E := FEntries[I];
+    if (E <> AEntry) and (E.WaitsFor <> nil) then
+      E.WaitsFor.Remove(AEntry);
+  end;
+  for I := 0 to Pred(FOps.Count) do
+  begin
+    E := FOps[I].Entry;
+    if (E <> nil) and (E <> AEntry) and (E.WaitsFor <> nil) then
+      E.WaitsFor.Remove(AEntry);
+  end;
 end;
 
 procedure TdUnitOfWork.DropEntriesOf(AOwner: TObject);
@@ -1310,7 +1502,7 @@ end;
 
 procedure TdUnitOfWork.RollbackExecuted(AFromEpoch: Integer);
 var
-  I, At: Integer;
+  I: Integer;
   Op: TdWorkOp;
   E: TdWorkEntry;
 begin
@@ -1329,30 +1521,37 @@ begin
     if Op.Epoch < AFromEpoch then
       Continue;
     E := Op.Entry;
-    if Op.Kind = wkDelete then
-    begin
-      // the entry left the queue at its statement: it comes back as the
-      // pending delete it was. An entry the entity has by now is a
-      // registration made after that statement - it stands, and the
-      // record frees the one it held on the way out
-      if EntryOf(E.Entity, E.EntityClass, False) = nil then
-      begin
-        Op.Parked := False;
-        E.Done := False;
-        // back where the enqueue order had it
-        At := 0;
-        while (At < FEntries.Count) and (FEntries[At].Seq < E.Seq) do
-          Inc(At);
-        FEntries.Insert(At, E);
-      end;
-    end
     // an insert or an update: the statement turned the operation into a
     // membership, the registration it started from is pending again. A
     // delete registered after that statement stands - a rolled-back
     // insert left it nothing to delete, and writing the entity again
-    // would undo what the caller asked for
-    else if E.Kind <> wkDelete then
+    // would undo what the caller asked for. The executed deletes come
+    // back below, in their statement order
+    if (Op.Kind <> wkDelete) and (E.Kind <> wkDelete) then
       E.Restore(Op.Prev);
+  end;
+  // the executed deletes are queued again, in the order their
+  // statements ran among the rolled-back ones: a cascade deleted the
+  // children before the owner, and the moves had left the list in
+  // whatever shape the queue held when they ran - restoring them by
+  // that stale shape (or by their creation sequence) used to put the
+  // owner ahead of its children again, and the re-run broke on the
+  // foreign keys. The order that ran is the order that reruns. An
+  // entry the entity has by now is a registration made after that
+  // statement - it stands, and the record frees the one it held on the
+  // way out
+  for I := 0 to Pred(FOps.Count) do
+  begin
+    Op := FOps[I];
+    if (Op.Epoch < AFromEpoch) or (Op.Kind <> wkDelete) then
+      Continue;
+    E := Op.Entry;
+    if EntryOf(E.Entity, E.EntityClass, False) = nil then
+    begin
+      Op.Parked := False;
+      E.Done := False;
+      FEntries.Add(E);
+    end;
   end;
   // the records go, each taking the entry it still holds - the skipped
   // ones included: their transaction is over
@@ -1382,6 +1581,10 @@ begin
   // the entries created up to here belong to this flush; ones the write
   // events create carry a higher sequence number and go to the next one
   Seq := FSeq;
+  // the dependencies the related-write saves registered reshape the
+  // list order where they must (a BelongsTo target before its owner,
+  // a to-many child after it); everything else keeps its place
+  SortByDependencies;
   // inserts first: the later phases see their rows, and each inserted
   // entity joins the dirty-check set with the values the statement
   // wrote (the generated primary key included)

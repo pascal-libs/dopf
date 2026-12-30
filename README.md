@@ -364,11 +364,17 @@ Loading:
   children through their write targets, the link sync as one entry of the delete
   phase — the diff recomputes itself at Flush, so it sees the keys the same flush's
   inserts have just read back (see *Deferred writes*). The queue keeps the entries
-  in the order the keys need — a BelongsTo target's statement runs before its
-  owner's, the children's after it, whatever was queued first — and a child whose
-  values did not change since its registration is written all the same: its
-  executor carries the foreign-key propagation, which the flush cannot see in the
-  values.
+  in the order the keys need: the save registers its pairs as dependencies the
+  Flush honors before it runs (a BelongsTo target's statement before its owner's,
+  the children's after it, whatever was queued first — ordering one pair cannot
+  break the order an earlier pair established), a child whose values did not
+  change since its registration is written all the same (its executor carries the
+  foreign-key propagation, which the flush cannot see in the values), and one
+  child shared by several owners gets every owner its key — two orders over one
+  BelongsTo target are two calls on the same write target, not two executors
+  replacing each other. A rollback requeues the executed deletes in the order
+  their statements ran, so the cascade's children still delete before their
+  owner on the re-run.
 - `DeleteWithCascade` deletes the entity's row and, over the declared relations,
   everything that hangs off it in the database. The owner must carry a key (an
   unset one refuses with `EdOpf` — the relations are resolved by it). The walk
@@ -382,7 +388,9 @@ Loading:
   at the visited set. Under a deferred session the loads run at once and the
   deletes queue — grandchildren, children and owner land in the delete phase in
   that order, and the delete order is the order the deletes were requested in, so
-  an owner the session registered long before its cascade still deletes last. Wrap
+  an owner the session registered long before its cascade still deletes last; a
+  rollback requeues them in that same order, and the re-run deletes the children
+  before the owner again. Wrap
   the call in a transaction (`RunInTransaction` or the session) when atomicity
   matters: the cascade runs no transaction management of its own.
 
@@ -775,11 +783,16 @@ away (the default stays immediate — nothing changes until you opt in).
 The queue lives on the session next to the identity map, and `Flush`
 replays it: the queued inserts, then the dirty-checked entities (only
 those whose values differ from the snapshot taken at registration), then
-the deletes. Each phase keeps the enqueue order, so writes with
+the deletes. Each phase runs in the order Flush sorts the queue into —
+the dependencies the related-write saves registered first, the enqueue
+order between them — so writes with
 foreign-key dependencies between them hold — a parent queued before its
-child inserts first, a child queued before its parent deletes first.
-The write events (`OnUpdating`/`OnUpdated`) and the identity-map
-maintenance fire at Flush, when the write really happens.
+child inserts first, a child queued before its parent deletes first, a
+BelongsTo target updates before its owner's statement reads the
+reference it propagates. Entries the write events (`OnUpdating`/
+`OnUpdated`) create mid-flush go to the next Flush, wherever in the
+queue they sit; the identity-map
+maintenance fires at Flush, when the write really happens.
 
 ```pascal
 Sess := TdSQLdbSession.Create(con);
@@ -900,9 +913,10 @@ The rules, in detail:
   deferred session it registers the main entity's write — an insert, or
   an update that the dirty check measures like a queued `Update` (so
   register first, then edit) — and `Flush` runs the whole graph: the
-  children's writes and the link syncs queue the same way, in the order
-  the keys need (a BelongsTo target before its owner, the children after
-  it, an unchanged child written all the same — its executor carries the
+  children's writes and the link syncs queue the same way, and the key
+  pairs register as dependencies (a BelongsTo target before its owner,
+  the children after it, an unchanged child written all the same — its
+  executor carries the
   foreign-key propagation). `DeleteWithCascade` queues through the
   relational entity OPFs the same way: the loads run at once, the child
   deletes and link clears queue, the owner's row goes last. The session
