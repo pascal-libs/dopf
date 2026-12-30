@@ -389,6 +389,13 @@ type
     // Drops every entry enqueued by AOwner (called by a session OPF's
     // destructor: its entries call its methods and must not outlive it)
     procedure DropEntriesOf(AOwner: TObject);
+    // Retires a dying write target, see IdOpfWorkQueue: its hand-offs
+    // leave the pending entries and the journal records, its records go
+    // with it, and its entries either drop (like DropEntriesOf drops
+    // them) or hand their pending statement over to the target a
+    // surviving pair names - an entry two OPFs share survives the OPF
+    // that queued it when another OPF's pairs are still on it
+    procedure RetireEntriesOf(AOwner: TObject);
     // The write context of AEntity's pending entry, see IdOpfWorkQueue:
     // the related-write layer reads it to append its hand-offs, the
     // statement hand-off reads it to give it to the executor's owner
@@ -1616,6 +1623,60 @@ begin
   for I := FEntries.Count - 1 downto 0 do
     if FEntries[I].Owner = AOwner then
       FEntries.Delete(I);
+end;
+
+procedure TdUnitOfWork.RetireEntriesOf(AOwner: TObject);
+var
+  I: Integer;
+  E: TdWorkEntry;
+  Survivor: TObject;
+  T: IdOpfWorkTarget;
+begin
+  // a dying write target (its OPF freed before Flush) takes its key
+  // hand-offs out of the queue first: every pending entry's context and
+  // every journal record of the open transaction - a rollback restores
+  // those into their entries, and the pairs of a dead target must not
+  // come back with them. Its own records go with it, like DropEntriesOf
+  // drops them: a record whose registration carries the dead target's
+  // executor must not put its statement back at a rollback
+  for I := FOps.Count - 1 downto 0 do
+  begin
+    if FOps[I].Context <> nil then
+      TdWorkContext(FOps[I].Context).RetireOwnerPairs(AOwner);
+    if FOps[I].Prev.Owner = AOwner then
+      FOps.Delete(I);
+  end;
+  for I := FEntries.Count - 1 downto 0 do
+  begin
+    E := FEntries[I];
+    // the purge is not bound to the ownership: an entry two OPFs share
+    // carries pairs of both, and the dying target's pairs leave it even
+    // though another target owns the entry
+    if E.WriteContext <> nil then
+      Survivor := TdWorkContext(E.WriteContext).RetireOwnerPairs(AOwner)
+    else
+      Survivor := nil;
+    if E.Owner <> AOwner then
+      Continue;
+    // the entry drops with its owner unless a surviving pair names the
+    // target to hand the pending statement over to. The hand-over keeps
+    // the kind and takes the survivor's executor for it - insert, or
+    // update for the explicit and the demoted membership - so the
+    // statement runs the same way it would have through the dead one,
+    // with the context the entry carries driving the propagation
+    if (Survivor <> nil) and Supports(Survivor, IdOpfWorkTarget, T) and
+      (E.Kind in [wkInsert, wkUpdate, wkTrack]) then
+    begin
+      if E.Kind = wkInsert then
+        E.Exec := T.InsertExecutor
+      else
+        E.Exec := T.UpdateExecutor;
+      E.Owner := Survivor;
+      FillTarget(E, Survivor);
+    end
+    else
+      FEntries.Delete(I);
+  end;
 end;
 
 procedure TdUnitOfWork.Clear;

@@ -113,6 +113,40 @@ type
 
   TInvoiceUowOpf = specialize TdGSQLdbRelationalSessionOpf<TUowInvoice>;
 
+  { TUowStaff - the shared target class of the two-tables refusal test:
+    the shop's two relations name it through DIFFERENT tables }
+  TUowStaff = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+  end;
+
+  { TUowShop - the owner of the two-tables refusal test: Manager and
+    Cleaner are two declarations of the same target class, one per
+    table - the shape whose columns can coincide and hide a write that
+    went into the wrong one }
+  TUowShop = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FTitle: string;
+    FManagerId: Int64;
+    FCleanerId: Int64;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Title: string read FTitle write FTitle;
+    property ManagerId: Int64 read FManagerId write FManagerId;
+    property CleanerId: Int64 read FCleanerId write FCleanerId;
+  end;
+
+  TShopUowOpf = specialize TdGSQLdbRelationalSessionOpf<TUowShop>;
+
   { EUowCallback - raised by the write-event handlers of the tests, a
     class of their own so the tests can tell the callback error from
     any other one }
@@ -293,6 +327,9 @@ type
     procedure TestSaveFlushThenCascadeKeepsDeleteOrder;
     procedure TestFlushedPairsDieWithTheirFlush;
     procedure TestSharedTargetAcrossTwoOpfsServesBothOwners;
+    procedure TestFreedEntryOwnerHandsSharedTargetOver;
+    procedure TestFreedPairOwnerPurgesItsPairs;
+    procedure TestSharedChildThroughTwoTablesRefuses;
     procedure TestTrackedChildKeepsTargetBeforeOwner;
     procedure TestEventQueuedDeleteBehindNewEntryRuns;
     procedure TestScopeRollbackRestoresFlushedInsert;
@@ -357,6 +394,19 @@ end;
 procedure TUowTag.ConfigureRelations(ARelations: TdRelationList);
 begin
   // nothing to declare: the person names this relation from its side
+end;
+
+{ TUowStaff - the shared target class of the two-tables refusal test }
+procedure TUowStaff.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the shop names this class from its side
+end;
+
+{ TUowShop - its two relations share the target class through two tables }
+procedure TUowShop.ConfigureRelations(ARelations: TdRelationList);
+begin
+  BelongsTo('Manager', TUowStaff, 'uowstaff', 'id', 'managerid');
+  BelongsTo('Cleaner', TUowStaff, 'uowstaffer', 'id', 'cleanerid');
 end;
 
 procedure TTestSessionUow.SetUp;
@@ -2848,6 +2898,233 @@ begin
   // the invoice's entity is the one that owns and frees the person at
   // the teardown
   OrderOpf.Entity := nil;
+end;
+
+procedure TTestSessionUow.TestFreedEntryOwnerHandsSharedTargetOver;
+var
+  OrderOpf: TUowOrderRelOpf;
+  InvoiceOpf: TInvoiceUowOpf;
+  Order: TUowOrder;
+  Invoice2: TUowInvoice;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+  P: Int64;
+begin
+  // the review's freed-OPF shape, the one that queued the shared entry
+  // last: the entry's owner dies before the Flush, and the whole entry
+  // used to go with it - the surviving OPF's pending reference write
+  // was silently lost (the person was never inserted, the order's row
+  // was written with an empty reference). The pairs remember the write
+  // target that added them: the dying OPF's pairs leave the entry, and
+  // the entry hands its statement over to the target the surviving pair
+  // names - the person write runs, the order gets its key. The invoice
+  // is detached from its OPF first: the entity owns the person in its
+  // relation values, and its death would free the person the flush
+  // still has to write
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowinvoice (id integer primary key autoincrement, ' +
+      'personid integer, total double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  Person := TUowPerson.Create;
+  Person.Name := 'Shared';
+  Order := TUowOrder.Create;
+  Order.Amount := 1;
+  Order.SetRelationValue('Person', Person);
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  OrderOpf.Entity := Order;
+  OrderOpf.SaveWithRelations;
+  Invoice2 := TUowInvoice.Create;
+  Invoice2.Total := 50;
+  Invoice2.SetRelationValue('Person', Person);
+  InvoiceOpf := TInvoiceUowOpf.Create(FSess);
+  InvoiceOpf.Entity := Invoice2;
+  InvoiceOpf.SaveWithRelations;
+  // the invoice queued the person's entry last: its target owns it
+  InvoiceOpf.Entity := nil;
+  InvoiceOpf.Free;
+  FSess.Flush;
+  AssertEquals('the shared person was inserted once', 1,
+    DbScalar('select count(*) from uowperson'));
+  P := DbScalar('select personid from uoworder where amount = 1');
+  AssertTrue('the order carries the key', P > 0);
+  AssertEquals('the key is the person row', P,
+    DbScalar('select id from uowperson where name = ''Shared'''));
+  AssertEquals('the handed-over write reached the owner in memory', P,
+    Order.PersonId);
+  AssertEquals('the freed OPF took its invoice row with it', 0,
+    DbScalar('select count(*) from uowinvoice'));
+  // the order instance stays with the test (never freed - its relation
+  // values point at the person), the invoice is the one that frees the
+  // person here
+  OrderOpf.Entity := nil;
+  Invoice2.Free;
+end;
+
+procedure TTestSessionUow.TestFreedPairOwnerPurgesItsPairs;
+var
+  OrderOpf: TUowOrderRelOpf;
+  InvoiceOpf: TInvoiceUowOpf;
+  Invoice2: TUowInvoice;
+  Order: TUowOrder;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+  P: Int64;
+begin
+  // the review's freed-OPF shape, the one that queued the shared entry
+  // first: the entry itself survives (the invoice owns it now), but the
+  // first OPF's pair stayed on it - the flush read the first order
+  // through it and wrote its key into the reference of an entity whose
+  // own write died with the OPF. The pairs remember the target that
+  // added them: a retired target's pairs leave every entry they sit on,
+  // and nothing of the dead OPF's save may reach the flush. The order
+  // is detached from its OPF before the free - the entity owns the
+  // person in its relation values, and its death would free the person
+  // the flush still has to write (the pair staleness the fix removes is
+  // the same either way: the pair references an owner whose OPF is
+  // gone, its write is gone with the OPF, nothing may read it)
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowinvoice (id integer primary key autoincrement, ' +
+      'personid integer, total double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  Person := TUowPerson.Create;
+  Person.Name := 'Shared';
+  Order := TUowOrder.Create;
+  Order.Amount := 1;
+  Order.SetRelationValue('Person', Person);
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  OrderOpf.Entity := Order;
+  OrderOpf.SaveWithRelations;
+  Invoice2 := TUowInvoice.Create;
+  Invoice2.Total := 50;
+  Invoice2.SetRelationValue('Person', Person);
+  InvoiceOpf := TInvoiceUowOpf.Create(FSess);
+  InvoiceOpf.Entity := Invoice2;
+  InvoiceOpf.SaveWithRelations;
+  // the first OPF dies with its queued write; its pair must not stay on
+  // the person's entry
+  OrderOpf.Entity := nil;
+  OrderOpf.Free;
+  FSess.Flush;
+  AssertEquals('the shared person was inserted once', 1,
+    DbScalar('select count(*) from uowperson'));
+  P := DbScalar('select id from uowperson where name = ''Shared''');
+  AssertEquals('the invoice carries the key',
+    DbScalar('select personid from uowinvoice where total = 50'), P);
+  AssertEquals('the freed OPF took its order row with it', 0,
+    DbScalar('select count(*) from uoworder'));
+  // the purged pair never propagated into the detached first order: its
+  // write died with its OPF, and a stale pair would fill the reference
+  // the flush must leave alone (the propagation writes into unset
+  // properties only, so the value would survive to the end of the test)
+  AssertEquals('the retired pair left nothing behind', 0, Order.PersonId);
+end;
+
+procedure TTestSessionUow.TestSharedChildThroughTwoTablesRefuses;
+var
+  ShopOpf: TShopUowOpf;
+  Staff: TUowStaff;
+  Raised: Boolean;
+  Q: TdSQLdbQuery;
+begin
+  // the review's second reuse shape: ONE staff instance is saved
+  // through TWO relations of the shop whose declarations name different
+  // tables. The write target used to be looked up by the child's
+  // ADDRESS, so the second relation reused the first one's target, and
+  // the queue's one entry served it: the second statement went into the
+  // first relation's table - silently, whenever the columns matched.
+  // The target is the relation declaration's now, and the pending-table
+  // check refuses the second save: one pending write per entity
+  // instance serves one table, the tables of the pairs it was queued
+  // for. Relations onto the same table keep sharing the entry, the way
+  // the shared-target tests above run
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uowstaff (id integer primary key autoincrement, ' +
+      'name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowstaffer (id integer primary key autoincrement, ' +
+      'name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowshop (id integer primary key autoincrement, ' +
+      'title varchar(100), managerid integer, cleanerid integer)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  ShopOpf := TShopUowOpf.Create(FSess);
+  Staff := TUowStaff.Create;
+  try
+    Staff.Name := 'Both';
+    ShopOpf.Entity.Title := 'Corner';
+    ShopOpf.Entity.SetRelationValue('Manager', Staff);
+    // the same instance as the manager's: the cleaner's save is the one
+    // that must refuse
+    ShopOpf.Entity.SetRelationValue('Cleaner', Staff);
+    Raised := False;
+    try
+      ShopOpf.SaveWithRelations;
+    except
+      on E: EdOpf do
+      begin
+        Raised := True;
+        AssertTrue('the refusal names the already-queued table',
+          (Pos('uowstaffer', E.Message) > 0) and
+          (Pos('already queued', E.Message) > 0));
+      end;
+    end;
+    AssertTrue('the second relation refused', Raised);
+    // nothing of the refused call registered: the manager's write is
+    // pending, and the flush writes it - into its own table only
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('the manager write landed once', 1,
+      SqlCount('INSERT INTO uowstaff ('));
+    AssertEquals('the refused table got nothing', 0,
+      SqlCount('INSERT INTO uowstaffer ('));
+    AssertEquals('the staff row is in the manager table', 1,
+      DbScalar('select count(*) from uowstaff'));
+    AssertEquals('the refused table is empty', 0,
+      DbScalar('select count(*) from uowstaffer'));
+    // the save refused before the main entity queued: no shop row
+    AssertEquals('the shop row never queued', 0,
+      DbScalar('select count(*) from uowshop'));
+  finally
+    // the shop is detached, never freed: its two relation names share
+    // the one staff instance, and its death would free that instance
+    // twice; the staff instance goes with the test
+    ShopOpf.Entity := nil;
+    Staff.Free;
+  end;
 end;
 
 procedure TTestSessionUow.TestTrackedChildKeepsTargetBeforeOwner;

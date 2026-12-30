@@ -372,7 +372,19 @@ Loading:
   foreign-key propagation, which the flush cannot see in the values), and one
   child shared by several owners gets every owner its key — two orders over one
   BelongsTo target are two calls on the same write target, not two executors
-  replacing each other. A rollback requeues the executed deletes in the order
+  replacing each other. The write target is the relation declaration's, not the
+  child instance's: its statements write that declaration's own table, and the
+  child instance is not a reuse key (it dies with its flush, a new object can
+  take its address). One pending write serves one table: relations whose
+  declarations resolve to the same table share the child's single queued entry
+  (the one statement serves every pair), and a second relation whose table
+  differs refuses with `EdOpf` — save the two in separate flushes. Freeing a
+  relational OPF before the Flush takes the key pairs it registered out of every
+  entry and journal record they sit on and drops its own queued entries with it —
+  unless an entry still carries pairs another OPF registered: that one hands its
+  pending statement over to the target the surviving pair names, and the shared
+  write runs without reading the dead OPF's owners. A rollback requeues the
+  executed deletes in the order
   their statements ran, so the cascade's children still delete before their
   owner on the re-run.
 - `DeleteWithCascade` deletes the entity's row and, over the declared relations,
@@ -909,6 +921,10 @@ The rules, in detail:
   still open (a rollback would put those back): the entries call the
   OPF's own write methods and must not outlive it. The entity instances
   themselves stay with the session. Work of other session OPFs survives.
+  A relational OPF's key pairs (the hand-offs its relation saves
+  registered) die with it the same way: they leave the pending entries
+  and the journals, and an entry two OPFs share survives the OPF that
+  queued it when the other's pairs are still on it.
 - `SaveWithRelations` follows `Deferred` like `Add`/`Modify`: under a
   deferred session it registers the main entity's write — an insert, or
   an update that the dirty check measures like a queued `Update` (so

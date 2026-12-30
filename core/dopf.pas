@@ -521,6 +521,17 @@ type
     // entry already carries serves every caller, and replacing it is
     // refused
     procedure SetWriteContext(AEntity: TObject; AContext: TObject);
+    // Retires a dying write target of the related-write layer (an OPF
+    // freed before Flush - its targets die with it): the key hand-offs
+    // AOwner registered (see WriteContextOf) leave every pending
+    // entry's context and every journal record a rollback may restore,
+    // and the entries AOwner queued either drop with it - like
+    // DropEntriesOf drops them - or, when their context still carries
+    // hand-offs another target registered, hand their pending statement
+    // over to the first surviving pair's target: its executors run the
+    // entry from here on, and its declaration names the table the
+    // surviving pairs name too
+    procedure RetireEntriesOf(AOwner: TObject);
   end;
 
   { IdOpfWorkTarget - the executor factory the session reads when a unit
@@ -575,6 +586,13 @@ type
     // (a context of the same entry, of a statement that ran earlier)
     // this context does not carry yet
     procedure AppendFrom(AContext: TdWorkContext); virtual; abstract;
+    // A dying write target takes its hand-offs back (see
+    // IdOpfWorkQueue.RetireEntriesOf): removes the pairs AOwner
+    // registered and returns the owner tag of the first pair that
+    // remains - the target an entry of AOwner can hand its pending
+    // statement over to; nil when nothing remains. The base class
+    // carries no pairs: nothing to remove, nobody to hand over to
+    function RetireOwnerPairs(AOwner: TObject): TObject; virtual;
   end;
 
   { IdOpfStatementContext - the hand-off of a queued statement's write
@@ -1007,6 +1025,15 @@ procedure TdLogger.LogFmt(const AType: TdLogType; const AMsg: string;
   const AArgs: array of const);
 begin
   Log(AType, Format(AMsg, AArgs));
+end;
+
+{ TdWorkContext }
+
+function TdWorkContext.RetireOwnerPairs(AOwner: TObject): TObject;
+begin
+  // no pairs of its own: nothing to remove, nobody to hand an entry
+  // over to (the related-write context overrides this)
+  Result := nil;
 end;
 
 { TdConnectionBroker }
