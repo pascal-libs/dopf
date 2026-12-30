@@ -10,6 +10,35 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- The key pairs and the orderings a related-write save registers move off the
+  per-OPF write targets onto the work-queue entry itself, and die with the
+  Flush that ran them (the PR #27 review, round 3). The entry carries its pairs
+  in a write context (the new opaque TdWorkContext base reached through
+  IdOpfWorkQueue.WriteContextOf/SetWriteContext) and its WaitsFor list; the
+  statement that runs consumes both into the rollback journal - the op owns
+  them there and the rollback merges them back for the re-run - so a Flush
+  leaves nothing behind: the WaitsFor edges used to survive every Flush, and
+  the owner's delete in the ordinary save/Flush/DeleteWithCascade/Flush
+  sequence sorted ahead of its children by the save's stale "children after
+  me" ordering, breaking the enforced foreign keys. EnqueueDelete drops both
+  when an entry becomes a delete - a save's orderings must not govern the
+  delete. The write targets read the pairs handed to them for the statement
+  (IdOpfStatementContext.SetStatementContext) instead of keeping their own
+  accumulating list: the old FPropagations held every owner ever registered,
+  including ones freed after their Flush, and a later Flush read freed memory;
+  and the pairs sitting on the one queue entry let two relational OPFs sharing
+  a BelongsTo target serve both owners from the first executor - each OPF kept
+  its own target before, and the second's replaced the first's. A new
+  FPurgingJournal guard keeps PurgeDependencies out of the journal while
+  CommitExecuted, RollbackExecuted and RetireEnded clear it - the
+  journal-resident WaitsFor lists widened a pre-existing dangling-read hazard.
+  Three tests pin the fixes: the two-Flush save-then-cascade with loaded
+  children and foreign keys enforced (both flushes keep the children before
+  the owner), the flushed pairs dying with their flush (a stale pair cannot
+  refill a key the caller deliberately unset), and one Person shared across
+  two relational OPFs (both rows carry the key); each fix was verified by
+  reverting it and watching its test fail.
+
 - The relation-write ordering becomes dependencies instead of queue moves, the
   shared BelongsTo target serves every owner, and the executed deletes come back
   from a rollback in the order they ran (the PR #27 review, round 2). The pairs

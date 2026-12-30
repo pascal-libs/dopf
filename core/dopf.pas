@@ -501,6 +501,26 @@ type
     // takes its queued work with it (the entries call AOwner's write
     // methods and must not outlive it)
     procedure DropEntriesOf(AOwner: TObject);
+    // The write context of AEntity's pending entry (nil when nothing is
+    // queued, or its statement already consumed it): the write context
+    // is where a related-write save registers the key hand-offs its
+    // statement must perform - the relation declaration served and the
+    // owner entity of the call. One context per entity serves every
+    // call that queued it, whatever OPF made the call: the queue holds
+    // one entry per entity, and a second executor replacing the first
+    // would drop the first call's hand-offs if they lived anywhere
+    // else. Opaque to the queue - the related-write layer creates the
+    // context, appends to it and reads it back at execution (see
+    // IdOpfStatementContext)
+    function WriteContextOf(AEntity: TObject): TObject;
+    // Attaches AContext to the pending entry of AEntity, which owns it
+    // from here: the statement consumes it (the journal of the open
+    // transaction keeps it for a rollback), a delete transition drops
+    // it (a delete propagates no keys), the queue frees it with the
+    // entry. WriteContextOf must be consulted first - the context the
+    // entry already carries serves every caller, and replacing it is
+    // refused
+    procedure SetWriteContext(AEntity: TObject; AContext: TObject);
   end;
 
   { IdOpfWorkTarget - the executor factory the session reads when a unit
@@ -537,6 +557,39 @@ type
     // statement into the next one. The queue journals it, so a rollback
     // restores the statements of the transaction it ends alone
     function StatementEpoch: Integer;
+  end;
+
+  { TdWorkContext - the base class of the write contexts a work entry
+    carries (see IdOpfWorkQueue.WriteContextOf). The queue treats the
+    context as an opaque object through its lifecycle - hand it to the
+    executor's owner, consume it when the statement ran, keep it in the
+    journal of the open transaction for a rollback - and names it as a
+    class, not an interface: the rollback's restore is the one call that
+    reaches into it, and a class stands under every {$interfaces} mode
+    without an IInterface of its own }
+  TdWorkContext = class(TdObject)
+  public
+    // A rollback restoring several statements' contexts into one
+    // pending entry (an insert and the update that followed it) merges
+    // instead of replacing: AppendFrom adds every hand-off of AContext
+    // (a context of the same entry, of a statement that ran earlier)
+    // this context does not carry yet
+    procedure AppendFrom(AContext: TdWorkContext); virtual; abstract;
+  end;
+
+  { IdOpfStatementContext - the hand-off of a queued statement's write
+    context to its executor's owner: the work queue calls it on the
+    entry's write target right before the executor runs (the context of
+    the entry at that moment, nil included - a target whose earlier
+    statement consumed the pairs must not re-run them at a later
+    statement of the same entry). Implemented by the targets whose
+    executors read the context; a target without it runs its statements
+    without one. AContext is owned by the caller (the entry, or the
+    journal record of the transaction being rolled back); the target
+    borrows it for the one statement }
+  IdOpfStatementContext = interface
+    ['{F9B0A0A5-FA70-4BFF-8AA6-11F9EDBC89F1}']
+    procedure SetStatementContext(AContext: TObject);
   end;
 
   { TdGOpf }

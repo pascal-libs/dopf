@@ -294,6 +294,38 @@ type
   // both as a field type and in an expression (Duplicate identifier)
   TdKeyPropagationList = specialize TFPGObjectList<TdKeyPropagation>;
 
+  { TdKeyPropagationContext - the write context one pending work entry
+    carries (see IdOpfWorkQueue.WriteContextOf): every SaveChild call
+    that queued the entry adds its pair - the relation declaration
+    served, the owner entity of the call - whatever OPF made the call.
+    The queue holds one entry per entity, and the one executor of the
+    flush reads every pair off the context when the statement runs
+    (through IdOpfStatementContext). The context lives on the work
+    entry, not on a write target: the statement consumes it (the
+    journal of the open transaction keeps it for a rollback), so no
+    pair outlives the write it fed - a target holding the pairs kept
+    every owner entity of every past save reachable forever, and a
+    later statement of the same child read a freed one }
+  TdKeyPropagationContext = class(TdWorkContext)
+  private
+    FPairs: TdKeyPropagationList;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    // Registers one more owner the written child hands its key to (or
+    // takes the owner's key from)
+    procedure Add(ARelation: TdRelationInfo; AOwner: TObject);
+    // The first pair is the one whose declaration names the table the
+    // statements write
+    property Pairs: TdKeyPropagationList read FPairs;
+    // TdWorkContext: the rollback's restore appends every pair of
+    // ASource (a context of the same entry, of a statement that ran
+    // earlier) this context does not carry yet - the same relation
+    // declaration and owner. The pairs are copied: the record keeps
+    // its own until it dies
+    procedure AppendFrom(AContext: TdWorkContext); override;
+  end;
+
   { TdRelatedWriteTarget - the write executor of the related-entity saves
     of TdGRelationalOpf.SaveWithRelations. The OPF cannot specialize a
     typed OPF for a relation's target class at run time (FPC generics are
@@ -305,17 +337,22 @@ type
     dSetParams fills the parameters from the child's published values.
     One instance serves one child of the SaveWithRelations calls: the
     first call that queues the child creates it, a later SaveChild over
-    the SAME child instance adds its owner to the propagations - the
-    queue holds one entry per entity, so a second executor would have
-    replaced the first call's and the first owner's row was written
-    with no reference. It carries the relation declarations (the first
-    pair's is the one whose target table the statements write) and the
-    owner entities, because the foreign-key propagation lives here: a
-    to-one pair hands the child's key to the owner's reference
-    property, a to-many pair takes the owner's key into the child's own
-    foreign-key property - both only into a still-unset ('' or '0')
-    property, so a reference the caller assigned deliberately is never
-    overwritten. In the deferred mode the propagation runs at Flush,
+    the SAME child instance reuses it - the queue holds one entry per
+    entity, so a second executor would have replaced the first call's
+    and the first owner's row was written with no reference. The
+    foreign-key propagation lives on the work entry's write context
+    (TdKeyPropagationContext), not here: one entry per entity serves
+    every SaveChild call that queued it, whatever OPF made the call,
+    and the statement reads its pairs off the context the queue hands
+    over (IdOpfStatementContext) - so the pairs die with the statement
+    that consumed them and no owner entity of a past save stays
+    reachable. The declaration the target was created for names the
+    target table the statements write. A to-one pair hands the child's
+    key to the owner's reference property, a to-many pair takes the
+    owner's key into the child's own foreign-key property - both only
+    into a still-unset ('' or '0') property, so a reference the caller
+    assigned deliberately is never overwritten. In the deferred mode
+    the propagation runs at Flush,
     when the keys it reads have really been written.
     The class implements IdOpfWorkTarget, so a deferred session can queue
     the child writes through it: the queue stores its executor method
@@ -330,14 +367,18 @@ type
     deleted child's lookup entry is evicted - the maintenance the typed
     write path does, at the class-driven level. The write events
     (OnUpdating/OnUpdated) fire for the main entity only. }
-  generic TdRelatedWriteTarget<T1, T2> = class(TdObject, IdOpfWorkTarget)
+  generic TdRelatedWriteTarget<T1, T2> = class(TdObject, IdOpfWorkTarget,
+    IdOpfStatementContext)
   private
-    // one pair per SaveChild call that queued this target (the first
-    // call created it): a child several calls share - two orders over
-    // one BelongsTo target - gets every owner its key. The relation of
-    // the first pair is also the one whose target table the statements
-    // write
-    FPropagations: TdKeyPropagationList;
+    // the relation declaration the target was created for: its target
+    // table is the one the statements write
+    FRelation: TdRelationInfo;
+    // the statement context the queue handed over before the executor
+    // ran (SetStatementContext): the key hand-offs of the SaveChild
+    // calls that queued the entry. Borrowed for the one statement - the
+    // entry (or the journal record of the transaction being rolled
+    // back) owns it
+    FContext: TObject;
     // the child entity the queued statements write (the reuse lookup
     // of SaveChild)
     FChild: TObject;
@@ -371,9 +412,11 @@ type
     // StrToInt64Def, string ones the text as it is
     procedure SetReference(AEntity: TObject; const APropName: string;
       const AValue: string);
-    // Registers one more owner the written child propagates its keys
-    // for (the second SaveChild call over the same child instance)
-    procedure AddPropagation(ARelation: TdRelationInfo; AOwner: TObject);
+    // IdOpfStatementContext: the queue hands the entry's current write
+    // context over before every statement, nil included - a target
+    // whose earlier statement consumed the pairs must not re-run them
+    // at a later statement of the same entry. Borrowed, not owned
+    procedure SetStatementContext(AContext: TObject);
     // The foreign-key propagations of one written child, one per queued
     // call: a to-many pair takes the OWNER's key into the child's
     // foreign-key property - before the statement builds its parameters,
@@ -428,21 +471,22 @@ type
   public
     // AConnection is the OPF's connection, AUseUtf8 its query's codec
     // setting, AIdentityMap the OPF's identity map (nil outside a
-    // session), ARelation the declaration served (its pair is the first
-    // propagation, and its target table is the one the statements
-    // write), AOwner the owner entity of the call, AFieldQuote the
-    // OPF's FieldQuote for the statements, AChild the entity the queued
-    // statements write - the relations, the owners and the child live
-    // longer than the target and are not owned by it
+    // session), ARelation the declaration the target serves (its target
+    // table is the one the statements write), AFieldQuote the OPF's
+    // FieldQuote for the statements, AChild the entity the queued
+    // statements write - the relation and the child live longer than
+    // the target and are not owned by it
     constructor Create(AConnection: T1; const AUseUtf8: Boolean;
       AIdentityMap: IdOpfIdentityMap; ARelation: TdRelationInfo;
-      AOwner: TObject; const AFieldQuote: string; AChild: TObject);
+      const AFieldQuote: string; AChild: TObject);
     destructor Destroy; override;
     // the child the queued statements write (SaveChild's reuse lookup)
     property ChildEntity: TObject read FChild;
     // The immediate write: runs the body directly, the exceptions fly
-    // like they do out of Add/Modify; AInsert carries the key decision
-    procedure WriteNow(AEntity: TObject; const AInsert: Boolean);
+    // like they do out of Add/Modify; AInsert carries the key decision,
+    // AContext is the hand-offs the write propagates (borrowed)
+    procedure WriteNow(AEntity: TObject; const AInsert: Boolean;
+      AContext: TObject);
     // The immediate delete: runs the body directly, the exceptions fly
     // (the cascade's immediate path)
     procedure DeleteNow(AEntity: TObject);
@@ -589,10 +633,10 @@ type
     // of an immediate call are local to it)
     procedure OwnRelatedTarget(ATarget: TObject);
     // The deferred write target a previous SaveChild call queued for
-    // AChild, or nil: a child several calls share (two orders over one
-    // BelongsTo target) is served by the one target - the queue holds
-    // one entry per entity, so a second executor would have replaced
-    // the first call's and its owner's key propagation never ran
+    // AChild, or nil: a child several calls share is served by the one
+    // target (the reuse keeps the entry's executor and failure
+    // protocol stable; the key hand-offs live on the entry's write
+    // context, so no pair is lost to an executor replacement)
     function RelatedTargetOf(AChild: TObject): TRelatedTarget;
     // Saves one related entity of ARelation: the insert-or-update decision
     // by the child's first metadata key ('' or '0' is a new row, the rule
@@ -608,8 +652,7 @@ type
     procedure QueueLinkSync(ARelation: TdRelationInfo; AOwner: T3);
     // Deletes one related entity of the cascade walk: immediate through a
     // fresh target, deferred through an owned one whose delete executor
-    // the queue entry stores (the owner entity travels along for the
-    // write target's constructor - a delete needs no propagation)
+    // the queue entry stores (a delete needs no propagation)
     procedure DeleteChild(ARelation: TdRelationInfo; AChild: TObject;
       AOwner: TObject);
     // Clears every link row of AOwner for ARelation (the cascade's
@@ -1403,28 +1446,19 @@ end;
 
 { TdRelatedWriteTarget }
 
-constructor TdRelatedWriteTarget.Create(AConnection: T1;
-  const AUseUtf8: Boolean; AIdentityMap: IdOpfIdentityMap;
-  ARelation: TdRelationInfo; AOwner: TObject; const AFieldQuote: string;
-  AChild: TObject);
+constructor TdKeyPropagationContext.Create;
 begin
   inherited Create;
-  FConnection := AConnection;
-  FUseUtf8 := AUseUtf8;
-  FFieldQuote := AFieldQuote;
-  FIdentityMap := AIdentityMap;
-  FChild := AChild;
-  FPropagations := TdKeyPropagationList.Create(True);
-  AddPropagation(ARelation, AOwner);
+  FPairs := TdKeyPropagationList.Create(True);
 end;
 
-destructor TdRelatedWriteTarget.Destroy;
+destructor TdKeyPropagationContext.Destroy;
 begin
-  FPropagations.Free;
+  FPairs.Free;
   inherited Destroy;
 end;
 
-procedure TdRelatedWriteTarget.AddPropagation(ARelation: TdRelationInfo;
+procedure TdKeyPropagationContext.Add(ARelation: TdRelationInfo;
   AOwner: TObject);
 var
   Pair: TdKeyPropagation;
@@ -1432,14 +1466,75 @@ begin
   Pair := TdKeyPropagation.Create;
   Pair.Relation := ARelation;
   Pair.Owner := AOwner;
-  FPropagations.Add(Pair);
+  FPairs.Add(Pair);
+end;
+
+procedure TdKeyPropagationContext.AppendFrom(AContext: TdWorkContext);
+var
+  I, J: Integer;
+  Other: TdKeyPropagationContext;
+  Pair: TdKeyPropagation;
+  Found: Boolean;
+begin
+  // the same entry's earlier statement carried these pairs: they join
+  // this context unless the very same relation and owner is here
+  // already (the rollback restores the records last statement first,
+  // and one SaveChild call's pair may sit in two of them)
+  if not (AContext is TdKeyPropagationContext) then
+    Exit;
+  Other := TdKeyPropagationContext(AContext);
+  for I := 0 to Pred(Other.Pairs.Count) do
+  begin
+    Found := False;
+    for J := 0 to Pred(FPairs.Count) do
+      if (FPairs[J].Relation = Other.Pairs[I].Relation) and
+        (FPairs[J].Owner = Other.Pairs[I].Owner) then
+      begin
+        Found := True;
+        Break;
+      end;
+    if not Found then
+    begin
+      Pair := TdKeyPropagation.Create;
+      Pair.Relation := Other.Pairs[I].Relation;
+      Pair.Owner := Other.Pairs[I].Owner;
+      FPairs.Add(Pair);
+    end;
+  end;
+end;
+
+constructor TdRelatedWriteTarget.Create(AConnection: T1;
+  const AUseUtf8: Boolean; AIdentityMap: IdOpfIdentityMap;
+  ARelation: TdRelationInfo; const AFieldQuote: string; AChild: TObject);
+begin
+  inherited Create;
+  FConnection := AConnection;
+  FUseUtf8 := AUseUtf8;
+  FFieldQuote := AFieldQuote;
+  FIdentityMap := AIdentityMap;
+  FRelation := ARelation;
+  FChild := AChild;
+end;
+
+destructor TdRelatedWriteTarget.Destroy;
+begin
+  // the context is borrowed - the entry (or the journal record) owns it
+  inherited Destroy;
+end;
+
+procedure TdRelatedWriteTarget.SetStatementContext(AContext: TObject);
+begin
+  // the queue hands the entry's current context over before every
+  // statement, nil included: only the pairs of the statement that runs
+  // now are served
+  FContext := AContext;
 end;
 
 function TdRelatedWriteTarget.TargetTable: string;
 begin
-  Result := FPropagations[0].Relation.TargetTableName;
+  Result := FRelation.TargetTableName;
   if Result.IsEmpty then
-    Result := GetTableNameForClass(FPropagations[0].Relation.TargetClass);
+    Result := GetTableNameForClass(FRelation.TargetClass);
 end;
 
 function TdRelatedWriteTarget.MetadataOf(AEntity: TObject): TdClassMetadata;
@@ -1487,6 +1582,7 @@ procedure TdRelatedWriteTarget.PropagateChildForeignKeys(AEntity: TObject);
 var
   I: Integer;
   Pair: TdKeyPropagation;
+  Pairs: TdKeyPropagationList;
   OwnerValue: string;
 
   // '' and '0' both mean "no value yet", the rule of the key decisions
@@ -1496,12 +1592,15 @@ var
   end;
 
 begin
+  if FContext = nil then
+    Exit;
+  Pairs := TdKeyPropagationContext(FContext).Pairs;
   // the owner's key travels into the child's foreign-key property
   // (HasMany/HasOne pairs: the relation's ForeignKey names the child's
   // column holding the owner key, LocalKey the owner's key property)
-  for I := 0 to Pred(FPropagations.Count) do
+  for I := 0 to Pred(Pairs.Count) do
   begin
-    Pair := FPropagations[I];
+    Pair := Pairs[I];
     if not (Pair.Relation.RelationType in [rtOneToMany, rtOneToOne]) then
       Continue;
     OwnerValue := GetKeyPropValue(Pair.Owner, Pair.Relation.LocalKey);
@@ -1516,6 +1615,7 @@ procedure TdRelatedWriteTarget.PropagateOwnerReferences(AEntity: TObject);
 var
   I: Integer;
   Pair: TdKeyPropagation;
+  Pairs: TdKeyPropagationList;
   ChildValue: string;
 
   // '' and '0' both mean "no value yet", the rule of the key decisions
@@ -1525,12 +1625,15 @@ var
   end;
 
 begin
+  if FContext = nil then
+    Exit;
+  Pairs := TdKeyPropagationContext(FContext).Pairs;
   // the saved target hands its key to every owner's reference property
   // (BelongsTo pairs: the relation's ForeignKey names the target's key
   // column, LocalKey the owner's reference property)
-  for I := 0 to Pred(FPropagations.Count) do
+  for I := 0 to Pred(Pairs.Count) do
   begin
-    Pair := FPropagations[I];
+    Pair := Pairs[I];
     if Pair.Relation.RelationType <> rtManyToOne then
       Continue;
     ChildValue := GetKeyPropValue(AEntity, Pair.Relation.ForeignKey);
@@ -1775,8 +1878,11 @@ begin
 end;
 
 procedure TdRelatedWriteTarget.WriteNow(AEntity: TObject;
-  const AInsert: Boolean);
+  const AInsert: Boolean; AContext: TObject);
 begin
+  // the hand-offs travel with the call: the body reads the context it
+  // is given, and nothing of a previous one survives the target
+  FContext := AContext;
   if AInsert then
     DoInsert(AEntity, True)
   else
@@ -3435,6 +3541,8 @@ var
   Key: string;
   Pks: TStrings;
   Target: TRelatedTarget;
+  Ctx: TdKeyPropagationContext;
+  CtxObj: TObject;
 begin
   Deferred := (WorkQueue <> nil) and WorkQueue.GetDeferred;
   // the insert-or-update decision by the child's first metadata key - the
@@ -3449,20 +3557,18 @@ begin
   if Deferred then
   begin
     // the target must outlive the call - its executors run at Flush. A
-    // child several calls share (two orders over one BelongsTo target)
-    // is served by the target the first call created: the queue holds
-    // one entry per entity, so a second executor would have replaced
-    // the first call's - the first order's key propagation never ran
-    // and its row was written with no reference
+    // child several calls share is served by the target the first call
+    // created: the reuse keeps the entry's executor stable. The key
+    // hand-offs the calls queue live on the ENTRY the queue holds for
+    // the child - one entry per entity, whatever OPF made the call - so
+    // an executor replacement cannot drop an earlier call's pair
     Target := RelatedTargetOf(AChild);
     if Target = nil then
     begin
       Target := TRelatedTarget.Create(Connection, Query.UseUtf8,
-        IdentityMap, ARelation, AOwner, FieldQuote, AChild);
+        IdentityMap, ARelation, FieldQuote, AChild);
       OwnRelatedTarget(Target);
-    end
-    else
-      Target.AddPropagation(ARelation, AOwner);
+    end;
     if (Key = '') or (Key = '0') then
       WorkQueue.EnqueueInsert(AChild, AChild.ClassType, True,
         Target.InsertExecutor, Target)
@@ -3473,6 +3579,20 @@ begin
       // owner's reference or the child's foreign key never lands
       WorkQueue.EnqueueUpdate(AChild, AChild.ClassType, True,
         Target.UpdateExecutor, Target, True);
+    // the hand-offs go to the context the entry already carries, and
+    // only a fresh one is attached: the pairs of an earlier call (this
+    // OPF's or another one's) are already on it, and the one executor
+    // of the flush serves them all. The context dies with the statement
+    // that consumed it, so no pair outlives the write it fed
+    CtxObj := WorkQueue.WriteContextOf(AChild);
+    if CtxObj = nil then
+    begin
+      Ctx := TdKeyPropagationContext.Create;
+      Ctx.Add(ARelation, AOwner);
+      WorkQueue.SetWriteContext(AChild, Ctx);
+    end
+    else
+      TdKeyPropagationContext(CtxObj).Add(ARelation, AOwner);
     // the keys need a specific order, and the pair becomes a dependency
     // the Flush honors before it runs: a BelongsTo target's statement
     // must run before its owner's (the owner's statement writes the
@@ -3490,12 +3610,19 @@ begin
   end
   else
   begin
-    Target := TRelatedTarget.Create(Connection, Query.UseUtf8,
-      IdentityMap, ARelation, AOwner, FieldQuote, AChild);
+    // the immediate call owns its context for the duration of the write
+    Ctx := TdKeyPropagationContext.Create;
     try
-      Target.WriteNow(AChild, (Key = '') or (Key = '0'));
+      Ctx.Add(ARelation, AOwner);
+      Target := TRelatedTarget.Create(Connection, Query.UseUtf8,
+        IdentityMap, ARelation, FieldQuote, AChild);
+      try
+        Target.WriteNow(AChild, (Key = '') or (Key = '0'), Ctx);
+      finally
+        Target.Free;
+      end;
     finally
-      Target.Free;
+      Ctx.Free;
     end;
   end;
 end;
@@ -3542,7 +3669,7 @@ var
   Target: TRelatedTarget;
 begin
   Target := TRelatedTarget.Create(Connection, Query.UseUtf8, IdentityMap,
-    ARelation, AOwner, FieldQuote, AChild);
+    ARelation, FieldQuote, AChild);
   if (WorkQueue <> nil) and WorkQueue.GetDeferred then
   begin
     // the target must outlive the call - its executor runs at Flush, in
