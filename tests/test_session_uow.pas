@@ -238,6 +238,10 @@ type
     procedure TestDeferredBelongsToChildKeyReachesOwnerAtFlush;
     procedure TestDeferredLinkSyncRunsAfterChildInserts;
     procedure TestDeferredCascadeQueuesChildrenThenOwner;
+    procedure TestDeferredCascadeRegisteredOwnerDeletesChildrenFirst;
+    procedure TestDeferredSaveWritesUnchangedChildForeignKey;
+    procedure TestDeferredBelongsToExistingTargetReachesTrackedOwner;
+    procedure TestDeferredBelongsToTargetBeforeQueuedInsert;
     procedure TestScopeRollbackRestoresFlushedInsert;
     procedure TestScopeRollbackRestoresFlushedUpdate;
     procedure TestScopeRollbackRequeuesFlushedDelete;
@@ -2143,6 +2147,218 @@ begin
     DbScalar('select count(*) from uowpersontags'));
   AssertEquals('the tag row lives on', 1,
     DbScalar('select count(*) from uowtags'));
+end;
+
+procedure TTestSessionUow.TestDeferredCascadeRegisteredOwnerDeletesChildrenFirst;
+var
+  RelOpf: TUowPersonRelOpf;
+  Raw: TSQLConnector;
+  Q: TdSQLdbQuery;
+begin
+  // the review's scenario: the owner was registered before the cascade
+  // queued the children - a Track stands in for every read that left a
+  // registration behind. The queue used to keep the registration order,
+  // so the owner's DELETE ran first and the children's deletes broke on
+  // the foreign keys. The delete order is the order the deletes were
+  // requested in now, and the enforced foreign keys turn a wrong order
+  // into a failed Flush instead of a hidden wrong result. Enforcement
+  // comes from the connection's Params (SQLdb applies the pragma at
+  // connect time, outside any transaction - a pragma sent as a statement
+  // is a no-op, for every statement of the broker runs inside the
+  // auto-started transaction)
+  Raw := FCon.Broker.Connection as TSQLConnector;
+  FCon.Disconnect;
+  Raw.Params.Add('foreign_keys=ON');
+  FCon.Connect;
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    // the reconnect above opened a fresh in-memory database: the
+    // fixture tables of SetUp are gone, the schema comes back here
+    Q.SQL.Text :=
+      'create table uowperson (id integer primary key autoincrement, ' +
+      'name varchar(100), amount double)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer not null references uowperson(id), amount double)';
+    Q.Execute;
+    Q.SQL.Text := 'create table uowtags (id integer primary key, name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowpersontags (personid integer not null, ' +
+      'tagid integer not null, primary key (personid, tagid))';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowtags (id, name) values (1, ''a'')';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowperson (id, name) values (1, ''Cascaded'')';
+    Q.Execute;
+    Q.SQL.Text :=
+      'insert into uoworder (id, personid, amount) values (1, 1, 10), (2, 1, 20)';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowpersontags (personid, tagid) values (1, 1)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  AssertEquals('the foreign keys are enforced', 1,
+    DbScalar('PRAGMA foreign_keys'));
+  FSess.Deferred := True;
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Id := 1;
+  // the registration that predates the cascade
+  FSess.Track(RelOpf.Entity);
+  StartCounting;
+  RelOpf.DeleteWithCascade;
+  // the cascade walk loads the children at once, no write went out: the
+  // deletes queue like every deferred write
+  AssertEquals('no writes ran while deferred', 0,
+    SqlCount('DELETE FROM') + SqlCount('INSERT INTO') + SqlCount('UPDATE'));
+  FSess.Flush;
+  AssertTrue('children delete before owner',
+    SqlIndex('DELETE FROM uoworder') < SqlIndex('DELETE FROM uowperson'));
+  AssertEquals('the owner row is gone', 0,
+    DbScalar('select count(*) from uowperson'));
+  AssertEquals('the children are gone', 0,
+    DbScalar('select count(*) from uoworder'));
+  // the link rows went before the owner too (they clear the way), the
+  // tag row lives on
+  AssertEquals('the link rows are gone', 0,
+    DbScalar('select count(*) from uowpersontags'));
+  AssertEquals('the tag row lives on', 1,
+    DbScalar('select count(*) from uowtags'));
+end;
+
+procedure TTestSessionUow.TestDeferredSaveWritesUnchangedChildForeignKey;
+var
+  RelOpf: TUowPersonRelOpf;
+  Orders: TObjectList;
+  Order: TUowOrder;
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowperson (id, name) values (1, ''Owner'')';
+    Q.Execute;
+    // an existing child row: its key is set (an update, not an insert),
+    // its foreign key is not, and its amount is one the entity below
+    // overrides before the save
+    Q.SQL.Text :=
+      'insert into uoworder (id, personid, amount) values (5, NULL, 10)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Id := 1;
+  Order := TUowOrder.Create;
+  Order.Id := 5;
+  Order.Amount := 99;
+  Orders := TObjectList.Create(True);
+  Orders.Add(Order);
+  RelOpf.Entity.SetRelationValue('Orders', Orders);
+  RelOpf.SaveWithRelations;
+  FSess.Flush;
+  // the child was queued as an update whose values matched the snapshot
+  // the queue took: the dirty check used to skip it, and the owner key
+  // never reached the row. The related writes are forced now - the
+  // executor's propagation fills the key, and the edit made before the
+  // call is written with it
+  AssertEquals('the child carries the owner key', 1,
+    DbScalar('select personid from uoworder where id = 5'));
+  AssertEquals('the child carries the pre-call edit', 99,
+    DbScalar('select amount from uoworder where id = 5'));
+end;
+
+procedure TTestSessionUow.TestDeferredBelongsToExistingTargetReachesTrackedOwner;
+var
+  OrderOpf: TUowOrderRelOpf;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    // both rows exist: the order's reference is what the save must fill
+    Q.SQL.Text := 'insert into uowperson (id, name) values (1, ''Parent'')';
+    Q.Execute;
+    Q.SQL.Text :=
+      'insert into uoworder (id, personid, amount) values (7, NULL, 5)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  OrderOpf.Entity.Id := 7;
+  OrderOpf.Entity.Amount := 5;
+  // the owner was registered before the save: its entry sits ahead of
+  // the BelongsTo target's. The queue moves the target's entry ahead of
+  // it, so the key the target's write propagates lands in the same
+  // Flush's update of the owner - an unchanged target used to be
+  // skipped by the dirty check and the reference stayed empty
+  FSess.Track(OrderOpf.Entity);
+  Person := TUowPerson.Create;
+  Person.Id := 1;
+  Person.Name := 'Parent';
+  OrderOpf.Entity.SetRelationValue('Person', Person);
+  OrderOpf.SaveWithRelations;
+  FSess.Flush;
+  AssertEquals('the order references the person', 1,
+    DbScalar('select personid from uoworder where id = 7'));
+end;
+
+procedure TTestSessionUow.TestDeferredBelongsToTargetBeforeQueuedInsert;
+var
+  OrderOpf: TUowOrderRelOpf;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowperson (id, name) values (1, ''Parent'')';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  OrderOpf.Entity.Amount := 5.0;
+  // the owner INSERT was queued before the save: the BelongsTo target's
+  // entry moves ahead of it, so the key its write propagates reaches the
+  // owner's entity before the owner's own dirty check runs - the insert
+  // wrote no reference (the key was not in yet), the same Flush's update
+  // of the fresh membership carries it
+  OrderOpf.Add;
+  Person := TUowPerson.Create;
+  Person.Id := 1;
+  Person.Name := 'Parent';
+  OrderOpf.Entity.SetRelationValue('Person', Person);
+  OrderOpf.SaveWithRelations;
+  FSess.Flush;
+  AssertTrue('the order row got a key', OrderOpf.Entity.Id > 0);
+  AssertEquals('the order references the person', 1,
+    DbScalar('select personid from uoworder where id = ' +
+      IntToStr(OrderOpf.Entity.Id)));
 end;
 
 procedure TTestSessionUow.TestScopeRollbackRestoresFlushedInsert;

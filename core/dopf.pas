@@ -475,9 +475,23 @@ type
     // the Add flag (the primary key may come back from the database)
     procedure EnqueueInsert(AEntity: TObject; AClass: TClass;
       AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject);
-    // Queues an UPDATE of AEntity (executed at Flush, dirty-checked)
+    // Queues an UPDATE of AEntity (executed at Flush, dirty-checked).
+    // AForceWrite marks a write the flush must run even when the values
+    // match the snapshot taken here: an executor can carry side effects
+    // its entity's values cannot show - the related-write targets
+    // propagate the foreign keys at execution time, and an unchanged
+    // existing child must still be written for its key to land
     procedure EnqueueUpdate(AEntity: TObject; AClass: TClass;
-      AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject);
+      AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject;
+      AForceWrite: Boolean);
+    // Moves the pending entry of AEntity (when it has one) before the
+    // pending entry of ABefore (when that one sits after it in the
+    // queue): the phases run the entries in the queue's order, and a
+    // statement whose key propagation feeds another entity's statement
+    // must run ahead of it no matter which of the two was queued first.
+    // A nil entry on either side (nothing queued, or already executed)
+    // leaves everything as it stands
+    procedure MoveEntryBefore(AEntity, ABefore: TObject);
     // Queues a DELETE of AEntity (executed at Flush, never dirty-checked)
     procedure EnqueueDelete(AEntity: TObject; AClass: TClass;
       AIgnoreProps: Boolean; AExec: TdWorkExec; AOwner: TObject);
@@ -3079,7 +3093,7 @@ begin
   if (FWorkQueue <> nil) and FWorkQueue.GetDeferred then
   begin
     FWorkQueue.EnqueueUpdate(AEntity, T3, AIgnorePrimaryKeys,
-      @ExecuteUpdate, Self);
+      @ExecuteUpdate, Self, False);
     Exit;
   end;
   WriteUpdate(AEntity, AIgnorePrimaryKeys);

@@ -122,6 +122,7 @@ type
     Target: IdOpfWorkTarget;
     IgnorePK: Boolean;
     IgnoreProps: Boolean;
+    ForceWrite: Boolean;
     Snapshot: string;
   end;
 
@@ -155,6 +156,12 @@ type
     Target: IdOpfWorkTarget;
     IgnorePK: Boolean;    // the Add/Modify AIgnorePrimaryKeys flag
     IgnoreProps: Boolean; // the Remove AIgnoreProperties flag
+    // an update the flush must run even when the values match the
+    // snapshot (the related-write entries: their executors carry the
+    // foreign-key propagation, state the snapshot cannot measure).
+    // Cleared when the statement ran; a rollback puts it back with the
+    // registration
+    ForceWrite: Boolean;
     // The delete phase marks its executed entries and hands them over
     // to their journal record in a pass after the walk (removing them
     // inside the ascending walk would shift the indexes above the walk
@@ -294,9 +301,16 @@ type
     procedure EnqueueInsert(AEntity: TObject; AClass: TClass;
       AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject);
     procedure EnqueueUpdate(AEntity: TObject; AClass: TClass;
-      AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject);
+      AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject;
+      AForceWrite: Boolean);
     procedure EnqueueDelete(AEntity: TObject; AClass: TClass;
       AIgnoreProps: Boolean; AExec: TdWorkExec; AOwner: TObject);
+    // Moves the pending entry of AEntity before the pending entry of
+    // ABefore (see IdOpfWorkQueue.MoveEntryBefore): the related-write
+    // saves re-order their entries, so a BelongsTo target's key stands
+    // before the owner's statement and a to-many child's statement runs
+    // after the owner's, no matter which of the two was queued first
+    procedure MoveEntryBefore(AEntity, ABefore: TObject);
     // Drops every entry enqueued by AOwner (called by a session OPF's
     // destructor: its entries call its methods and must not outlive it)
     procedure DropEntriesOf(AOwner: TObject);
@@ -836,6 +850,7 @@ begin
   Result.Target := Target;
   Result.IgnorePK := IgnorePK;
   Result.IgnoreProps := IgnoreProps;
+  Result.ForceWrite := ForceWrite;
   Result.Snapshot := Snapshot;
 end;
 
@@ -847,6 +862,7 @@ begin
   Target := ARegistration.Target;
   IgnorePK := ARegistration.IgnorePK;
   IgnoreProps := ARegistration.IgnoreProps;
+  ForceWrite := ARegistration.ForceWrite;
   Snapshot := ARegistration.Snapshot;
 end;
 
@@ -939,9 +955,12 @@ begin
   begin
     // a membership from here on: clean against what the statement wrote
     // (not against what an OnUpdated handler changed afterwards), and
-    // its dirty updates write the non-key columns only, like Modify
+    // its dirty updates write the non-key columns only, like Modify.
+    // The forced flag dies with the operation: what the next Flush
+    // writes is the ordinary dirty check's business
     AEntry.Kind := wkTrack;
     AEntry.IgnorePK := True;
+    AEntry.ForceWrite := False;
     AEntry.Snapshot := Baseline(AEntry);
     // ...through the UPDATE executor: an insert's entry carried the
     // INSERT one until now, and the membership writes its later changes
@@ -1029,7 +1048,13 @@ begin
       fpDirty:
         if E.Kind in [wkTrack, wkUpdate] then
         begin
-          if dSnapshotValues(E.Entity) <> E.Snapshot then
+          // a forced update (the related-write entries) runs whatever
+          // the values say: its executor carries the foreign-key
+          // propagation - side effects the snapshot cannot measure, and
+          // the only writer of an unchanged child's owner key
+          if E.ForceWrite and (E.Kind = wkUpdate) then
+            RunStatement(E, E.Kind, E.IgnorePK, False)
+          else if dSnapshotValues(E.Entity) <> E.Snapshot then
             RunStatement(E, E.Kind, E.IgnorePK, False)
           else if E.Kind = wkUpdate then
           begin
@@ -1037,6 +1062,7 @@ begin
             // persistent membership, which keeps watching
             E.Kind := wkTrack;
             E.IgnorePK := True;
+            E.ForceWrite := False;
           end;
         end;
       fpDelete:
@@ -1108,7 +1134,8 @@ begin
 end;
 
 procedure TdUnitOfWork.EnqueueUpdate(AEntity: TObject; AClass: TClass;
-  AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject);
+  AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject;
+  AForceWrite: Boolean);
 var
   E: TdWorkEntry;
 begin
@@ -1126,6 +1153,11 @@ begin
   FillTarget(E, AOwner);
   E.IgnorePK := AIgnorePK;
   E.IgnoreProps := False;
+  // once forced, forced until written: a later plain registration of
+  // the same pending write must not un-mark it (the forced run carries
+  // the executor's side effects, not only the values)
+  if AForceWrite then
+    E.ForceWrite := True;
   // a fresh registration snapshots the values now (register first, then
   // edit); an existing membership keeps its baseline snapshot, so the
   // dirt measured at the flush is the dirt since it was first registered
@@ -1137,6 +1169,7 @@ procedure TdUnitOfWork.EnqueueDelete(AEntity: TObject; AClass: TClass;
   AIgnoreProps: Boolean; AExec: TdWorkExec; AOwner: TObject);
 var
   E: TdWorkEntry;
+  At: Integer;
 begin
   if AEntity = nil then
     raise EdOpf.Create('Delete: the entity is not assigned.');
@@ -1168,6 +1201,55 @@ begin
   E.Done := False; // the flush marks it after the statement runs
   // a delete carries no values baseline
   E.Snapshot := '';
+  // the delete order is the order the deletes were requested in, not
+  // the order the entities were first registered: an owner tracked or
+  // inserted long before its cascade queued the children would
+  // otherwise sit ahead of them and delete first, breaking the foreign
+  // keys (and the link clears would land after the owner they clear the
+  // way for). The entry goes behind every entry the queue already
+  // holds; its Seq stays, so the Flush that is running keeps it inside
+  // its bound, and the walk's own slot recovery absorbs the shift when
+  // this runs from a write event mid-flush. The entry of the statement
+  // running right now stays where it is: the walk sits on its index
+  if E <> FExecuting then
+  begin
+    At := FEntries.IndexOf(E);
+    if At >= 0 then
+    begin
+      FEntries.FreeObjects := False;
+      FEntries.Delete(At);
+      FEntries.FreeObjects := True;
+      FEntries.Add(E);
+    end;
+  end;
+end;
+
+procedure TdUnitOfWork.MoveEntryBefore(AEntity, ABefore: TObject);
+var
+  E, B: TdWorkEntry;
+  At, Before: Integer;
+begin
+  if (AEntity = nil) or (ABefore = nil) then
+    Exit;
+  E := EntryOf(AEntity, AEntity.ClassType, False);
+  // nothing queued (yet), or the entry is the statement running now -
+  // the walk sits on its index, the order stands
+  if (E = nil) or (E = FExecuting) then
+    Exit;
+  B := EntryOf(ABefore, ABefore.ClassType, False);
+  if (B = nil) or (B = E) then
+    Exit;
+  At := FEntries.IndexOf(E);
+  Before := FEntries.IndexOf(B);
+  // already ahead, or one of the two is parked out of the list (an
+  // executed delete held by its journal record): the relative order the
+  // phases need stands
+  if (At < 0) or (Before < 0) or (At <= Before) then
+    Exit;
+  FEntries.FreeObjects := False;
+  FEntries.Delete(At);
+  FEntries.FreeObjects := True;
+  FEntries.Insert(Before, E);
 end;
 
 procedure TdUnitOfWork.DropEntriesOf(AOwner: TObject);
@@ -1618,7 +1700,7 @@ begin
   // resolve first, enqueue second: see Track
   Target := FindWorkTarget(AEntity.ClassType, Opf);
   FWork.EnqueueUpdate(AEntity, AEntity.ClassType, True,
-    Target.UpdateExecutor, Opf);
+    Target.UpdateExecutor, Opf, False);
 end;
 
 procedure TdGSession.Delete(AEntity: TObject);

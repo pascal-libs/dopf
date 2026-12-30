@@ -518,17 +518,23 @@ type
     the UPDATE and the DELETE is built from APrimaryKeys (the class
     metadata's primary keys): a key component the class does not publish
     cannot carry its value and is refused with EdSqlBuilder, like the
-    eager loader refuses a partially published composite key. }
+    eager loader refuses a partially published composite key. AFieldQuote
+    quotes every column name with the OPF's own FieldQuote, exactly like
+    the typed builders quote theirs; '' (the default) leaves the names
+    bare. }
   TdRelationWriteBuilder = class(TdObject)
   public
     class function InsertSql(AClass: TClass; const ATable: string;
       const APrimaryKeys: TStrings;
-      const AIgnorePrimaryKeys: Boolean): string;
+      const AIgnorePrimaryKeys: Boolean;
+      const AFieldQuote: String = ''): string;
     class function UpdateSql(AClass: TClass; const ATable: string;
       const APrimaryKeys: TStrings;
-      const AIgnorePrimaryKeys: Boolean): string;
+      const AIgnorePrimaryKeys: Boolean;
+      const AFieldQuote: String = ''): string;
     class function DeleteSql(AClass: TClass; const ATable: string;
-      const APrimaryKeys: TStrings): string;
+      const APrimaryKeys: TStrings;
+      const AFieldQuote: String = ''): string;
   end;
 
 var
@@ -1388,7 +1394,7 @@ end;
 
 class function TdRelationWriteBuilder.InsertSql(AClass: TClass;
   const ATable: string; const APrimaryKeys: TStrings;
-  const AIgnorePrimaryKeys: Boolean): string;
+  const AIgnorePrimaryKeys: Boolean; const AFieldQuote: String): string;
 var
   Props: PPropList;
   Count, I: Integer;
@@ -1406,7 +1412,7 @@ begin
     begin
       if AIgnorePrimaryKeys and (APrimaryKeys.IndexOf(Props^[I]^.Name) > -1) then
         Continue;
-      FS := FS + Props^[I]^.Name + ', ';
+      FS := FS + AFieldQuote + Props^[I]^.Name + AFieldQuote + ', ';
       PS := PS + ':' + Props^[I]^.Name + ', ';
     end;
   finally
@@ -1424,7 +1430,7 @@ end;
 
 class function TdRelationWriteBuilder.UpdateSql(AClass: TClass;
   const ATable: string; const APrimaryKeys: TStrings;
-  const AIgnorePrimaryKeys: Boolean): string;
+  const AIgnorePrimaryKeys: Boolean; const AFieldQuote: String): string;
 var
   Props: PPropList;
   Count, I: Integer;
@@ -1449,11 +1455,11 @@ begin
         // update by the remaining components alone, updating rows it
         // cannot tell apart - refused, like the eager loader refuses a
         // partially published composite key
-        PS := PS + N + ' = :' + N + ' AND ';
+        PS := PS + AFieldQuote + N + AFieldQuote + ' = :' + N + ' AND ';
         if AIgnorePrimaryKeys then
           Continue;
       end;
-      FS := FS + N + ' = :' + N + ', ';
+      FS := FS + AFieldQuote + N + AFieldQuote + ' = :' + N + ', ';
     end;
   finally
     FreeMem(Props);
@@ -1469,7 +1475,8 @@ begin
 end;
 
 class function TdRelationWriteBuilder.DeleteSql(AClass: TClass;
-  const ATable: string; const APrimaryKeys: TStrings): string;
+  const ATable: string; const APrimaryKeys: TStrings;
+  const AFieldQuote: String): string;
 var
   Props: PPropList;
   Count, I: Integer;
@@ -1484,7 +1491,8 @@ begin
     PS := '';
     for I := 0 to Pred(Count) do
       if APrimaryKeys.IndexOf(Props^[I]^.Name) > -1 then
-        PS := PS + Props^[I]^.Name + ' = :' + Props^[I]^.Name + ' AND ';
+        PS := PS + AFieldQuote + Props^[I]^.Name + AFieldQuote + ' = :' +
+          Props^[I]^.Name + ' AND ';
   finally
     FreeMem(Props);
   end;

@@ -316,6 +316,11 @@ type
     FOwner: TObject;             // the owner entity of the call, not owned
     FConnection: T1;
     FUseUtf8: Boolean;
+    // the OPF's FieldQuote, handed to the class-driven statement builder:
+    // the columns it names are quoted exactly like the typed writes quote
+    // theirs (a reserved-word column must not break one path and not the
+    // other)
+    FFieldQuote: string;
     FIdentityMap: IdOpfIdentityMap;
     // the failure the last executor call recorded instead of raising it,
     // read back through TakeFailure by the work queue (see TdGOpf)
@@ -385,11 +390,12 @@ type
     // AConnection is the OPF's connection, AUseUtf8 its query's codec
     // setting, AIdentityMap the OPF's identity map (nil outside a
     // session), ARelation the declaration served, AOwner the owner entity
-    // of the call - the relation and the entity live longer than the
-    // target and are not owned by it
+    // of the call, AFieldQuote the OPF's FieldQuote for the statements -
+    // the relation and the entity live longer than the target and are
+    // not owned by it
     constructor Create(AConnection: T1; const AUseUtf8: Boolean;
       AIdentityMap: IdOpfIdentityMap; ARelation: TdRelationInfo;
-      AOwner: TObject);
+      AOwner: TObject; const AFieldQuote: string);
     // The immediate write: runs the body directly, the exceptions fly
     // like they do out of Add/Modify; AInsert carries the key decision
     procedure WriteNow(AEntity: TObject; const AInsert: Boolean);
@@ -676,7 +682,13 @@ type
     // TdRelatedWriteTarget's executors, the link sync as one entry of the
     // delete phase (the diff runs last of a Flush and recomputes itself
     // from the database, so it sees the keys the same Flush's inserts have
-    // just read back and re-runs cleanly after a rollback). The write
+    // just read back and re-runs cleanly after a rollback). The queue
+    // keeps the entries in the order the keys need - a BelongsTo target's
+    // statement runs before its owner's, the children's after it,
+    // whatever was queued first - and a child whose values did not change
+    // since its registration is written all the same: its executor
+    // carries the foreign-key propagation, which the flush cannot see in
+    // the values. The write
     // events fire for the main entity only, the children carry the
     // identity-map maintenance with their writes.
     procedure SaveWithRelations(AEntity: T3);
@@ -1343,11 +1355,12 @@ end;
 
 constructor TdRelatedWriteTarget.Create(AConnection: T1;
   const AUseUtf8: Boolean; AIdentityMap: IdOpfIdentityMap;
-  ARelation: TdRelationInfo; AOwner: TObject);
+  ARelation: TdRelationInfo; AOwner: TObject; const AFieldQuote: string);
 begin
   inherited Create;
   FConnection := AConnection;
   FUseUtf8 := AUseUtf8;
+  FFieldQuote := AFieldQuote;
   FIdentityMap := AIdentityMap;
   FRelation := ARelation;
   FOwner := AOwner;
@@ -1491,7 +1504,7 @@ begin
   Q := T2.Create(FConnection);
   try
     Q.SQL.Text := TdRelationWriteBuilder.InsertSql(AEntity.ClassType,
-      TargetTable, Meta.PrimaryKeys, AIgnorePK);
+      TargetTable, Meta.PrimaryKeys, AIgnorePK, FFieldQuote);
     dSetParams(AEntity, Q.Params, FUseUtf8);
     Q.Execute;
     FStatementEpoch := FConnection.TransactionsEnded;
@@ -1533,7 +1546,7 @@ begin
   Q := T2.Create(FConnection);
   try
     Q.SQL.Text := TdRelationWriteBuilder.UpdateSql(AEntity.ClassType,
-      TargetTable, Meta.PrimaryKeys, AIgnorePK);
+      TargetTable, Meta.PrimaryKeys, AIgnorePK, FFieldQuote);
     dSetParams(AEntity, Q.Params, FUseUtf8);
     Q.Execute;
     FStatementEpoch := FConnection.TransactionsEnded;
@@ -1559,7 +1572,7 @@ begin
     // published, the builder refuses otherwise) - AIgnoreProps is the
     // queue entry's payload and stays unused: a delete deletes by key
     Q.SQL.Text := TdRelationWriteBuilder.DeleteSql(AEntity.ClassType,
-      TargetTable, Meta.PrimaryKeys);
+      TargetTable, Meta.PrimaryKeys, FFieldQuote);
     dSetParams(AEntity, Q.Params, FUseUtf8);
     Q.Execute;
     FStatementEpoch := FConnection.TransactionsEnded;
@@ -3334,7 +3347,7 @@ begin
   else
     Key := '';
   Target := TRelatedTarget.Create(Connection, Query.UseUtf8, IdentityMap,
-    ARelation, AOwner);
+    ARelation, AOwner, FieldQuote);
   if Deferred then
   begin
     // the target must outlive the call - its executors run at Flush
@@ -3343,8 +3356,23 @@ begin
       WorkQueue.EnqueueInsert(AChild, AChild.ClassType, True,
         Target.InsertExecutor, Target)
     else
+      // forced: the executor carries the foreign-key propagation, and
+      // an unchanged existing child (its values match the snapshot the
+      // queue took) would skip its statement and lose the key - the
+      // owner's reference or the child's foreign key never lands
       WorkQueue.EnqueueUpdate(AChild, AChild.ClassType, True,
-        Target.UpdateExecutor, Target);
+        Target.UpdateExecutor, Target, True);
+    // the phases run the entries in the queue's order, and the keys
+    // need a specific one: a BelongsTo target's statement must run
+    // before its owner's (the owner's statement writes the reference it
+    // propagates), a to-many child's after the owner's (it propagates
+    // the owner's key). Whoever was queued first, the pair is ordered
+    // here; an entry that is not queued at all (the owner write still
+    // ahead of this call, say) leaves the enqueue order as it is
+    if ARelation.RelationType = rtManyToOne then
+      WorkQueue.MoveEntryBefore(AChild, AOwner)
+    else
+      WorkQueue.MoveEntryBefore(AOwner, AChild);
   end
   else
   begin
@@ -3398,7 +3426,7 @@ var
   Target: TRelatedTarget;
 begin
   Target := TRelatedTarget.Create(Connection, Query.UseUtf8, IdentityMap,
-    ARelation, AOwner);
+    ARelation, AOwner, FieldQuote);
   if (WorkQueue <> nil) and WorkQueue.GetDeferred then
   begin
     // the target must outlive the call - its executor runs at Flush, in
@@ -3452,10 +3480,16 @@ var
   Key, TargetTableName, ParamName, ChildKey: string;
   Q: T2;
   Child: TObject;
+  OwnRows: Boolean;
   I, Idx: Integer;
 begin
   if not Supports(AEntity, IdRelationalEntity, RelEntity) then
     Exit; // a plain entity carries no relation map: nothing to walk
+  // without an identity map every row instance the walk resolves is a
+  // fresh one nobody owns: it dies here, once its delete has run (or
+  // queued). With a map the instance belongs to the map - tracked or
+  // resolved - and the map frees it
+  OwnRows := IdentityMap = nil;
   Meta := TdMetadataRegistry.MetadataFor(AEntity.ClassType);
   for I := 0 to Meta.Relations.Count - 1 do
   begin
@@ -3497,6 +3531,12 @@ begin
                 CascadeInto(Child, AVisited);
                 DeleteChild(RelInfo, Child, AEntity);
               end;
+              // the walk's own instance dies with its delete stated (or
+              // queued - a deferred walk always runs under a session,
+              // whose map owns the instances); a row met over two paths
+              // was skipped above and dies just the same
+              if OwnRows then
+                Child.Free;
               Q.Next;
             end;
           finally

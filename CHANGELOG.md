@@ -10,6 +10,38 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- The deferred relation writes keep their key and delete order in every queue
+  shape. EnqueueDelete moves the entry to the end of the queue when a delete is
+  requested: the delete order is the request order, not the order the entities
+  were first registered - an owner tracked or inserted before its cascade queued
+  the children used to delete first and break the foreign keys. The entry keeps
+  its Seq (the running Flush still reaches it), the walk's own slot recovery
+  absorbs the shift, and the entry of the statement executing right now stays
+  where the walk sits on it. The related-write updates are forced writes:
+  EnqueueUpdate carries an AForceWrite flag, and an unchanged existing child -
+  its values matching the snapshot the queue took - used to skip its statement
+  at Flush, so the owner key never landed, a BelongsTo target left the owner's
+  reference empty, and the edits made before SaveWithRelations on an untracked
+  child were lost. The flag dies when the statement ran, travels through the
+  rollback journal with the registration, and once forced stays forced until
+  written. TdUnitOfWork gains MoveEntryBefore: SaveChild puts its BelongsTo
+  target's entry before the owner's and the to-many child's after the owner's,
+  so a save over an owner already sitting in the queue lands the keys in the
+  same Flush. CascadeInto frees the row instances it resolved when no identity
+  map owns them (the session-less cascade leaked one fresh instance per row),
+  and the relation write statements quote their column names with the OPF's
+  FieldQuote - TdRelationWriteBuilder takes an AFieldQuote argument like the
+  typed builders, so a reserved-word column breaks neither write path. The
+  README (both languages) now says the relational OPFs' SaveWithRelations /
+  DeleteWithCascade follow Deferred on the session - the old "a session does
+  not offer it" contradicted the code and the tests. Five tests pin the fixes:
+  the cascade over a tracked owner with foreign_keys enforced (through the
+  connection's Params - SQLdb applies the pragma at connect time, while a
+  pragma sent as a statement is a no-op inside its auto-started transaction),
+  the unchanged HasMany child's foreign key and pre-call edit, the BelongsTo
+  target of a tracked owner and of a queued insert, and the quoted statement
+  golden.
+
 - The relation write targets compile on Linux: the hand-implemented IInterface of
   the COM IdOpfWorkTarget (QueryInterface/_AddRef/_Release on
   TdRelatedWriteTarget and TdLinkSyncTarget) declared its methods stdcall, which

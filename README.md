@@ -348,7 +348,11 @@ Loading:
   back, and the owner's reference property takes that key when it is still unset),
   then the main entity (the insert-or-update rule of `Save`), then the HasOne
   targets and the to-many children with the owner's key carried into their unset
-  foreign-key properties, each saved by its own key decision. Children absent from
+  foreign-key properties, each saved by its own key decision. The propagation only
+  fills a still-unset property: a reference (or foreign key) the caller assigned
+  deliberately is never overwritten — replacing the BelongsTo target of an owner
+  whose reference is already set saves the new target and leaves the owner pointing
+  at the old one. Children absent from
   a loaded list are never deleted. A BelongsToMany relation syncs its link table to
   exactly the loaded list — the semantics of Django's `.set()`: missing pairs are
   added, surplus pairs are removed per pair, existing ones are never touched; a
@@ -359,7 +363,12 @@ Loading:
   OPF is needed for a target class. Under a deferred session everything queues: the
   children through their write targets, the link sync as one entry of the delete
   phase — the diff recomputes itself at Flush, so it sees the keys the same flush's
-  inserts have just read back (see *Deferred writes*).
+  inserts have just read back (see *Deferred writes*). The queue keeps the entries
+  in the order the keys need — a BelongsTo target's statement runs before its
+  owner's, the children's after it, whatever was queued first — and a child whose
+  values did not change since its registration is written all the same: its
+  executor carries the foreign-key propagation, which the flush cannot see in the
+  values.
 - `DeleteWithCascade` deletes the entity's row and, over the declared relations,
   everything that hangs off it in the database. The owner must carry a key (an
   unset one refuses with `EdOpf` — the relations are resolved by it). The walk
@@ -372,8 +381,10 @@ Loading:
   `ON DELETE` rules, rows met over two paths die once and a cycle of relations ends
   at the visited set. Under a deferred session the loads run at once and the
   deletes queue — grandchildren, children and owner land in the delete phase in
-  that order. Wrap the call in a transaction (`RunInTransaction` or the session)
-  when atomicity matters: the cascade runs no transaction management of its own.
+  that order, and the delete order is the order the deletes were requested in, so
+  an owner the session registered long before its cascade still deletes last. Wrap
+  the call in a transaction (`RunInTransaction` or the session) when atomicity
+  matters: the cascade runs no transaction management of its own.
 
 The section below covers `LoadWith`, the one-query eager JOIN of the HasMany/HasOne/
 BelongsTo relations; `BelongsToMany` loads through the lazy and the batch loaders only.
@@ -888,8 +899,15 @@ The rules, in detail:
 - `SaveWithRelations` follows `Deferred` like `Add`/`Modify`: under a
   deferred session it registers the main entity's write — an insert, or
   an update that the dirty check measures like a queued `Update` (so
-  register first, then edit) — and `Flush` runs it. `DeleteWithCascade`
-  belongs to the plain relational OPFs; a session does not offer it.
+  register first, then edit) — and `Flush` runs the whole graph: the
+  children's writes and the link syncs queue the same way, in the order
+  the keys need (a BelongsTo target before its owner, the children after
+  it, an unchanged child written all the same — its executor carries the
+  foreign-key propagation). `DeleteWithCascade` queues through the
+  relational entity OPFs the same way: the loads run at once, the child
+  deletes and link clears queue, the owner's row goes last. The session
+  itself has no `SaveWithRelations`/`DeleteWithCascade` methods: call
+  them on the relational entity OPF the session handed out.
 
 ### The ownership contract
 

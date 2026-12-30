@@ -50,6 +50,7 @@ type
   published
     procedure TestInsertSqlWithoutKeys;
     procedure TestInsertSqlWithKeys;
+    procedure TestQuotedColumnSql;
     procedure TestUpdateSql;
     procedure TestDeleteSql;
     procedure TestUnpublishedKeyRefused;
@@ -222,6 +223,26 @@ begin
   try
     AssertEquals('INSERT INTO person (id, name) VALUES (:id, :name)',
       TdRelationWriteBuilder.InsertSql(TPerson, 'person', Pks, False));
+  finally
+    Pks.Free;
+  end;
+end;
+
+procedure TTestRelationWriteBuilder.TestQuotedColumnSql;
+var
+  Pks: TStringList;
+begin
+  // the OPF's FieldQuote reaches the class-driven statements: a
+  // reserved-word column survives the relation writes exactly like it
+  // survives the typed ones ('' keeps the names bare, the shape above)
+  Pks := PersonPks;
+  try
+    AssertEquals('INSERT INTO person ("id", "name") VALUES (:id, :name)',
+      TdRelationWriteBuilder.InsertSql(TPerson, 'person', Pks, False, '"'));
+    AssertEquals('UPDATE person SET "name" = :name WHERE "id" = :id',
+      TdRelationWriteBuilder.UpdateSql(TPerson, 'person', Pks, True, '"'));
+    AssertEquals('DELETE FROM person WHERE "id" = :id',
+      TdRelationWriteBuilder.DeleteSql(TPerson, 'person', Pks, '"'));
   finally
     Pks.Free;
   end;
