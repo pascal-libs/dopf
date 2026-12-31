@@ -343,17 +343,101 @@ Loading:
   typed, non-owning `TFPGObjectList<T>` view of the list — entries of another class
   are skipped — that is the caller's to free.
   `demos/relations` builds typed `TFPGObjectList<T>` accessors on them.
-- `SaveWithRelations` writes the main entity only — an insert for an unset key, an
-  update for any other value — and does not save the related entities (a TODO in the
-  source). Under a deferred session it queues like `Add`/`Modify` (see
-  *Deferred writes*).
-- `DeleteWithCascade` removes the main row; the cascade over the relations is not
-  implemented yet (a TODO in the source) — delete the children yourself or let the
-  database's `ON DELETE CASCADE` do it.
+- `SaveWithRelations` writes the whole graph the loaded relation values describe.
+  The BelongsTo targets save first (a new one inserts with its generated key read
+  back, and the owner's reference property takes that key when it is still unset),
+  then the main entity (the insert-or-update rule of `Save`), then the HasOne
+  targets and the to-many children with the owner's key carried into their unset
+  foreign-key properties, each saved by its own key decision. The propagation only
+  fills a still-unset property: a reference (or foreign key) the caller assigned
+  deliberately is never overwritten — replacing the BelongsTo target of an owner
+  whose reference is already set saves the new target and leaves the owner pointing
+  at the old one. The key itself travels through the child's published property
+  whose name is the declaration's foreign key — the same string the loads join
+  the target's column by — so the target class must publish that property, and
+  under the name convention (a column spells its property lowercased) the key
+  lands in exactly the column the declaration names; the BelongsTo side mirrors
+  it, the target's key landing in the owner's property the declaration's local
+  key names. A class publishing no property of that name receives no key: the
+  propagation silently skips it and the row is written without it — spell the
+  property like the column (the test fixture declares `personid` over the
+  property `PersonId`; the name match ignores case). Children absent from
+  a loaded list are never deleted. A BelongsToMany relation syncs its link table to
+  exactly the loaded list — the semantics of Django's `.set()`: missing pairs are
+  added, surplus pairs are removed per pair, existing ones are never touched; a
+  relation whose value is nil syncs nothing (never loaded, never assigned — no
+  intent), an empty loaded list is an explicit "no links". A target whose key stays
+  unknown after its write refuses with `EdOpf`. The targets are written over
+  class-driven statements: they must inherit `TdRelationalEntity`, and no session
+  OPF is needed for a target class. Under a deferred session everything queues: the
+  children through their write targets, the link sync as one entry of the delete
+  phase — the diff recomputes itself at Flush, so it sees the keys the same flush's
+  inserts have just read back (see *Deferred writes*). The queue keeps the entries
+  in the order the keys need: the save registers its pairs as dependencies the
+  Flush honors before it runs (a BelongsTo target's statement before its owner's,
+  the children's after it, whatever was queued first — ordering one pair cannot
+  break the order an earlier pair established), a child whose values did not
+  change since its registration is written all the same (its executor carries the
+  foreign-key propagation, which the flush cannot see in the values), and one
+  child shared by several owners gets every owner its key — two orders over one
+  BelongsTo target are two calls on the same write target, not two executors
+  replacing each other. The write target is the relation declaration's, not the
+  child instance's: its statements write that declaration's own table, and the
+  child instance is not a reuse key (it dies with its flush, a new object can
+  take its address). One pending write serves one table: relations whose
+  declarations resolve to the same table share the child's single queued entry
+  (the one statement serves every pair), and a second relation whose table
+  differs refuses with `EdOpf` — and the refusal walks the whole graph BEFORE
+  the call queues anything, so a failed save leaves nothing of itself in the
+  queue (no half-written graph for the next Flush to commit). Relation values
+  RETAIN their objects: an object several entities carry (two orders over one
+  BelongsTo target) or one entity carries under several names lives until its
+  LAST holder releases it — freeing the first owner does not free it and the
+  deferred writes still read it whole; do not `Free` such an object behind the
+  holders' backs (destroy the owning entities, or `UnloadRelation` first). A
+  to-many list that owns its children hands them to the registry at its first
+  retain: every element the list held is retained too, so an instance two
+  lists carry (two persons whose Tags hold one Tag) dies at its LAST holder
+  as well, and the list frees no children of its own anymore — objects added
+  to it afterwards are the adder's to free, and an object removed from it
+  stays alive until the holder entities release the list. A session's list
+  keeps its `OwnsObjects=False` (the identity map owns the children) and is
+  left as it is. The registry is serialised process-wide: entities of
+  different threads retain and release their values through one lock.
+  Freeing a relational OPF before the Flush takes the key pairs it registered
+  out of every entry and journal record they sit on and drops its own queued
+  entries with it — unless another OPF's pairs are still on them: a pending
+  entry hands its statement over to the target the surviving pair names, and
+  an executed statement's journal record hands itself over the same way, so a
+  rollback of the open transaction replays the shared child's insert through
+  the surviving target instead of losing it. A rollback requeues the executed
+  deletes in the order their statements ran, so the cascade's children still
+  delete before their owner on the re-run, and takes the keys the flush's
+  propagation wrote into owners' unset reference properties back: a retried
+  write re-propagates the retried rows' keys instead of carrying a
+  rolled-back row's key (otherwise the foreign keys make the retry fail
+  loudly, and without them it writes a dangling reference).
+- `DeleteWithCascade` deletes the entity's row and, over the declared relations,
+  everything that hangs off it in the database. The owner must carry a key (an
+  unset one refuses with `EdOpf` — the relations are resolved by it). The walk
+  reads the database, not the loaded relation values: every HasMany/HasOne relation
+  whose target inherits `TdRelationalEntity` has its rows loaded (the lazy loader's
+  own SELECT), recursed into depth-first and deleted post-order — the deepest rows
+  go first, the owner's row last, through `Remove`. Every BelongsToMany relation of
+  every deleted row clears its link rows (the target rows live on), every BelongsTo
+  target is left alone, a plain-target relation is left to the database's own
+  `ON DELETE` rules, rows met over two paths die once and a cycle of relations ends
+  at the visited set. Under a deferred session the loads run at once and the
+  deletes queue — grandchildren, children and owner land in the delete phase in
+  that order, and the delete order is the order the deletes were requested in, so
+  an owner the session registered long before its cascade still deletes last; a
+  rollback requeues them in that same order, and the re-run deletes the children
+  before the owner again. Wrap
+  the call in a transaction (`RunInTransaction` or the session) when atomicity
+  matters: the cascade runs no transaction management of its own.
 
-The section below covers `LoadWith`, the one-query eager JOIN of the HasMany/HasOne
-relations; `BelongsTo` and `BelongsToMany` load through the lazy and the batch loaders
-only.
+The section below covers `LoadWith`, the one-query eager JOIN of the HasMany/HasOne/
+BelongsTo relations; `BelongsToMany` loads through the lazy and the batch loaders only.
 
 ## Eager loading (JOIN)
 
@@ -387,10 +471,13 @@ opf.LoadWith(persons, ['Orders'], params, 'person.name like :name');
 
 Semantics and limits:
 
-- Only HasMany (one-to-many) and HasOne (one-to-one) relations are eager
-  joined. BelongsTo and BelongsToMany have no single-join shape - load
-  them with `LoadRelationForList`, the one-query `WHERE ... IN (...)`
-  batch loader.
+- Only HasMany (one-to-many), HasOne (one-to-one) and BelongsTo (many-to-one)
+  relations are eager joined — all three join one target table by one key pair
+  (a BelongsTo leg joins `ON` the target's key column = the owner's reference
+  column, the declaration's own sides). BelongsToMany has no single-join shape -
+  load it with `LoadRelationForList`, the one-query `WHERE ... IN (...)`
+  batch loader. A BelongsTo child loads like a HasOne one: entity-owned, not
+  identity-map tracked, the first matching row wins.
 - `LoadWith` reads the relations from the class' shared metadata, so the
   entity class must inherit `TdRelationalEntity`, and so must the target
   of every requested relation - plain targets load with `LoadRelation`
@@ -738,11 +825,16 @@ away (the default stays immediate — nothing changes until you opt in).
 The queue lives on the session next to the identity map, and `Flush`
 replays it: the queued inserts, then the dirty-checked entities (only
 those whose values differ from the snapshot taken at registration), then
-the deletes. Each phase keeps the enqueue order, so writes with
+the deletes. Each phase runs in the order Flush sorts the queue into —
+the dependencies the related-write saves registered first, the enqueue
+order between them — so writes with
 foreign-key dependencies between them hold — a parent queued before its
-child inserts first, a child queued before its parent deletes first.
-The write events (`OnUpdating`/`OnUpdated`) and the identity-map
-maintenance fire at Flush, when the write really happens.
+child inserts first, a child queued before its parent deletes first, a
+BelongsTo target updates before its owner's statement reads the
+reference it propagates. Entries the write events (`OnUpdating`/
+`OnUpdated`) create mid-flush go to the next Flush, wherever in the
+queue they sit; the identity-map
+maintenance fires at Flush, when the write really happens.
 
 ```pascal
 Sess := TdSQLdbSession.Create(con);
@@ -859,11 +951,27 @@ The rules, in detail:
   still open (a rollback would put those back): the entries call the
   OPF's own write methods and must not outlive it. The entity instances
   themselves stay with the session. Work of other session OPFs survives.
+  A relational OPF's key pairs (the hand-offs its relation saves
+  registered) die with it the same way: they leave the pending entries
+  and the journals, and an entry two OPFs share survives the OPF that
+  queued it when the other's pairs are still on it — a pending entry
+  hands its statement over to the surviving pair's target, and so does
+  the journal record of a statement that already ran into the open
+  transaction: a rollback then replays the shared write through the
+  surviving target instead of losing it.
 - `SaveWithRelations` follows `Deferred` like `Add`/`Modify`: under a
   deferred session it registers the main entity's write — an insert, or
   an update that the dirty check measures like a queued `Update` (so
-  register first, then edit) — and `Flush` runs it. `DeleteWithCascade`
-  belongs to the plain relational OPFs; a session does not offer it.
+  register first, then edit) — and `Flush` runs the whole graph: the
+  children's writes and the link syncs queue the same way, and the key
+  pairs register as dependencies (a BelongsTo target before its owner,
+  the children after it, an unchanged child written all the same — its
+  executor carries the
+  foreign-key propagation). `DeleteWithCascade` queues through the
+  relational entity OPFs the same way: the loads run at once, the child
+  deletes and link clears queue, the owner's row goes last. The session
+  itself has no `SaveWithRelations`/`DeleteWithCascade` methods: call
+  them on the relational entity OPF the session handed out.
 
 ### The ownership contract
 

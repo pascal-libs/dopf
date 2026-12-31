@@ -475,9 +475,25 @@ type
     // the Add flag (the primary key may come back from the database)
     procedure EnqueueInsert(AEntity: TObject; AClass: TClass;
       AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject);
-    // Queues an UPDATE of AEntity (executed at Flush, dirty-checked)
+    // Queues an UPDATE of AEntity (executed at Flush, dirty-checked).
+    // AForceWrite marks a write the flush must run even when the values
+    // match the snapshot taken here: an executor can carry side effects
+    // its entity's values cannot show - the related-write targets
+    // propagate the foreign keys at execution time, and an unchanged
+    // existing child must still be written for its key to land
     procedure EnqueueUpdate(AEntity: TObject; AClass: TClass;
-      AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject);
+      AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject;
+      AForceWrite: Boolean);
+    // Orders the pending entry of AFirst before the pending entry of
+    // AThen at the next Flush: the pair becomes a dependency the flush
+    // honors in its running order, whatever shape the queue's list
+    // holds - a statement whose key propagation feeds another entity's
+    // statement must run ahead of it, and ordering one pair cannot
+    // break the order an earlier pair established. An entry missing on
+    // either side (nothing queued, or already executed) registers
+    // nothing: the entry the save creates later joins the queue behind
+    // the entries this call made, which is the order the pair needs
+    procedure OrderBefore(AFirst, AThen: TObject);
     // Queues a DELETE of AEntity (executed at Flush, never dirty-checked)
     procedure EnqueueDelete(AEntity: TObject; AClass: TClass;
       AIgnoreProps: Boolean; AExec: TdWorkExec; AOwner: TObject);
@@ -485,6 +501,43 @@ type
     // takes its queued work with it (the entries call AOwner's write
     // methods and must not outlive it)
     procedure DropEntriesOf(AOwner: TObject);
+    // The write context of AEntity's pending entry (nil when nothing is
+    // queued, or its statement already consumed it): the write context
+    // is where a related-write save registers the key hand-offs its
+    // statement must perform - the relation declaration served and the
+    // owner entity of the call. One context per entity serves every
+    // call that queued it, whatever OPF made the call: the queue holds
+    // one entry per entity, and a second executor replacing the first
+    // would drop the first call's hand-offs if they lived anywhere
+    // else. Opaque to the queue - the related-write layer creates the
+    // context, appends to it and reads it back at execution (see
+    // IdOpfStatementContext)
+    function WriteContextOf(AEntity: TObject): TObject;
+    // Attaches AContext to the pending entry of AEntity, which owns it
+    // from here: the statement consumes it (the journal of the open
+    // transaction keeps it for a rollback), a delete transition drops
+    // it (a delete propagates no keys), the queue frees it with the
+    // entry. WriteContextOf must be consulted first - the context the
+    // entry already carries serves every caller, and replacing it is
+    // refused
+    procedure SetWriteContext(AEntity: TObject; AContext: TObject);
+    // Retires a dying write target of the related-write layer (an OPF
+    // freed before Flush - its targets die with it): the key hand-offs
+    // AOwner registered (see WriteContextOf) leave every pending
+    // entry's context and every journal record a rollback may restore,
+    // and the entries AOwner queued either drop with it - like
+    // DropEntriesOf drops them - or, when their context still carries
+    // hand-offs another target registered, hand their pending statement
+    // over to the first surviving pair's target: its executors run the
+    // entry from here on, and its declaration names the table the
+    // surviving pairs name too. A journal record of AOwner whose
+    // context still carries surviving pairs hands itself over the same
+    // way: the statement it ran (the shared child's insert) is the one
+    // the surviving pairs fed from, so a rollback replays it through
+    // the surviving target instead of losing the insert for good - and
+    // the entry the statement closed into is re-armed to the surviving
+    // executor while it waits for that rollback
+    procedure RetireEntriesOf(AOwner: TObject);
   end;
 
   { IdOpfWorkTarget - the executor factory the session reads when a unit
@@ -521,6 +574,54 @@ type
     // statement into the next one. The queue journals it, so a rollback
     // restores the statements of the transaction it ends alone
     function StatementEpoch: Integer;
+  end;
+
+  { TdWorkContext - the base class of the write contexts a work entry
+    carries (see IdOpfWorkQueue.WriteContextOf). The queue treats the
+    context as an opaque object through its lifecycle - hand it to the
+    executor's owner, consume it when the statement ran, keep it in the
+    journal of the open transaction for a rollback - and names it as a
+    class, not an interface: the rollback's restore is the one call that
+    reaches into it, and a class stands under every {$interfaces} mode
+    without an IInterface of its own }
+  TdWorkContext = class(TdObject)
+  public
+    // A rollback restoring several statements' contexts into one
+    // pending entry (an insert and the update that followed it) merges
+    // instead of replacing: AppendFrom adds every hand-off of AContext
+    // (a context of the same entry, of a statement that ran earlier)
+    // this context does not carry yet
+    procedure AppendFrom(AContext: TdWorkContext); virtual; abstract;
+    // A dying write target takes its hand-offs back (see
+    // IdOpfWorkQueue.RetireEntriesOf): removes the pairs AOwner
+    // registered and returns the owner tag of the first pair that
+    // remains - the target an entry of AOwner can hand its pending
+    // statement over to; nil when nothing remains. The base class
+    // carries no pairs: nothing to remove, nobody to hand over to
+    function RetireOwnerPairs(AOwner: TObject): TObject; virtual;
+    // A rollback of the transaction the statement wrote in takes the
+    // keys the statement's propagation wrote into owners' reference
+    // properties back: the rows they name are undone, and a retried
+    // owner write must not carry a rolled-back row's key (with the
+    // foreign keys enforced the retry fails loudly, without them it
+    // writes a dangling reference). The base class wrote nothing:
+    // nothing to undo
+    procedure UndoPropagatedReferences; virtual;
+  end;
+
+  { IdOpfStatementContext - the hand-off of a queued statement's write
+    context to its executor's owner: the work queue calls it on the
+    entry's write target right before the executor runs (the context of
+    the entry at that moment, nil included - a target whose earlier
+    statement consumed the pairs must not re-run them at a later
+    statement of the same entry). Implemented by the targets whose
+    executors read the context; a target without it runs its statements
+    without one. AContext is owned by the caller (the entry, or the
+    journal record of the transaction being rolled back); the target
+    borrows it for the one statement }
+  IdOpfStatementContext = interface
+    ['{F9B0A0A5-FA70-4BFF-8AA6-11F9EDBC89F1}']
+    procedure SetStatementContext(AContext: TObject);
   end;
 
   { TdGOpf }
@@ -938,6 +1039,21 @@ procedure TdLogger.LogFmt(const AType: TdLogType; const AMsg: string;
   const AArgs: array of const);
 begin
   Log(AType, Format(AMsg, AArgs));
+end;
+
+{ TdWorkContext }
+
+function TdWorkContext.RetireOwnerPairs(AOwner: TObject): TObject;
+begin
+  // no pairs of its own: nothing to remove, nobody to hand an entry
+  // over to (the related-write context overrides this)
+  Result := nil;
+end;
+
+procedure TdWorkContext.UndoPropagatedReferences;
+begin
+  // nothing of its own was written (the related-write context
+  // overrides this)
 end;
 
 { TdConnectionBroker }
@@ -3079,7 +3195,7 @@ begin
   if (FWorkQueue <> nil) and FWorkQueue.GetDeferred then
   begin
     FWorkQueue.EnqueueUpdate(AEntity, T3, AIgnorePrimaryKeys,
-      @ExecuteUpdate, Self);
+      @ExecuteUpdate, Self, False);
     Exit;
   end;
   WriteUpdate(AEntity, AIgnorePrimaryKeys);

@@ -60,6 +60,92 @@ type
   TPlainUowOrderOpf = specialize TdGSQLdbEntityOpf<TUowOrder>;
   // the relational session OPF: the lazy relation loader for the person
   TUowPersonRelOpf = specialize TdGSQLdbRelationalSessionOpf<TUowPerson>;
+  // the relational session OPF of the order (the deferred BelongsTo test)
+  TUowOrderRelOpf = specialize TdGSQLdbRelationalSessionOpf<TUowOrder>;
+
+  { TUowTag - the BelongsToMany target of the deferred link-sync test }
+  TUowTag = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+  end;
+
+  { TUowLine - the HasMany child of the tracked-child ordering test: the
+    child the test tracks BEFORE its owner's save queues the owner }
+  TUowLine = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FInvoiceId: Int64;
+    FQty: Int64;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property InvoiceId: Int64 read FInvoiceId write FInvoiceId;
+    property Qty: Int64 read FQty write FQty;
+  end;
+
+  TLineUowOpf = specialize TdGSQLdbSessionOpf<TUowLine>;
+
+  { TUowInvoice - the owner of the tracked-child ordering test: it
+    carries both shapes the test needs, a BelongsTo target (an existing
+    person) and the HasMany lines (one tracked before the save). Its own
+    fixture, not the order's: the person cascade recurses into every
+    relation of the rows it deletes, and an extra relation on the order
+    would send the cascade tests after a table they never create }
+  TUowInvoice = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FPersonId: Int64;
+    FTotal: Double;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property PersonId: Int64 read FPersonId write FPersonId;
+    property Total: Double read FTotal write FTotal;
+  end;
+
+  TInvoiceUowOpf = specialize TdGSQLdbRelationalSessionOpf<TUowInvoice>;
+
+  { TUowStaff - the shared target class of the two-tables refusal test:
+    the shop's two relations name it through DIFFERENT tables }
+  TUowStaff = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+  end;
+
+  { TUowShop - the owner of the two-tables refusal test: Manager and
+    Cleaner are two declarations of the same target class, one per
+    table - the shape whose columns can coincide and hide a write that
+    went into the wrong one }
+  TUowShop = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FTitle: string;
+    FManagerId: Int64;
+    FCleanerId: Int64;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Title: string read FTitle write FTitle;
+    property ManagerId: Int64 read FManagerId write FManagerId;
+    property CleanerId: Int64 read FCleanerId write FCleanerId;
+  end;
+
+  TShopUowOpf = specialize TdGSQLdbRelationalSessionOpf<TUowShop>;
 
   { EUowCallback - raised by the write-event handlers of the tests, a
     class of their own so the tests can tell the callback error from
@@ -78,10 +164,17 @@ type
     FCallbackCalls: Integer; // calls of the "once" handlers so far
     FPendingEntity: TObject; // the queued insert DeletePendingOnce deletes
     FFreeOpf: TObject; // the session OPF FreeOrderOpfOnce frees
+    // the invoice OPF the failing scope of the executed-insert hand-over
+    // test frees between its flush and its rollback
+    FScopeInvoiceOpf: TInvoiceUowOpf;
     FTracked: TPersonUowOpf.TEntities; // the loaded rows of the scope tests
     // the rows FlushCommitDirectFlushAndRaise flushes on either side
     // of its direct commit
     FScopeFirst, FScopeSecond: TUowPerson;
+    // the entities TrackNewAndRemoveOldOnce acts on: the fresh person it
+    // tracks (an entry of the next Flush) and the tracked one whose
+    // delete queues behind that fresh entry
+    FEventNew, FEventOld: TUowPerson;
     function PersonOpf: TPersonUowOpf;
     procedure CountQuery(const AType: TdLogType; const AMsg: string);
     // Counts every statement from here on and keeps its text (FQueries)
@@ -101,6 +194,9 @@ type
     // The row AId as the database holds it, through a session-less OPF
     procedure LoadPersonFromDb(AId: Int64; out AName: string;
       out AAmount: Double);
+    // The first column of ASql's first row as an integer (the row-count
+    // and pair assertions of the relation tests)
+    function DbScalar(const ASql: string): Int64;
     // The OnUpdating/OnUpdated handlers of the callback tests - each
     // acts on its FIRST call only, so the statements it causes get
     // through: RaiseOnce raises EUowCallback; the others touch the
@@ -117,6 +213,10 @@ type
     // queues a delete of the tracked 'First' row again - its delete
     // has already run by then
     procedure ReDeleteFirstOnSecondCall(Sender: TObject);
+    // on its first call tracks FEventNew (an entry of the next Flush)
+    // and deletes FEventOld - whose delete queues BEHIND the fresh
+    // entry, and the running Flush must still reach it
+    procedure TrackNewAndRemoveOldOnce(Sender: TObject);
     // renames the entity the event was fired for
     procedure TouchSenderOnce(Sender: TObject);
     // changes the amount of the entity the event was fired for
@@ -134,6 +234,9 @@ type
     // what the scope does before it ends
     procedure JustFlush;
     procedure FlushAndRaise;
+    // flushes, frees the invoice OPF of the hand-over test, then fails:
+    // the OPF dies inside the transaction its flush wrote into
+    procedure FlushFreeInvoiceOpfAndRaise;
     // flushes the queued insert of FScopeFirst, commits through the
     // connection directly, queues and flushes the insert of
     // FScopeSecond, then fails
@@ -217,7 +320,28 @@ type
     procedure TestSaveDeferredInsert;
     procedure TestSaveDeferredUpdate;
     procedure TestFreeingRelationalOpfDropsItsQueuedWork;
+    procedure TestDeferredSaveWithRelationsWritesChildrenAtFlush;
+    procedure TestDeferredBelongsToChildKeyReachesOwnerAtFlush;
+    procedure TestDeferredLinkSyncRunsAfterChildInserts;
+    procedure TestDeferredCascadeQueuesChildrenThenOwner;
+    procedure TestDeferredCascadeRegisteredOwnerDeletesChildrenFirst;
+    procedure TestDeferredSaveWritesUnchangedChildForeignKey;
+    procedure TestDeferredBelongsToExistingTargetReachesTrackedOwner;
+    procedure TestDeferredBelongsToTargetBeforeQueuedInsert;
+    procedure TestScopeRollbackRequeuesCascadeInDeleteOrder;
+    procedure TestSharedBelongsToTargetReachesBothOwners;
+    procedure TestSaveFlushThenCascadeKeepsDeleteOrder;
+    procedure TestFlushedPairsDieWithTheirFlush;
+    procedure TestSharedTargetAcrossTwoOpfsServesBothOwners;
+    procedure TestFreedEntryOwnerHandsSharedTargetOver;
+    procedure TestFreedPairOwnerPurgesItsPairs;
+    procedure TestFreedSharedValueOutlivesItsFirstOwner;
+    procedure TestFreedOpfHandsExecutedInsertToSurvivor;
+    procedure TestSharedChildThroughTwoTablesRefuses;
+    procedure TestTrackedChildKeepsTargetBeforeOwner;
+    procedure TestEventQueuedDeleteBehindNewEntryRuns;
     procedure TestScopeRollbackRestoresFlushedInsert;
+    procedure TestScopeRollbackRestoresFlushedRelationWrite;
     procedure TestScopeRollbackRestoresFlushedUpdate;
     procedure TestScopeRollbackRequeuesFlushedDelete;
     procedure TestScopeRollbackKeepsUnflushedWork;
@@ -235,6 +359,8 @@ type
     procedure TestScopeLeavesWhatItsBodyApplied;
     procedure TestScopeRollbackRestoresInsertBeforeItsUpdate;
     procedure TestFreeingOpfDropsItsExecutedWork;
+    procedure TestSharedListElementOutlivesItsFirstList;
+    procedure TestRollbackClearsPropagatedReference;
   end;
 
 implementation
@@ -244,11 +370,54 @@ begin
   // a to-many to a plain (non-relational) target: the lazy loader must
   // load it without relational metadata (see the plain-target test)
   HasMany('Notes', TUowPlainNote, 'uownotes', 'personid', 'id');
+  // the relations the deferred SaveWithRelations tests write: relational
+  // children that carry the owner key, and a BelongsToMany whose link
+  // table is synced at Flush
+  HasMany('Orders', TUowOrder, 'uoworder', 'personid', 'id');
+  BelongsToMany('Tags', TUowTag, 'uowtags', 'uowpersontags', 'tagid', 'personid', 'id');
 end;
 
 procedure TUowOrder.ConfigureRelations(ARelations: TdRelationList);
 begin
-  // no relations of its own
+  // the deferred BelongsTo test saves an order whose Person value is a
+  // brand-new person: the child row goes first and its generated key
+  // reaches the order's personid
+  BelongsTo('Person', TUowPerson, 'uowperson', 'id', 'personid');
+end;
+
+{ TUowLine - the HasMany child of the tracked-child ordering test }
+procedure TUowLine.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the invoice names this relation from its side
+end;
+
+{ TUowInvoice - the owner of the tracked-child ordering test }
+procedure TUowInvoice.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // the pair the test orders: an existing BelongsTo target whose write
+  // must run before the invoice's, and a HasMany child the test tracks
+  // before the save queues the invoice
+  BelongsTo('Person', TUowPerson, 'uowperson', 'id', 'personid');
+  HasMany('Lines', TUowLine, 'uowline', 'invoiceid', 'id');
+end;
+
+{ TUowTag - the BelongsToMany target of the deferred link-sync test }
+procedure TUowTag.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the person names this relation from its side
+end;
+
+{ TUowStaff - the shared target class of the two-tables refusal test }
+procedure TUowStaff.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the shop names this class from its side
+end;
+
+{ TUowShop - its two relations share the target class through two tables }
+procedure TUowShop.ConfigureRelations(ARelations: TdRelationList);
+begin
+  BelongsTo('Manager', TUowStaff, 'uowstaff', 'id', 'managerid');
+  BelongsTo('Cleaner', TUowStaff, 'uowstaffer', 'id', 'cleanerid');
 end;
 
 procedure TTestSessionUow.SetUp;
@@ -447,6 +616,16 @@ begin
   Inc(FCallbackCalls);
   if FCallbackCalls = 2 then
     FSess.Delete(FindTracked('First'));
+end;
+
+procedure TTestSessionUow.TrackNewAndRemoveOldOnce(Sender: TObject);
+begin
+  Inc(FCallbackCalls);
+  if FCallbackCalls = 1 then
+  begin
+    FSess.Track(FEventNew);
+    FSess.Delete(FEventOld);
+  end;
 end;
 
 procedure TTestSessionUow.TouchSenderOnce(Sender: TObject);
@@ -1815,6 +1994,20 @@ begin
   raise EUowCallback.Create('abort the scope');
 end;
 
+procedure TTestSessionUow.FlushFreeInvoiceOpfAndRaise;
+begin
+  FSess.Flush;
+  // the invoice OPF dies inside the transaction its flush just wrote
+  // into: its executed person insert must survive the scope's rollback
+  // through the surviving OPF's target (the record hand-over). The
+  // entity is detached first - the person it holds is the order's
+  // relation value too, and the test frees the entities at the end
+  FScopeInvoiceOpf.Entity := nil;
+  FScopeInvoiceOpf.Free;
+  FScopeInvoiceOpf := nil;
+  raise EUowCallback.Create('abort the scope');
+end;
+
 procedure TTestSessionUow.FlushCommitDirectFlushAndRaise;
 begin
   FSess.Flush; // the insert of FScopeFirst: the transaction the commit ends
@@ -1893,6 +2086,1361 @@ end;
 
 { A scope that rolls back }
 
+function TTestSessionUow.DbScalar(const ASql: string): Int64;
+var
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text := ASql;
+    Q.Open;
+    Result := Q.Fields[0].AsLargeInt;
+  finally
+    Q.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestDeferredSaveWithRelationsWritesChildrenAtFlush;
+var
+  RelOpf: TUowPersonRelOpf;
+  Orders: TObjectList;
+  Order: TUowOrder;
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Name := 'With Children';
+  Orders := TObjectList.Create(True);
+  Order := TUowOrder.Create;
+  Order.Amount := 42.5;
+  Orders.Add(Order);
+  Order := TUowOrder.Create;
+  Order.Amount := 11.0;
+  Orders.Add(Order);
+  RelOpf.Entity.SetRelationValue('Orders', Orders);
+  StartCounting;
+  RelOpf.SaveWithRelations;
+  AssertEquals('no SQL ran while deferred', 0, ExecutedCount);
+  AssertOrderCount(0, 'nothing is in the database yet');
+  FSess.Flush;
+  // the person INSERT ran before the children INSERTs: their personid
+  // carries the key the person row got on its own insert
+  AssertTrue('person insert before children',
+    SqlIndex('INSERT INTO uowperson') < SqlIndex('INSERT INTO uoworder'));
+  AssertTrue('the DB key lands in the queued entity', RelOpf.Entity.Id > 0);
+  AssertOrderCount(2, 'both children are in the database');
+  AssertEquals('a child carries the owner key', RelOpf.Entity.Id,
+    DbScalar('select personid from uoworder where amount > 40'));
+  AssertEquals('no further statements', 3, SqlCount('INSERT INTO'));
+end;
+
+procedure TTestSessionUow.TestDeferredBelongsToChildKeyReachesOwnerAtFlush;
+var
+  OrderOpf: TUowOrderRelOpf;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  OrderOpf.Entity.Amount := 5.0;
+  Person := TUowPerson.Create;
+  Person.Name := 'Parent';
+  // the BelongsTo value rides the relation storage, not a published
+  // property - SetRelationValue is how the loaders put it there too
+  OrderOpf.Entity.SetRelationValue('Person', Person);
+  StartCounting;
+  OrderOpf.SaveWithRelations;
+  AssertEquals('no SQL ran while deferred', 0, ExecutedCount);
+  AssertPersonCount(0, 'nothing is in the database yet');
+  FSess.Flush;
+  // the child person INSERT ran before the owner order INSERT: the
+  // order's personid carries the person's generated key
+  AssertTrue('person insert before order',
+    SqlIndex('INSERT INTO uowperson') < SqlIndex('INSERT INTO uoworder'));
+  AssertTrue('the person row got a key', Person.Id > 0);
+  AssertEquals('one order row', 1, DbScalar('select count(*) from uoworder'));
+  AssertEquals('the order row references the person key', Person.Id,
+    DbScalar('select personid from uoworder'));
+end;
+
+procedure TTestSessionUow.TestDeferredLinkSyncRunsAfterChildInserts;
+var
+  RelOpf: TUowPersonRelOpf;
+  Tags: TObjectList;
+  Tag: TUowTag;
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text := 'create table uowtags (id integer primary key, name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowpersontags (personid integer not null, ' +
+      'tagid integer not null, primary key (personid, tagid))';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowtags (id, name) values (1, ''a''), (2, ''b'')';
+    Q.Execute;
+    // two pre-existing pairs of owner row 1: the loaded list keeps the
+    // first, the sync removes the second at Flush
+    Q.SQL.Text :=
+      'insert into uowpersontags (personid, tagid) values (1, 1), (1, 2)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Name := 'Tagged';
+  Tags := TObjectList.Create(True);
+  Tag := TUowTag.Create;
+  Tag.Id := 1;
+  Tag.Name := 'a';
+  Tags.Add(Tag);
+  RelOpf.Entity.SetRelationValue('Tags', Tags);
+  StartCounting;
+  RelOpf.SaveWithRelations;
+  AssertEquals('no SQL ran while deferred', 0, ExecutedCount);
+  FSess.Flush;
+  // the sync rides the delete phase: its statements run after the
+  // person's INSERT of the same Flush
+  AssertTrue('link sync after the owner insert',
+    SqlIndex('INSERT INTO uowperson') < SqlIndex('delete from uowpersontags'));
+  // the surplus pair went, the kept pair and the target rows stay
+  AssertEquals('one pair left', 1,
+    DbScalar('select count(*) from uowpersontags'));
+  AssertEquals('the kept pair is tag 1', 1,
+    DbScalar('select count(*) from uowpersontags where tagid = 1'));
+  AssertEquals('the target rows are untouched', 2,
+    DbScalar('select count(*) from uowtags'));
+end;
+
+procedure TTestSessionUow.TestDeferredCascadeQueuesChildrenThenOwner;
+var
+  RelOpf: TUowPersonRelOpf;
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    // the person's BelongsToMany relation: the cascade clears its link
+    // rows, the target rows live on
+    Q.SQL.Text := 'create table uowtags (id integer primary key, name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowpersontags (personid integer not null, ' +
+      'tagid integer not null, primary key (personid, tagid))';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowtags (id, name) values (1, ''a'')';
+    Q.Execute;
+    Q.SQL.Text :=
+      'insert into uowpersontags (personid, tagid) values (1, 1)';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowperson (id, name) values (1, ''Cascaded'')';
+    Q.Execute;
+    Q.SQL.Text :=
+      'insert into uoworder (id, personid, amount) values (1, 1, 10), (2, 1, 20)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Id := 1;
+  StartCounting;
+  RelOpf.DeleteWithCascade;
+  // the cascade walk loads the children at once (the database is what a
+  // cascade deletes by) - one SELECT ran - but no write went out: the
+  // deletes queue like every deferred write
+  AssertEquals('the children were loaded', 1, SqlCount('SELECT'));
+  AssertEquals('no writes ran while deferred', 0,
+    SqlCount('DELETE FROM') + SqlCount('INSERT INTO') + SqlCount('UPDATE'));
+  AssertEquals('the owner row is still there', 1,
+    DbScalar('select count(*) from uowperson'));
+  AssertEquals('the children are still there', 2,
+    DbScalar('select count(*) from uoworder'));
+  FSess.Flush;
+  // the children's deletes ran before the owner's: the delete phase
+  // keeps the enqueue order, and the walk enqueued deepest first
+  AssertTrue('children delete before owner',
+    SqlIndex('DELETE FROM uoworder') < SqlIndex('DELETE FROM uowperson'));
+  AssertEquals('the owner row is gone', 0,
+    DbScalar('select count(*) from uowperson'));
+  AssertEquals('the children are gone', 0,
+    DbScalar('select count(*) from uoworder'));
+  // the person's link rows went with the person, the tag row lives on
+  AssertEquals('the link rows are gone', 0,
+    DbScalar('select count(*) from uowpersontags'));
+  AssertEquals('the tag row lives on', 1,
+    DbScalar('select count(*) from uowtags'));
+end;
+
+procedure TTestSessionUow.TestDeferredCascadeRegisteredOwnerDeletesChildrenFirst;
+var
+  RelOpf: TUowPersonRelOpf;
+  Raw: TSQLConnector;
+  Q: TdSQLdbQuery;
+begin
+  // the review's scenario: the owner was registered before the cascade
+  // queued the children - a Track stands in for every read that left a
+  // registration behind. The queue used to keep the registration order,
+  // so the owner's DELETE ran first and the children's deletes broke on
+  // the foreign keys. The delete order is the order the deletes were
+  // requested in now, and the enforced foreign keys turn a wrong order
+  // into a failed Flush instead of a hidden wrong result. Enforcement
+  // comes from the connection's Params (SQLdb applies the pragma at
+  // connect time, outside any transaction - a pragma sent as a statement
+  // is a no-op, for every statement of the broker runs inside the
+  // auto-started transaction)
+  Raw := FCon.Broker.Connection as TSQLConnector;
+  FCon.Disconnect;
+  Raw.Params.Add('foreign_keys=ON');
+  FCon.Connect;
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    // the reconnect above opened a fresh in-memory database: the
+    // fixture tables of SetUp are gone, the schema comes back here
+    Q.SQL.Text :=
+      'create table uowperson (id integer primary key autoincrement, ' +
+      'name varchar(100), amount double)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer not null references uowperson(id), amount double)';
+    Q.Execute;
+    Q.SQL.Text := 'create table uowtags (id integer primary key, name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowpersontags (personid integer not null, ' +
+      'tagid integer not null, primary key (personid, tagid))';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowtags (id, name) values (1, ''a'')';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowperson (id, name) values (1, ''Cascaded'')';
+    Q.Execute;
+    Q.SQL.Text :=
+      'insert into uoworder (id, personid, amount) values (1, 1, 10), (2, 1, 20)';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowpersontags (personid, tagid) values (1, 1)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  AssertEquals('the foreign keys are enforced', 1,
+    DbScalar('PRAGMA foreign_keys'));
+  FSess.Deferred := True;
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Id := 1;
+  // the registration that predates the cascade
+  FSess.Track(RelOpf.Entity);
+  StartCounting;
+  RelOpf.DeleteWithCascade;
+  // the cascade walk loads the children at once, no write went out: the
+  // deletes queue like every deferred write
+  AssertEquals('no writes ran while deferred', 0,
+    SqlCount('DELETE FROM') + SqlCount('INSERT INTO') + SqlCount('UPDATE'));
+  FSess.Flush;
+  AssertTrue('children delete before owner',
+    SqlIndex('DELETE FROM uoworder') < SqlIndex('DELETE FROM uowperson'));
+  AssertEquals('the owner row is gone', 0,
+    DbScalar('select count(*) from uowperson'));
+  AssertEquals('the children are gone', 0,
+    DbScalar('select count(*) from uoworder'));
+  // the link rows went before the owner too (they clear the way), the
+  // tag row lives on
+  AssertEquals('the link rows are gone', 0,
+    DbScalar('select count(*) from uowpersontags'));
+  AssertEquals('the tag row lives on', 1,
+    DbScalar('select count(*) from uowtags'));
+end;
+
+procedure TTestSessionUow.TestDeferredSaveWritesUnchangedChildForeignKey;
+var
+  RelOpf: TUowPersonRelOpf;
+  Orders: TObjectList;
+  Order: TUowOrder;
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowperson (id, name) values (1, ''Owner'')';
+    Q.Execute;
+    // an existing child row: its key is set (an update, not an insert),
+    // its foreign key is not, and its amount is one the entity below
+    // overrides before the save
+    Q.SQL.Text :=
+      'insert into uoworder (id, personid, amount) values (5, NULL, 10)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Id := 1;
+  Order := TUowOrder.Create;
+  Order.Id := 5;
+  Order.Amount := 99;
+  Orders := TObjectList.Create(True);
+  Orders.Add(Order);
+  RelOpf.Entity.SetRelationValue('Orders', Orders);
+  RelOpf.SaveWithRelations;
+  FSess.Flush;
+  // the child was queued as an update whose values matched the snapshot
+  // the queue took: the dirty check used to skip it, and the owner key
+  // never reached the row. The related writes are forced now - the
+  // executor's propagation fills the key, and the edit made before the
+  // call is written with it
+  AssertEquals('the child carries the owner key', 1,
+    DbScalar('select personid from uoworder where id = 5'));
+  AssertEquals('the child carries the pre-call edit', 99,
+    DbScalar('select amount from uoworder where id = 5'));
+end;
+
+procedure TTestSessionUow.TestDeferredBelongsToExistingTargetReachesTrackedOwner;
+var
+  OrderOpf: TUowOrderRelOpf;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    // both rows exist: the order's reference is what the save must fill
+    Q.SQL.Text := 'insert into uowperson (id, name) values (1, ''Parent'')';
+    Q.Execute;
+    Q.SQL.Text :=
+      'insert into uoworder (id, personid, amount) values (7, NULL, 5)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  OrderOpf.Entity.Id := 7;
+  OrderOpf.Entity.Amount := 5;
+  // the owner was registered before the save: its entry sits ahead of
+  // the BelongsTo target's. The queue moves the target's entry ahead of
+  // it, so the key the target's write propagates lands in the same
+  // Flush's update of the owner - an unchanged target used to be
+  // skipped by the dirty check and the reference stayed empty
+  FSess.Track(OrderOpf.Entity);
+  Person := TUowPerson.Create;
+  Person.Id := 1;
+  Person.Name := 'Parent';
+  OrderOpf.Entity.SetRelationValue('Person', Person);
+  OrderOpf.SaveWithRelations;
+  FSess.Flush;
+  AssertEquals('the order references the person', 1,
+    DbScalar('select personid from uoworder where id = 7'));
+end;
+
+procedure TTestSessionUow.TestDeferredBelongsToTargetBeforeQueuedInsert;
+var
+  OrderOpf: TUowOrderRelOpf;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+begin
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowperson (id, name) values (1, ''Parent'')';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  OrderOpf.Entity.Amount := 5.0;
+  // the owner INSERT was queued before the save: the BelongsTo target's
+  // entry moves ahead of it, so the key its write propagates reaches the
+  // owner's entity before the owner's own dirty check runs - the insert
+  // wrote no reference (the key was not in yet), the same Flush's update
+  // of the fresh membership carries it
+  OrderOpf.Add;
+  Person := TUowPerson.Create;
+  Person.Id := 1;
+  Person.Name := 'Parent';
+  OrderOpf.Entity.SetRelationValue('Person', Person);
+  OrderOpf.SaveWithRelations;
+  FSess.Flush;
+  AssertTrue('the order row got a key', OrderOpf.Entity.Id > 0);
+  AssertEquals('the order references the person', 1,
+    DbScalar('select personid from uoworder where id = ' +
+      IntToStr(OrderOpf.Entity.Id)));
+end;
+
+procedure TTestSessionUow.TestScopeRollbackRequeuesCascadeInDeleteOrder;
+var
+  RelOpf: TUowPersonRelOpf;
+  Raw: TSQLConnector;
+  Q: TdSQLdbQuery;
+begin
+  // the rollback on top of the reviewed cascade order: the cascade's
+  // Flush runs in a scope that fails - the deletes are undone and the
+  // rolled-back entries come back to the queue. The restore used to
+  // follow the creation sequence the entries kept through the moves
+  // (the owner was registered first, so its Seq is the lowest): the
+  // owner was queued ahead of its children again, and the re-run broke
+  // on the enforced foreign keys. The restore now follows the order the
+  // deletes ran in - children and link rows first, owner last
+  Raw := FCon.Broker.Connection as TSQLConnector;
+  FCon.Disconnect;
+  Raw.Params.Add('foreign_keys=ON');
+  FCon.Connect;
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    // the reconnect above opened a fresh in-memory database: the
+    // fixture tables of SetUp are gone, the schema comes back here
+    Q.SQL.Text :=
+      'create table uowperson (id integer primary key autoincrement, ' +
+      'name varchar(100), amount double)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer not null references uowperson(id), amount double)';
+    Q.Execute;
+    Q.SQL.Text := 'create table uowtags (id integer primary key, name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowpersontags (personid integer not null, ' +
+      'tagid integer not null, primary key (personid, tagid))';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowtags (id, name) values (1, ''a'')';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowperson (id, name) values (1, ''Cascaded'')';
+    Q.Execute;
+    Q.SQL.Text :=
+      'insert into uoworder (id, personid, amount) values (1, 1, 10), (2, 1, 20)';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowpersontags (personid, tagid) values (1, 1)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  AssertEquals('the foreign keys are enforced', 1,
+    DbScalar('PRAGMA foreign_keys'));
+  FSess.Deferred := True;
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Id := 1;
+  // the registration that predates the cascade
+  FSess.Track(RelOpf.Entity);
+  RelOpf.DeleteWithCascade;
+  // the deletes queue like every deferred write; the scope's Flush runs
+  // them, its failure rolls them back and puts them back into the queue
+  RunFailingScope(@FlushAndRaise);
+  // the two children, the link clear and the owner
+  AssertEquals('the rollback put the cascade back into the queue', 4,
+    FSess.PendingCount);
+  AssertEquals('the rows are back', 3,
+    DbScalar('select count(*) from uowperson') +
+    DbScalar('select count(*) from uoworder'));
+  StartCounting;
+  FSess.RunInTransaction(@JustFlush);
+  // the re-run keeps the delete order the first run had
+  AssertTrue('children delete before owner on the re-run',
+    SqlIndex('DELETE FROM uoworder') < SqlIndex('DELETE FROM uowperson'));
+  AssertTrue('the link rows clear before the owner too',
+    SqlIndex('DELETE FROM uowpersontags') < SqlIndex('DELETE FROM uowperson'));
+  AssertEquals('the owner row is gone', 0,
+    DbScalar('select count(*) from uowperson'));
+  AssertEquals('the children are gone', 0,
+    DbScalar('select count(*) from uoworder'));
+end;
+
+procedure TTestSessionUow.TestSharedBelongsToTargetReachesBothOwners;
+var
+  OrderOpf: TUowOrderRelOpf;
+  Order1, Order2: TUowOrder;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+  P1, P2: Int64;
+begin
+  // two orders share ONE person instance, each order saved with
+  // relations before the Flush: the queue holds one entry for the
+  // person (one entry per entity), and the second call's executor used
+  // to REPLACE the first call's - only the second order's reference was
+  // propagated, the first order's row was written with an empty one.
+  // The first target serves both calls now, each adding its owner to
+  // the propagations
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  Person := TUowPerson.Create;
+  Person.Name := 'Shared';
+  OrderOpf.Entity.Amount := 1;
+  OrderOpf.Entity.SetRelationValue('Person', Person);
+  OrderOpf.SaveWithRelations;
+  Order2 := TUowOrder.Create;
+  Order2.Amount := 2;
+  Order2.SetRelationValue('Person', Person);
+  // the constructor entity the assignment replaces stays reachable: it
+  // holds the shared person in its relation values, and the swap takes
+  // no ownership of it (it leaked before)
+  Order1 := OrderOpf.Entity;
+  OrderOpf.Entity := Order2;
+  OrderOpf.SaveWithRelations;
+  FSess.Flush;
+  AssertEquals('the shared person was inserted once', 1,
+    DbScalar('select count(*) from uowperson'));
+  P1 := DbScalar('select personid from uoworder where amount = 1');
+  P2 := DbScalar('select personid from uoworder where amount = 2');
+  AssertTrue('the first order carries the key', P1 > 0);
+  AssertTrue('the second order carries the key', P2 > 0);
+  AssertEquals('both orders reference the same row', P1, P2);
+  // the replaced entity is freed here: its slot releases the person,
+  // and the session's teardown - freeing the OPF with Order2 - holds
+  // the person to that release
+  Order1.Free;
+end;
+
+procedure TTestSessionUow.TestSaveFlushThenCascadeKeepsDeleteOrder;
+var
+  RelOpf: TUowPersonRelOpf;
+  OrderOpf: TOrderUowOpf;
+  Order1, Order2: TUowOrder;
+  Person2: TUowPerson;
+  Orders, Orders2: TObjectList;
+  Found: TOrderUowOpf.TEntities;
+  Raw: TSQLConnector;
+  Q: TdSQLdbQuery;
+  Base, I, IdxOrder, IdxTags, IdxPerson: Integer;
+begin
+  // the review's scenario: a save over an owner and its existing
+  // children flushed, THEN the cascade. The save had registered the
+  // "child after owner" pairs on the entries, and nothing removed them
+  // after their flush ran - the sort carried them into the delete
+  // flush, the owner's delete ran first and broke on the foreign keys.
+  // The pairs belong to the save's flush: its statements consumed them
+  // (the journal keeps them for a rollback), and a delete transition
+  // drops what is left - the delete order is the order the deletes
+  // were requested in. Enforcement comes from the connection's Params
+  // (see the cascade test above): a pragma sent as a statement is a
+  // no-op inside the transaction every broker statement runs in
+  Raw := FCon.Broker.Connection as TSQLConnector;
+  FCon.Disconnect;
+  Raw.Params.Add('foreign_keys=ON');
+  FCon.Connect;
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    // the reconnect above opened a fresh in-memory database: the
+    // fixture tables of SetUp are gone, the schema comes back here
+    Q.SQL.Text :=
+      'create table uowperson (id integer primary key autoincrement, ' +
+      'name varchar(100), amount double)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer references uowperson(id), amount double)';
+    Q.Execute;
+    Q.SQL.Text := 'create table uowtags (id integer primary key, name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowpersontags (personid integer not null, ' +
+      'tagid integer not null, primary key (personid, tagid))';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowtags (id, name) values (1, ''a'')';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowpersontags (personid, tagid) values (1, 1)';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowperson (id, name) values (1, ''Cascaded'')';
+    Q.Execute;
+    Q.SQL.Text :=
+      'insert into uoworder (id, personid, amount) values (1, NULL, 10), (2, NULL, 20)';
+    Q.Execute;
+    // a second owner with its children already linked: the same-batch
+    // phase below saves and cascades it without a Flush in between
+    Q.SQL.Text := 'insert into uowperson (id, name) values (2, ''Cascaded2'')';
+    Q.Execute;
+    Q.SQL.Text :=
+      'insert into uoworder (id, personid, amount) values (3, 2, 30), (4, 2, 40)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  AssertEquals('the foreign keys are enforced', 1,
+    DbScalar('PRAGMA foreign_keys'));
+  FSess.Deferred := True;
+  // the owner and its existing children are known to the session: each
+  // carries an entry of its own
+  OrderOpf := TOrderUowOpf.Create(FSess);
+  Order1 := TUowOrder.Create;
+  Order1.Id := 1;
+  Order1.Amount := 10;
+  Order2 := TUowOrder.Create;
+  Order2.Id := 2;
+  Order2.Amount := 20;
+  FSess.Track(Order1);
+  FSess.Track(Order2);
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  RelOpf.Entity.Id := 1;
+  RelOpf.Entity.Name := 'Cascaded';
+  // the entity owns its relation values: the list goes with it, the
+  // orders stay with the identity map that tracks them
+  Orders := TObjectList.Create(False);
+  Orders.Add(Order1);
+  Orders.Add(Order2);
+  RelOpf.Entity.SetRelationValue('Orders', Orders);
+  StartCounting;
+  RelOpf.SaveWithRelations;
+  FSess.Flush;
+  // the save's flush wrote the owner and the children, the owner's key
+  // in their foreign keys
+  AssertEquals('the children carry the owner key', 2,
+    DbScalar('select count(*) from uoworder where personid = 1'));
+  // whatever the save registered on the entries may not order the
+  // deletes of this one
+  RelOpf.DeleteWithCascade;
+  FSess.Flush;
+  AssertTrue('children delete before owner',
+    SqlIndex('DELETE FROM uoworder') < SqlIndex('DELETE FROM uowperson'));
+  AssertTrue('the link rows clear before the owner too',
+    SqlIndex('DELETE FROM uowpersontags') < SqlIndex('DELETE FROM uowperson'));
+  AssertEquals('the owner row is gone', 0,
+    DbScalar('select count(*) from uowperson where id = 1'));
+  AssertEquals('the children are gone', 0,
+    DbScalar('select count(*) from uoworder where personid = 1'));
+  AssertEquals('the link rows are gone', 0,
+    DbScalar('select count(*) from uowpersontags'));
+  AssertEquals('the tag row lives on', 1,
+    DbScalar('select count(*) from uowtags'));
+  // the same batch: the save and the cascade queued before any Flush.
+  // The loaded children carry the save's registrations - "child after
+  // owner" - and unremoved they order the owner's delete ahead of their
+  // statements, against the foreign keys. The delete transition drops
+  // what the save left on the entry: the children's deletes here ARE
+  // their save entries - the cascade resolves its rows to the tracked
+  // instances the session OPF loaded
+  Person2 := TUowPerson.Create;
+  Person2.Id := 2;
+  Person2.Name := 'Cascaded2';
+  Found := TOrderUowOpf.TEntities.Create;
+  try
+    AssertTrue('the orders load', OrderOpf.List(Found));
+    Orders2 := TObjectList.Create(False);
+    for I := 0 to Pred(Found.Count) do
+      if Found[I].PersonId = 2 then
+        Orders2.Add(Found[I]);
+    AssertEquals('the second owner children loaded', 2, Orders2.Count);
+    Person2.SetRelationValue('Orders', Orders2);
+    RelOpf.Entity := Person2;
+    RelOpf.SaveWithRelations;
+    RelOpf.DeleteWithCascade;
+    Base := FQueries.Count;
+    FSess.Flush;
+    // this batch's deletes only: the children go first, the link rows
+    // clear before the owner too
+    IdxOrder := -1;
+    IdxTags := -1;
+    IdxPerson := -1;
+    for I := Base to FQueries.Count - 1 do
+    begin
+      if (IdxOrder < 0) and (Pos('DELETE FROM uoworder', FQueries[I]) > 0) then
+        IdxOrder := I;
+      if (IdxTags < 0) and (Pos('DELETE FROM uowpersontags', FQueries[I]) > 0) then
+        IdxTags := I;
+      if (IdxPerson < 0) and (Pos('DELETE FROM uowperson WHERE', FQueries[I]) > 0) then
+        IdxPerson := I;
+    end;
+    AssertTrue('the batch deletes the children', IdxOrder >= 0);
+    AssertTrue('the batch deletes the owner', IdxPerson >= 0);
+    AssertTrue('children delete before owner in the same batch',
+      IdxOrder < IdxPerson);
+    AssertTrue('the link rows clear before the owner too', IdxTags < IdxPerson);
+    AssertEquals('the second owner row is gone', 0,
+      DbScalar('select count(*) from uowperson where id = 2'));
+    AssertEquals('its children are gone', 0,
+      DbScalar('select count(*) from uoworder where personid = 2'));
+  finally
+    Found.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestFlushedPairsDieWithTheirFlush;
+var
+  OrderOpf: TUowOrderRelOpf;
+  Order1, Order2: TUowOrder;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+begin
+  // the review's use-after-free: the write target of the shared person
+  // kept the propagation pairs of every past save - the first order's
+  // pair stayed on it after its flush ran, and a later statement of the
+  // same entry read the (possibly freed) first order through it. The
+  // pairs live on the person's work entry now and die with the
+  // statement that consumed them: the second save's flush carries only
+  // the second order's pair. The first order loses its in-memory
+  // reference before the second save - what a rollback or a reload
+  // would leave behind - and the stale pair would fill it again (the
+  // propagation writes into unset properties only), nothing may
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  Person := TUowPerson.Create;
+  Person.Name := 'Shared';
+  Order1 := OrderOpf.Entity;
+  Order1.Amount := 1;
+  Order1.SetRelationValue('Person', Person);
+  OrderOpf.SaveWithRelations;
+  FSess.Flush;
+  AssertTrue('the first order carries the key', Order1.PersonId > 0);
+  Order1.PersonId := 0;
+  // the swap detaches the first order from the OPF (the Entity setter
+  // takes no ownership of the old one): it stays with the test, and its
+  // relation values keep the person - the shared instance the second
+  // save queues under the same entry
+  Order2 := TUowOrder.Create;
+  Order2.Amount := 2;
+  Order2.SetRelationValue('Person', Person);
+  OrderOpf.Entity := Order2;
+  OrderOpf.SaveWithRelations;
+  FSess.Flush;
+  AssertEquals('the second order carries the key',
+    DbScalar('select personid from uoworder where amount = 2'),
+    DbScalar('select id from uowperson where name = ''Shared'''));
+  // the first order's reference stays unset: its pair died with the
+  // first flush. The entity is freed here - the Entity swap detached it
+  // (it leaked before): the shared person is its relation value too,
+  // and the order's death is the release that leaves the person to the
+  // second order, freed with the session's OPF at the teardown
+  AssertEquals('the flushed pair did not come back', 0, Order1.PersonId);
+  Order1.Free;
+end;
+
+procedure TTestSessionUow.TestSharedTargetAcrossTwoOpfsServesBothOwners;
+var
+  OrderOpf: TUowOrderRelOpf;
+  InvoiceOpf: TInvoiceUowOpf;
+  Order: TUowOrder;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+  P1, P2: Int64;
+begin
+  // the review's cross-OPF loss: every relational OPF owns its write
+  // targets, so two OPFs saving two owners over ONE person built two
+  // targets, and the second save replaced the first's executor on the
+  // person's one entry - the first owner's row was written with no
+  // reference. The pairs live on the person's ENTRY now: both calls
+  // append to the one context, and the one executor of the flush
+  // serves both owners. The order instance stays with the test (the
+  // Entity swap detaches it) - its relation values keep the person
+  // alive, and the invoice's entity is the one that frees it
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowinvoice (id integer primary key autoincrement, ' +
+      'personid integer, total double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  Person := TUowPerson.Create;
+  Person.Name := 'Shared';
+  Order := TUowOrder.Create;
+  Order.Amount := 1;
+  Order.SetRelationValue('Person', Person);
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  OrderOpf.Entity := Order;
+  OrderOpf.SaveWithRelations;
+  InvoiceOpf := TInvoiceUowOpf.Create(FSess);
+  InvoiceOpf.Entity.Total := 50;
+  InvoiceOpf.Entity.SetRelationValue('Person', Person);
+  InvoiceOpf.SaveWithRelations;
+  FSess.Flush;
+  AssertEquals('the shared person was inserted once', 1,
+    DbScalar('select count(*) from uowperson'));
+  P1 := DbScalar('select personid from uoworder where amount = 1');
+  P2 := DbScalar('select personid from uowinvoice where total = 50');
+  AssertTrue('the order carries the key', P1 > 0);
+  AssertTrue('the invoice carries the key', P2 > 0);
+  AssertEquals('both owners reference the same row', P1, P2);
+  // the OPF gives its slot back. The order instance was leaked before
+  // (the Entity swap detaches it) - and the shared person is its
+  // relation value, so it is freed here: its slot releases, and the
+  // invoice's entity - the session frees it at the teardown - holds
+  // the person to the end
+  OrderOpf.Entity := nil;
+  Order.Free;
+end;
+
+procedure TTestSessionUow.TestFreedEntryOwnerHandsSharedTargetOver;
+var
+  OrderOpf: TUowOrderRelOpf;
+  InvoiceOpf: TInvoiceUowOpf;
+  Order: TUowOrder;
+  Invoice2: TUowInvoice;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+  P: Int64;
+begin
+  // the review's freed-OPF shape, the one that queued the shared entry
+  // last: the entry's owner dies before the Flush, and the whole entry
+  // used to go with it - the surviving OPF's pending reference write
+  // was silently lost (the person was never inserted, the order's row
+  // was written with an empty reference). The pairs remember the write
+  // target that added them: the dying OPF's pairs leave the entry, and
+  // the entry hands its statement over to the target the surviving pair
+  // names - the person write runs, the order gets its key. The invoice
+  // is detached from its OPF first: the entity owns the person in its
+  // relation values, and its death would free the person the flush
+  // still has to write
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowinvoice (id integer primary key autoincrement, ' +
+      'personid integer, total double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  Person := TUowPerson.Create;
+  Person.Name := 'Shared';
+  Order := TUowOrder.Create;
+  Order.Amount := 1;
+  Order.SetRelationValue('Person', Person);
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  OrderOpf.Entity := Order;
+  OrderOpf.SaveWithRelations;
+  Invoice2 := TUowInvoice.Create;
+  Invoice2.Total := 50;
+  Invoice2.SetRelationValue('Person', Person);
+  InvoiceOpf := TInvoiceUowOpf.Create(FSess);
+  InvoiceOpf.Entity := Invoice2;
+  InvoiceOpf.SaveWithRelations;
+  // the invoice queued the person's entry last: its target owns it
+  InvoiceOpf.Entity := nil;
+  InvoiceOpf.Free;
+  FSess.Flush;
+  AssertEquals('the shared person was inserted once', 1,
+    DbScalar('select count(*) from uowperson'));
+  P := DbScalar('select personid from uoworder where amount = 1');
+  AssertTrue('the order carries the key', P > 0);
+  AssertEquals('the key is the person row', P,
+    DbScalar('select id from uowperson where name = ''Shared'''));
+  AssertEquals('the handed-over write reached the owner in memory', P,
+    Order.PersonId);
+  AssertEquals('the freed OPF took its invoice row with it', 0,
+    DbScalar('select count(*) from uowinvoice'));
+  // the detached entities are freed here, in the order of their
+  // retention: the person is held by the invoice and by the order (the
+  // surviving one), so the invoice's death leaves it alive and the
+  // order's - its last holder's - frees it. Nothing leaks
+  OrderOpf.Entity := nil;
+  Invoice2.Free;
+  Order.Free;
+end;
+
+procedure TTestSessionUow.TestFreedPairOwnerPurgesItsPairs;
+var
+  OrderOpf: TUowOrderRelOpf;
+  InvoiceOpf: TInvoiceUowOpf;
+  Invoice2: TUowInvoice;
+  Order: TUowOrder;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+  P: Int64;
+begin
+  // the review's freed-OPF shape, the one that queued the shared entry
+  // first: the entry itself survives (the invoice owns it now), but the
+  // first OPF's pair stayed on it - the flush read the first order
+  // through it and wrote its key into the reference of an entity whose
+  // own write died with the OPF. The pairs remember the target that
+  // added them: a retired target's pairs leave every entry they sit on,
+  // and nothing of the dead OPF's save may reach the flush. The order
+  // is detached from its OPF before the free - the entity owns the
+  // person in its relation values, and its death would free the person
+  // the flush still has to write (the pair staleness the fix removes is
+  // the same either way: the pair references an owner whose OPF is
+  // gone, its write is gone with the OPF, nothing may read it)
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowinvoice (id integer primary key autoincrement, ' +
+      'personid integer, total double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  Person := TUowPerson.Create;
+  Person.Name := 'Shared';
+  Order := TUowOrder.Create;
+  Order.Amount := 1;
+  Order.SetRelationValue('Person', Person);
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  OrderOpf.Entity := Order;
+  OrderOpf.SaveWithRelations;
+  Invoice2 := TUowInvoice.Create;
+  Invoice2.Total := 50;
+  Invoice2.SetRelationValue('Person', Person);
+  InvoiceOpf := TInvoiceUowOpf.Create(FSess);
+  InvoiceOpf.Entity := Invoice2;
+  InvoiceOpf.SaveWithRelations;
+  // the first OPF dies with its queued write; its pair must not stay on
+  // the person's entry
+  OrderOpf.Entity := nil;
+  OrderOpf.Free;
+  FSess.Flush;
+  AssertEquals('the shared person was inserted once', 1,
+    DbScalar('select count(*) from uowperson'));
+  P := DbScalar('select id from uowperson where name = ''Shared''');
+  AssertEquals('the invoice carries the key',
+    DbScalar('select personid from uowinvoice where total = 50'), P);
+  AssertEquals('the freed OPF took its order row with it', 0,
+    DbScalar('select count(*) from uoworder'));
+  // the purged pair never propagated into the detached first order: its
+  // write died with its OPF, and a stale pair would fill the reference
+  // the flush must leave alone (the propagation writes into unset
+  // properties only, so the value would survive to the end of the test)
+  AssertEquals('the retired pair left nothing behind', 0, Order.PersonId);
+  // the detached first order is freed here (it leaked before): the
+  // shared person is its relation value too, and its death is the
+  // release that leaves the person to the invoice - freed with the
+  // session's OPF at the teardown
+  Order.Free;
+end;
+
+procedure TTestSessionUow.TestFreedSharedValueOutlivesItsFirstOwner;
+var
+  OrderOpf: TUowOrderRelOpf;
+  InvoiceOpf: TInvoiceUowOpf;
+  Order: TUowOrder;
+  Invoice: TUowInvoice;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+  P: Int64;
+begin
+  // the review's literal shape: TWO entities carry ONE person in their
+  // relation values, and the first of them dies before the Flush. The
+  // relation values own their objects, so the first death used to free
+  // the person outright - the second holder kept a dangling value, and
+  // the flush still to write the shared child read freed memory. The
+  // values are retained now: the person lives until its LAST holder
+  // dies, and the flush writes it whole
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowinvoice (id integer primary key autoincrement, ' +
+      'personid integer, total double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  Person := TUowPerson.Create;
+  Person.Name := 'Shared';
+  Order := TUowOrder.Create;
+  Order.Amount := 1;
+  Order.SetRelationValue('Person', Person);
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  OrderOpf.Entity := Order;
+  OrderOpf.SaveWithRelations;
+  Invoice := TUowInvoice.Create;
+  Invoice.Total := 50;
+  Invoice.SetRelationValue('Person', Person);
+  InvoiceOpf := TInvoiceUowOpf.Create(FSess);
+  InvoiceOpf.Entity := Invoice;
+  InvoiceOpf.SaveWithRelations;
+  // the first owner dies before the Flush: its slot releases the
+  // person, the invoice's slot keeps it alive - and the flush writes
+  // the values, not the freed memory
+  OrderOpf.Entity := nil;
+  OrderOpf.Free;
+  Order.Free;
+  FSess.Flush;
+  AssertEquals('the shared person was inserted once', 1,
+    DbScalar('select count(*) from uowperson'));
+  P := DbScalar('select personid from uowinvoice where total = 50');
+  AssertTrue('the surviving invoice carries the key', P > 0);
+  AssertEquals('the key is the person row the flush wrote', P,
+    DbScalar('select id from uowperson where name = ''Shared'''));
+  AssertEquals('the freed OPF took its order row with it', 0,
+    DbScalar('select count(*) from uoworder'));
+  // the person dies here, with its last holder - nothing leaks
+  InvoiceOpf.Entity := nil;
+  InvoiceOpf.Free;
+  Invoice.Free;
+end;
+
+procedure TTestSessionUow.TestFreedOpfHandsExecutedInsertToSurvivor;
+var
+  OrderOpf: TUowOrderRelOpf;
+  Order: TUowOrder;
+  Invoice: TUowInvoice;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+  P: Int64;
+begin
+  // the review's rollback shape: two OPFs save the shared person, the
+  // invoice's one last - its target owns the entry and its executor
+  // runs the insert. The flush runs inside a transaction scope, then
+  // the invoice OPF dies before the scope's rollback. The journal
+  // record of the person's insert used to drop with the dead target
+  // even though its context still carried the surviving OPF's pair:
+  // the rollback had nothing to restore, the retry never repeated the
+  // insert, and the surviving order carried the rolled-back row's key.
+  // The record hands itself over now: the rollback re-arms the insert
+  // through the surviving target and the retry repeats it
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowinvoice (id integer primary key autoincrement, ' +
+      'personid integer, total double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  Person := TUowPerson.Create;
+  Person.Name := 'Shared';
+  Order := TUowOrder.Create;
+  Order.Amount := 1;
+  Order.SetRelationValue('Person', Person);
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  OrderOpf.Entity := Order;
+  OrderOpf.SaveWithRelations;
+  Invoice := TUowInvoice.Create;
+  Invoice.Total := 50;
+  Invoice.SetRelationValue('Person', Person);
+  FScopeInvoiceOpf := TInvoiceUowOpf.Create(FSess);
+  FScopeInvoiceOpf.Entity := Invoice;
+  FScopeInvoiceOpf.SaveWithRelations;
+  // the flush inside the scope runs the person insert through the
+  // invoice's executor; the invoice OPF dies before the rollback
+  RunFailingScope(@FlushFreeInvoiceOpfAndRaise);
+  AssertEquals('the rollback undid the person row', 0,
+    DbScalar('select count(*) from uowperson'));
+  AssertEquals('the rollback undid the order row', 0,
+    DbScalar('select count(*) from uoworder'));
+  // the handed-over record is pending again: the person's insert AND
+  // the order's (the freed OPF's own invoice insert is gone with it)
+  AssertEquals('the person insert is queued again', 2, FSess.PendingCount);
+  StartCounting;
+  FSess.RunInTransaction(@JustFlush);
+  AssertEquals('the retry repeats the person insert', 1,
+    SqlCount('INSERT INTO uowperson'));
+  AssertEquals('the retry skips the dead OPF''s invoice insert', 0,
+    SqlCount('INSERT INTO uowinvoice'));
+  P := DbScalar('select id from uowperson where name = ''Shared''');
+  AssertTrue('the person row is there again', P > 0);
+  AssertEquals('the order row is written again', 1,
+    DbScalar('select count(*) from uoworder where amount = 1'));
+  // the queue's memberships keep the entities to the session's end;
+  // the person dies with its last holder here
+  OrderOpf.Entity := nil;
+  OrderOpf.Free;
+  Order.Free;
+  Invoice.Free;
+end;
+
+procedure TTestSessionUow.TestSharedChildThroughTwoTablesRefuses;
+var
+  ShopOpf: TShopUowOpf;
+  Staff: TUowStaff;
+  Raised: Boolean;
+  Q: TdSQLdbQuery;
+begin
+  // the review's second reuse shape: ONE staff instance is saved
+  // through TWO relations of the shop whose declarations name different
+  // tables. The write target used to be looked up by the child's
+  // ADDRESS, so the second relation reused the first one's target, and
+  // the queue's one entry served it: the second statement went into the
+  // first relation's table - silently, whenever the columns matched.
+  // The target is the relation declaration's now, and the pending-table
+  // check refuses the second save. The check walks the whole graph
+  // BEFORE the call queues anything: the refusal used to fire mid-walk,
+  // with the manager's write and the shop's own save already in the
+  // queue - the next Flush wrote half the graph of a failed call.
+  // Relations onto the same table keep sharing the entry, the way the
+  // shared-target tests above run
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uowstaff (id integer primary key autoincrement, ' +
+      'name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowstaffer (id integer primary key autoincrement, ' +
+      'name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowshop (id integer primary key autoincrement, ' +
+      'title varchar(100), managerid integer, cleanerid integer)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  ShopOpf := TShopUowOpf.Create(FSess);
+  Staff := TUowStaff.Create;
+  try
+    Staff.Name := 'Both';
+    ShopOpf.Entity.Title := 'Corner';
+    ShopOpf.Entity.SetRelationValue('Manager', Staff);
+    // the same instance as the manager's: the cleaner's save is the one
+    // that must refuse
+    ShopOpf.Entity.SetRelationValue('Cleaner', Staff);
+    Raised := False;
+    try
+      ShopOpf.SaveWithRelations;
+    except
+      on E: EdOpf do
+      begin
+        Raised := True;
+        AssertTrue('the refusal names the conflicting table',
+          (Pos('uowstaffer', E.Message) > 0) and
+          (Pos('already queues', E.Message) > 0));
+      end;
+    end;
+    AssertTrue('the second relation refused', Raised);
+    // nothing of the refused call registered - not the manager's write,
+    // not the shop's own save: the refusal fired before the walk queued
+    // anything, and the Flush has nothing of this save to run
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('the refused call queued nothing', 0,
+      SqlCount('INSERT INTO uowstaff ('));
+    AssertEquals('the refused table got nothing', 0,
+      SqlCount('INSERT INTO uowstaffer ('));
+    AssertEquals('the manager table stayed empty', 0,
+      DbScalar('select count(*) from uowstaff'));
+    AssertEquals('the refused table is empty', 0,
+      DbScalar('select count(*) from uowstaffer'));
+    AssertEquals('the shop row never queued', 0,
+      DbScalar('select count(*) from uowshop'));
+  finally
+    // the OPF frees the entity it still owns: the staff dies with it,
+    // at its LAST relation-value slot - the entity carries it under two
+    // names, both release, the object frees once (its death used to
+    // free that instance twice, so the entity stayed alive here)
+    ShopOpf.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestTrackedChildKeepsTargetBeforeOwner;
+var
+  InvoiceOpf: TInvoiceUowOpf;
+  Person: TUowPerson;
+  Line: TUowLine;
+  Lines: TObjectList;
+  Q: TdSQLdbQuery;
+begin
+  // the review's ordering shape: the to-many child was tracked BEFORE
+  // the save queued its owner's write, and the owner's BelongsTo target
+  // is an existing row. The queue holds [child, target, owner] by the
+  // time the save is done, and the owner-before-child move used to put
+  // the owner at the child's place - jumping it over the target: the
+  // owner's dirty check ran before the target's write had propagated
+  // the key into it, found no change and skipped the update - the
+  // reference never landed. The pairs are dependencies now: the target
+  // updates first, the owner's update runs on the key it propagated,
+  // the child goes last
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uowinvoice (id integer primary key autoincrement, ' +
+      'personid integer, total double)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowline (id integer primary key autoincrement, ' +
+      'invoiceid integer, qty integer)';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowperson (id, name) values (1, ''Parent'')';
+    Q.Execute;
+    Q.SQL.Text :=
+      'insert into uowinvoice (id, personid, total) values (7, NULL, 50)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'insert into uowline (id, invoiceid, qty) values (20, NULL, 3)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  // the child is registered first: its entry sits ahead of everything
+  // the save creates
+  TLineUowOpf.Create(FSess);
+  Line := TUowLine.Create;
+  Line.Id := 20;
+  Line.Qty := 3;
+  FSess.Track(Line);
+  InvoiceOpf := TInvoiceUowOpf.Create(FSess);
+  InvoiceOpf.Entity.Id := 7;
+  InvoiceOpf.Entity.Total := 50;
+  Person := TUowPerson.Create;
+  Person.Id := 1;
+  Person.Name := 'Parent';
+  InvoiceOpf.Entity.SetRelationValue('Person', Person);
+  // the entity owns its relation values (FRelationValues.OwnsObjects):
+  // the list and the line stay with the invoice, freed when the session
+  // frees the OPF's entity
+  Lines := TObjectList.Create(False);
+  Lines.Add(Line);
+  InvoiceOpf.Entity.SetRelationValue('Lines', Lines);
+  InvoiceOpf.SaveWithRelations;
+  FSess.Flush;
+  AssertEquals('the invoice references the person', 1,
+    DbScalar('select personid from uowinvoice where id = 7'));
+  AssertEquals('the line carries the owner key', 7,
+    DbScalar('select invoiceid from uowline where id = 20'));
+end;
+
+procedure TTestSessionUow.TestEventQueuedDeleteBehindNewEntryRuns;
+var
+  Q: TdSQLdbQuery;
+begin
+  // a write event that tracks a NEW entity and then requests the delete
+  // of an OLD tracked one: the delete moves its entry to the end of the
+  // queue - BEHIND the fresh entry, which the running Flush must skip
+  // (it belongs to the next one). The walk used to stop at the first
+  // such entry: the old delete never ran in this Flush, no error said
+  // so, and an Apply would have committed without it. The walk skips
+  // the next-flush entries now and reaches the delete
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'insert into uowperson (name) values (''Keeper''), (''Gone'')';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  FTracked := TPersonUowOpf.TEntities.Create;
+  try
+    AssertTrue(PersonOpf.List(FTracked));
+    // the first tracked row: dirty, its update fires the event
+    FSess.Track(FTracked[0]);
+    FTracked[0].Name := 'Changed';
+    // the second tracked row: dirty too, but its event handler deletes it
+    FSess.Track(FTracked[1]);
+    FTracked[1].Name := 'Gone';
+    FEventOld := FTracked[1];
+    FEventNew := TUowPerson.Create;
+    FEventNew.Name := 'Fresh';
+    PersonOpf.OnUpdated := @TrackNewAndRemoveOldOnce;
+    FCallbackCalls := 0;
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('the delete of the old row ran in this Flush', 1,
+      SqlCount('DELETE'));
+    AssertEquals('the old row is gone', 1,
+      DbScalar('select count(*) from uowperson'));
+    // the fresh person is a membership of the next Flush, the first row
+    // a clean one after its update
+    AssertEquals('the new person stays queued', 2, FSess.PendingCount);
+  finally
+    PersonOpf.OnUpdated := nil;
+    FreeAndNil(FTracked);
+  end;
+end;
+
 procedure TTestSessionUow.TestScopeRollbackRestoresFlushedInsert;
 begin
   // codex review round 10: a scope that flushes and then fails rolls
@@ -1912,6 +3460,49 @@ begin
   AssertEquals('the retry runs the INSERT', 1, SqlCount('INSERT'));
   AssertPersonCount(1, 'the row is in the database now');
   AssertTrue('the DB key lands in the queued entity', PersonOpf.Entity.Id > 0);
+end;
+
+procedure TTestSessionUow.TestScopeRollbackRestoresFlushedRelationWrite;
+var
+  OrderOpf: TUowOrderRelOpf;
+  Person: TUowPerson;
+  Q: TdSQLdbQuery;
+begin
+  // the relation-write shape of the scope rollback: the BelongsTo
+  // child's insert carried the key hand-offs (the write context), and
+  // the rollback's restore ADOPTED the context into the entry - the
+  // entry had none of its own. The record freed the adopted context at
+  // the journal's clear: the retry's propagation read freed memory, and
+  // the retry died inside the executor. A context the entry adopts is
+  // the entry's from then on
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  OrderOpf := TUowOrderRelOpf.Create(FSess);
+  Person := TUowPerson.Create;
+  Person.Name := 'Parent';
+  OrderOpf.Entity.Amount := 5;
+  OrderOpf.Entity.SetRelationValue('Person', Person);
+  OrderOpf.SaveWithRelations;
+  RunFailingScope(@FlushAndRaise);
+  AssertPersonCount(0, 'the rollback undid the person row');
+  StartCounting;
+  FSess.RunInTransaction(@JustFlush);
+  AssertEquals('the retry repeats the person insert', 1,
+    SqlCount('INSERT INTO uowperson'));
+  AssertTrue('the person row is there again',
+    DbScalar('select count(*) from uowperson where name = ''Parent''') = 1);
+  AssertEquals('the order row is written again', 1,
+    DbScalar('select count(*) from uoworder where amount = 5'));
 end;
 
 procedure TTestSessionUow.TestScopeRollbackRestoresFlushedUpdate;
@@ -2388,6 +3979,153 @@ begin
   finally
     E.Free;
   end;
+end;
+
+procedure TTestSessionUow.TestSharedListElementOutlivesItsFirstList;
+var
+  Q: TdSQLdbQuery;
+  RelOpf: TUowPersonRelOpf;
+  Person1, Person2: TUowPerson;
+  Tag: TUowTag;
+  Tags1, Tags2: TObjectList;
+  Ctor: TUowPerson; // the constructor entity the Entity := assignment replaces
+begin
+  // the review's list-element shape: one Tag instance sits in TWO
+  // holders' to-many lists, and the first holder dies. The registry
+  // used to retain the LIST objects only: the first person's death
+  // freed its list, the owning list freed the Tag, and the second
+  // person's list kept a freed element - its death freed the Tag
+  // again. A list that owns its children hands them to the registry
+  // now (see dRetainRelationValue): the Tag lives until its LAST
+  // holder dies, and the lists themselves are the registry's from
+  // their first retain - the test frees none of them
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uowtags (id integer primary key, name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowpersontags (personid integer not null, ' +
+      'tagid integer not null, primary key (personid, tagid))';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowtags (id, name) values (1, ''shared'')';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  Tag := TUowTag.Create;
+  Tag.Id := 1;
+  Tag.Name := 'shared';
+  Tags1 := TObjectList.Create; // the owning list a caller would build
+  Tags1.Add(Tag);
+  Tags2 := TObjectList.Create;
+  Tags2.Add(Tag);
+  Person1 := TUowPerson.Create;
+  Person1.Name := 'first';
+  Person1.SetRelationValue('Tags', Tags1);
+  Person2 := TUowPerson.Create;
+  Person2.Name := 'second';
+  Person2.SetRelationValue('Tags', Tags2);
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  Ctor := RelOpf.Entity; // the swap below takes no ownership of it
+  RelOpf.Entity := Person1;
+  RelOpf.SaveWithRelations;
+  RelOpf.Entity := Person2;
+  RelOpf.SaveWithRelations;
+  FSess.RunInTransaction(@JustFlush);
+  AssertEquals('both link rows were written', 2,
+    DbScalar('select count(*) from uowpersontags'));
+  AssertEquals('the tag row lives on, written once', 1,
+    DbScalar('select count(*) from uowtags'));
+  // the holders die: the first death releases its list (and the
+  // elements its entry took over stay alive through the second list's
+  // entry), the second death is the Tag's last release - freed once,
+  // or heaptrc reports the double
+  RelOpf.Entity := nil;
+  Ctor.Free;
+  Person1.Free;
+  Person2.Free;
+  AssertEquals('the rows stand after both holders died', 2,
+    DbScalar('select count(*) from uowpersontags'));
+end;
+
+procedure TTestSessionUow.TestRollbackClearsPropagatedReference;
+var
+  Raw: TSQLConnector;
+  Q: TdSQLdbQuery;
+  RelOpf: TUowOrderRelOpf;
+  Order: TUowOrder;
+  Person: TUowPerson;
+  Ctor: TUowOrder; // the constructor entity the Entity := assignment replaces
+  P: Int64;
+begin
+  // the review's rollback gap: the Flush propagated the saved person's
+  // key into the order's unset personid, then the scope rolled back -
+  // the rows went, the KEY STAYED on the order. The retry repeated the
+  // person insert (a new key), the propagation filled nothing (the
+  // reference was set), and the order's row carried the rolled-back
+  // row's key: with the foreign keys enforced the retry fails loudly,
+  // without them it writes a dangling reference. The rollback clears
+  // the fills now, the retry re-propagates the new key
+  Raw := FCon.Broker.Connection as TSQLConnector;
+  FCon.Disconnect;
+  Raw.Params.Add('foreign_keys=ON');
+  FCon.Connect;
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    // the reconnect opened a fresh in-memory database: the fixture
+    // tables of SetUp are gone, the schema comes back here
+    Q.SQL.Text :=
+      'create table uowperson (id integer primary key autoincrement, ' +
+      'name varchar(100), amount double)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer not null references uowperson(id), amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  AssertEquals('the foreign keys are enforced', 1,
+    DbScalar('PRAGMA foreign_keys'));
+  FSess.Deferred := True;
+  Person := TUowPerson.Create;
+  Person.Name := 'Shared';
+  Order := TUowOrder.Create;
+  Order.Amount := 1;
+  Order.SetRelationValue('Person', Person);
+  RelOpf := TUowOrderRelOpf.Create(FSess);
+  Ctor := RelOpf.Entity; // the swap below takes no ownership of it
+  RelOpf.Entity := Order;
+  RelOpf.SaveWithRelations;
+  // the flush runs inside a scope that fails: the person's and the
+  // order's rows are written, then the rollback takes them back
+  RunFailingScope(@FlushAndRaise);
+  AssertEquals('the rollback undid the person row', 0,
+    DbScalar('select count(*) from uowperson'));
+  AssertEquals('the rollback undid the order row', 0,
+    DbScalar('select count(*) from uoworder'));
+  AssertEquals('the rollback cleared the propagated reference', 0,
+    Order.PersonId);
+  // the restored statements are pending again: the retry repeats both
+  // writes, and the person's new key re-propagates into the order
+  AssertEquals('the writes are queued again', 2, FSess.PendingCount);
+  FSess.RunInTransaction(@JustFlush);
+  P := DbScalar('select id from uowperson where name = ''Shared''');
+  AssertTrue('the person row is there again', P > 0);
+  AssertEquals('the order row carries the retried person''s key', P,
+    DbScalar('select personid from uoworder'));
+  AssertEquals('the reference holds the retried key', P, Order.PersonId);
+  // the memberships keep the entities to the session's end; the person
+  // dies with its last holder here
+  RelOpf.Entity := nil;
+  Ctor.Free;
+  Order.Free;
 end;
 
 procedure TTestSessionUow.ApplyAndRaise;

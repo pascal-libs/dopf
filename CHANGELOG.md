@@ -10,6 +10,252 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- The README (both languages) spells the declaration/property contract of the
+  related-write key propagation (the Grok review of the PR #27): the save
+  writes the owner's key through the child's published property whose name is
+  the declaration's foreign key - the same string the loads join the target's
+  column by - so the target class must publish that property, and under the
+  name convention the key then lands in exactly the declared column (the
+  BelongsTo side mirrors it over the local key naming the owner's reference
+  property). The sharp edge the note records: a class publishing no property
+  of that name receives no key - the propagation silently skips it and the
+  row is written without it. No code changed; dopfrt.lpk 4.1.19.0.
+- The shared relation values are retained thread-safely, found in constant time
+  and down to their last list element, and a rollback takes the propagated keys
+  back (the PR #27 review, round 6). The retained-values registry lock was
+  broken: GRetainedLockDepth sat in a plain var where the metadata build stack's
+  twin sits in a threadvar, so a second thread reading depth > 0 skipped the
+  EnterCriticalSection and worked the registry concurrently with the holder -
+  corrupted list, desynced count, an unbalanced leave, exactly the hang the
+  review predicted. The counter is gone: a TRTLCriticalSection is re-entrant on
+  its owning thread on both platforms, and the release is nested - the last
+  slot's free runs a relational entity's destructor, which releases its own
+  values on the way down. The registry stopped scanning a TObjectList linearly
+  (every relation value of every entity passes through it, so a session loading
+  thousands of related entities paid an O(N^2) walk on the load and again on
+  the free, all under one global lock): TdRetainedTable is open addressing over
+  the retained pointer, linear probing, power-of-two buckets, backward-shift
+  deletions, grow at three quarters - find and release are O(1). A to-many list
+  that owns its children hands them to the registry at its first retain and
+  owns nothing from then on: every element dies at its last holder (one Tag
+  shared by two persons' Tags lists no longer dies at the first freed list),
+  and the takeover happens once per entry - a repeated retain only counts its
+  slot. The write context records every key the propagation wrote into an
+  owner's unset reference property (TdFilledReference, remembering the write
+  target that wrote it), and RollbackExecuted undoes them record by record
+  before the restore - a retried write re-propagates the retried rows' keys
+  instead of carrying a rolled-back row's key (with enforced foreign keys the
+  retry fails loudly, without them it writes a dangling reference). Three tests
+  pin the fixes: four threads piling their retains onto one shared value and
+  churning transient ones while the table grows, two persons' owning lists over
+  one Tag with the first holder freed before the second, and the
+  rollback-retry with foreign keys enforced; each fix was verified by reverting
+  it and watching its test fail. Tests: tests/console --all --format=plain:
+  536 run, 0 errors, 0 failures.
+- The shared relation values are retained, the different-tables refusal runs
+  ahead of the queue, and an executed insert replays after a freed OPF (the
+  PR #27 review, round 5). Relation values own their objects outright, so two
+  entities carrying one BelongsTo target died at the first holder's destroy,
+  leaving the other holders - and a deferred flush still to write the shared
+  child - on freed memory: every relation-value slot retains and releases
+  through the unit-level registry of dOpfRelations, and the object frees at its
+  last holder. The pending-table check moved out of SaveChild into
+  TdGRelationalOpf.CheckPendingWriteTables, which SaveWithRelations runs before
+  anything of the call is registered: it walks every child the call would save
+  and refuses when its pending write's table or the call's own earlier
+  relations' table differs - a refusal can no longer leave half the graph of a
+  failed save in the queue. A dying OPF's journal records hand themselves over:
+  the registration re-arms to the surviving target's executor (insert, or
+  update for a membership), TdWorkEntry.RestoreStatementState reports the
+  context it adopts into an entry that carries none, the record marks it
+  (TdWorkOp.Restored) and leaves the context to the entry - the rollback
+  restores the shared insert and the retry repeats it through the surviving
+  target. Four tests pin the fixes: the literal two-entities-one-person shape,
+  the freed-OPF executed-insert hand-over, the graph-wide pre-queue refusal,
+  and the plain rollback-retry relation write; each fix was verified by
+  reverting it and watching its test fail. Tests: tests/console
+  --all --format=plain: 533 run, 0 errors, 0 failures.
+- The deferred relation writes are keyed by their declarations and owned by
+  their OPFs (the PR #27 review, round 4). RelatedTargetOf keys the write
+  target by the relation declaration, not the child's address - the child
+  instance dies with its flush and a new object can take its address, and a
+  target found by the old pointer wrote the new save into the old declaration's
+  table; the declaration's table resolution moved onto
+  TdRelationInfo.TargetTable, a method, because FPC refuses a global generic
+  that references the unit's static symtable. One pending write serves one table: relations
+  whose declarations resolve to the same table keep sharing the child's single
+  queued entry (the one statement serves every pair), and a second relation
+  whose table differs refuses with EdOpf at the save. Every key pair remembers
+  the write target that added it (TdKeyPropagation.AddedBy): the new
+  IdOpfWorkQueue.RetireEntriesOf, called by TdGRelationalOpf.Destroy for every
+  target it owns, takes the dying OPF's pairs out of every pending entry's
+  context and every journal record a rollback may restore, drops the target's
+  own records, and hands an entry whose context still carries pairs another
+  OPF registered to the first surviving pair's target (the kind decides the
+  executor: insert, or update for the demoted membership). TdWorkContext
+  carries the purge as a virtual, so the session unit stays ignorant of what
+  the pairs mean. Three tests pin the fixes: the freed entry-owning OPF, the
+  freed pair-registering OPF, and one staff instance saved through two
+  relations whose declarations name different tables; each fix was verified by
+  reverting it and watching its test fail. Tests: tests/console
+  --all --format=plain: 530 run, 0 errors, 0 failures.
+- The key pairs and the orderings a related-write save registers move off the
+  per-OPF write targets onto the work-queue entry itself, and die with the
+  Flush that ran them (the PR #27 review, round 3). The entry carries its pairs
+  in a write context (the new opaque TdWorkContext base reached through
+  IdOpfWorkQueue.WriteContextOf/SetWriteContext) and its WaitsFor list; the
+  statement that runs consumes both into the rollback journal - the op owns
+  them there and the rollback merges them back for the re-run - so a Flush
+  leaves nothing behind: the WaitsFor edges used to survive every Flush, and
+  the owner's delete in the ordinary save/Flush/DeleteWithCascade/Flush
+  sequence sorted ahead of its children by the save's stale "children after
+  me" ordering, breaking the enforced foreign keys. EnqueueDelete drops both
+  when an entry becomes a delete - a save's orderings must not govern the
+  delete. The write targets read the pairs handed to them for the statement
+  (IdOpfStatementContext.SetStatementContext) instead of keeping their own
+  accumulating list: the old FPropagations held every owner ever registered,
+  including ones freed after their Flush, and a later Flush read freed memory;
+  and the pairs sitting on the one queue entry let two relational OPFs sharing
+  a BelongsTo target serve both owners from the first executor - each OPF kept
+  its own target before, and the second's replaced the first's. A new
+  FPurgingJournal guard keeps PurgeDependencies out of the journal while
+  CommitExecuted, RollbackExecuted and RetireEnded clear it - the
+  journal-resident WaitsFor lists widened a pre-existing dangling-read hazard.
+  Three tests pin the fixes: the two-Flush save-then-cascade with loaded
+  children and foreign keys enforced (both flushes keep the children before
+  the owner), the flushed pairs dying with their flush (a stale pair cannot
+  refill a key the caller deliberately unset), and one Person shared across
+  two relational OPFs (both rows carry the key); each fix was verified by
+  reverting it and watching its test fail.
+
+- The relation-write ordering becomes dependencies instead of queue moves, the
+  shared BelongsTo target serves every owner, and the executed deletes come back
+  from a rollback in the order they ran (the PR #27 review, round 2). The pairs
+  the related-write saves need (a BelongsTo target's statement before its owner's,
+  a to-many child's after it) are registered through the new
+  IdOpfWorkQueue.OrderBefore and the Flush sorts the queue by them before it runs
+  - stable, the list order winning the ties - where the old physical moves let
+  one pair's ordering break an earlier pair's: an owner moved ahead of its
+  to-many child jumped over the BelongsTo target standing before it, its dirty
+  check ran before the target had propagated the key into it, found no change
+  and skipped the update - the reference never landed. RunPhase skips the
+  entries of the next Flush instead of stopping at the first one: a delete an
+  event requests carries its entry to the end of the queue, behind a fresh
+  entry, and the walk used to drop the older statement from this very Flush
+  silently - an Apply would have committed without it. RollbackExecuted
+  requeues the executed deletes in their statement order (children and link
+  clears before the owner) instead of the creation sequence the entries kept
+  through the moves - the owner used to stand ahead of its children again after
+  a rollback, and the re-run broke on the enforced foreign keys. A child
+  several SaveChild calls share (two orders over one BelongsTo target) is served
+  by the write target the first call created, each call adding its owner to the
+  propagations - the queue holds one entry per entity, so the second call's
+  executor used to replace the first call's and the first order's row was
+  written with no reference. Two carried-over fixes: TdRelationWriteBuilder
+  leaves the published properties that carry no column value out of the
+  statements (an object property - a relation value or a plain object field -
+  used to become a column, failing the write of an entity publishing one; the
+  same kinds the snapshot and dSetParams skip), and CascadeInto frees the row
+  instance it resolved in a finally, so a failed walk or delete no longer leaks
+  it. Five tests pin the fixes: the cascade rolled back and re-flushed with
+  foreign keys enforced, two orders sharing one BelongsTo target, the tracked
+  child of a save whose owner has a BelongsTo target, the mid-flush event
+  tracking a new entity and deleting an old one, and the object-property golden;
+  each fix was verified by reverting it and watching its test fail. The README
+  (both languages) describes the dependency order, the shared target and the
+  rollback replay instead of the queue moves.
+
+- The deferred relation writes keep their key and delete order in every queue
+  shape. EnqueueDelete moves the entry to the end of the queue when a delete is
+  requested: the delete order is the request order, not the order the entities
+  were first registered - an owner tracked or inserted before its cascade queued
+  the children used to delete first and break the foreign keys. The entry keeps
+  its Seq (the running Flush still reaches it), the walk's own slot recovery
+  absorbs the shift, and the entry of the statement executing right now stays
+  where the walk sits on it. The related-write updates are forced writes:
+  EnqueueUpdate carries an AForceWrite flag, and an unchanged existing child -
+  its values matching the snapshot the queue took - used to skip its statement
+  at Flush, so the owner key never landed, a BelongsTo target left the owner's
+  reference empty, and the edits made before SaveWithRelations on an untracked
+  child were lost. The flag dies when the statement ran, travels through the
+  rollback journal with the registration, and once forced stays forced until
+  written. TdUnitOfWork gains MoveEntryBefore: SaveChild puts its BelongsTo
+  target's entry before the owner's and the to-many child's after the owner's,
+  so a save over an owner already sitting in the queue lands the keys in the
+  same Flush. CascadeInto frees the row instances it resolved when no identity
+  map owns them (the session-less cascade leaked one fresh instance per row),
+  and the relation write statements quote their column names with the OPF's
+  FieldQuote - TdRelationWriteBuilder takes an AFieldQuote argument like the
+  typed builders, so a reserved-word column breaks neither write path. The
+  README (both languages) now says the relational OPFs' SaveWithRelations /
+  DeleteWithCascade follow Deferred on the session - the old "a session does
+  not offer it" contradicted the code and the tests. Five tests pin the fixes:
+  the cascade over a tracked owner with foreign_keys enforced (through the
+  connection's Params - SQLdb applies the pragma at connect time, while a
+  pragma sent as a statement is a no-op inside its auto-started transaction),
+  the unchanged HasMany child's foreign key and pre-call edit, the BelongsTo
+  target of a tracked owner and of a queued insert, and the quoted statement
+  golden.
+
+- The relation write targets compile on Linux: the hand-implemented IInterface of
+  the COM IdOpfWorkTarget (QueryInterface/_AddRef/_Release on
+  TdRelatedWriteTarget and TdLinkSyncTarget) declared its methods stdcall, which
+  matches the interface on Windows only - FPC's IInterface is cdecl on the other
+  platforms and the compiler refused the classes. The three methods now take
+  stdcall under {$IFDEF WINDOWS} and cdecl elsewhere.
+
+- LoadWith eager-joins BelongsTo relations: a BelongsTo leg is a single LEFT JOIN
+  of exactly the same shape as the HasMany/HasOne ones (the target's key column =
+  the owner's reference column, the declaration's own sides), so the refusal
+  shrinks to BelongsToMany - the only relation without a single-join shape - and
+  the mixed-leg queries compose it with the other relations in one statement. The
+  child loads like a HasOne one: entity-owned, not identity-map tracked, the
+  first matching row wins, an order without an owner keeps the value unset, a
+  reloaded parent gets this load's owner in place of the previous one, and a
+  target whose row is gone leaves the relation empty. Four tests on the orders
+  fixture pin the one-query eager (an owner-less order included, the relation
+  marked loaded), the mixed BelongsTo+HasMany legs over one query, the marks and
+  the session flavor (the tracked order comes back, the gone owner leaves the
+  relation empty); the refusal test loses its BelongsTo case.
+
+- DeleteWithCascade deletes the cascade for real: the owner's key is required (an
+  unset one refuses with EdOpf - the relations are resolved by it), and the walk
+  reads the database, not the loaded relation values - every HasMany/HasOne
+  relation whose target is relational has its rows loaded behind the foreign key
+  (the lazy loader's own SELECT), recursed into depth-first and deleted
+  post-order, so the deepest rows go first and the owner's row goes last through
+  the ordinary Remove. Every BelongsToMany relation of every deleted row clears
+  its link rows (one DELETE of the owner's pairs; the target rows live on), every
+  BelongsTo target is left alone, a plain-target relation is left to the
+  database's own ON DELETE rules, rows met over two paths die once (the visited
+  set of class name + framed key) and a cycle of relations ends. Under a deferred
+  session the loads run at once and the deletes queue - grandchildren, children
+  and owner land in the delete phase in that order, the link clears among them as
+  ClearOnly jobs of the link-sync target; the entity-level facade gains the
+  argument-less DeleteWithCascade next to SaveWithRelations. The cascade runs no
+  transaction management of its own - wrap it in a transaction when atomicity
+  matters.
+
+- SaveWithRelations writes the whole graph: the BelongsTo targets save first and
+  the owner's reference property takes the target's key (only into a still-unset
+  property), the main entity writes by the rule of Save, then the HasOne targets
+  and the to-many children take the owner's key into their unset foreign-key
+  properties and save by their own key decisions - children absent from a loaded
+  list are never deleted. A BelongsToMany relation syncs its link table to exactly
+  the loaded list, the semantics of Django's `.set()`: the diff is read fresh from
+  the link table, missing pairs are inserted and surplus pairs deleted per pair,
+  existing pairs are never touched, a nil relation value syncs nothing and an
+  empty loaded list is an explicit "no links". The related entities are written
+  over class-driven statements (`TdRelationWriteBuilder` over the target class'
+  published properties and the relation's own table name, executed through
+  `TdRelatedWriteTarget`) - they must inherit `TdRelationalEntity`, and no session
+  OPF is needed for a target class. Under a deferred session everything queues:
+  the children as work-queue entries of their write targets (the foreign-key
+  propagation runs at Flush, when the keys exist), the link sync as one entry of
+  the delete phase whose diff recomputes itself at execution time - so it sees the
+  keys the same flush's inserts have read back and re-runs cleanly after a
+  rollback. The write events fire for the main entity only.
+
 - The README in Russian: `README.ru.md` mirrors the English README section
   for section — prose translated, code and identifiers untouched — with a
   language switcher at the top of both files.

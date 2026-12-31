@@ -24,6 +24,28 @@ type
     constructor Create; override;
   end;
 
+  { TNameOnly - publishes no key: the relation write builder refuses its
+    UPDATE/DELETE, the WHERE cannot carry a key value }
+  TNameOnly = class(TObject)
+  private
+    FName: string;
+  published
+    property Name: string read FName write FName;
+  end;
+
+  { TWithObject - publishes an object property besides the scalars: the
+    property has no column of its own, the statement must leave it out }
+  TWithObject = class(TObject)
+  private
+    FId: Int64;
+    FName: string;
+    FRef: TObject;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+    property Ref: TObject read FRef write FRef;
+  end;
+
   { TTestInsertBuilder }
   TTestInsertBuilder = class(TTestCase)
   published
@@ -31,6 +53,21 @@ type
     procedure TestIgnoredFieldsRejected;
     procedure TestNoFieldsRejected;
     procedure TestBuildRejectsEmptyFields;
+  end;
+
+  { TTestRelationWriteBuilder - goldens of the class-driven write
+    statements the relation saves go over }
+  TTestRelationWriteBuilder = class(TTestCase)
+  private
+    function PersonPks: TStringList;
+  published
+    procedure TestInsertSqlWithoutKeys;
+    procedure TestInsertSqlWithKeys;
+    procedure TestQuotedColumnSql;
+    procedure TestUpdateSql;
+    procedure TestDeleteSql;
+    procedure TestUnpublishedKeyRefused;
+    procedure TestObjectPropertyStaysOut;
   end;
 
 implementation
@@ -169,7 +206,143 @@ begin
   end;
 end;
 
+{ TTestRelationWriteBuilder }
+
+function TTestRelationWriteBuilder.PersonPks: TStringList;
+begin
+  Result := TStringList.Create;
+  Result.Add('Id');
+end;
+
+procedure TTestRelationWriteBuilder.TestInsertSqlWithoutKeys;
+var
+  Pks: TStringList;
+begin
+  // the generated-key insert: the primary keys stay out, the key comes
+  // back through GetLastInsertId (the Add-path shape)
+  Pks := PersonPks;
+  try
+    AssertEquals('INSERT INTO person (name) VALUES (:name)',
+      TdRelationWriteBuilder.InsertSql(TPerson, 'person', Pks, True));
+  finally
+    Pks.Free;
+  end;
+end;
+
+procedure TTestRelationWriteBuilder.TestInsertSqlWithKeys;
+var
+  Pks: TStringList;
+begin
+  Pks := PersonPks;
+  try
+    AssertEquals('INSERT INTO person (id, name) VALUES (:id, :name)',
+      TdRelationWriteBuilder.InsertSql(TPerson, 'person', Pks, False));
+  finally
+    Pks.Free;
+  end;
+end;
+
+procedure TTestRelationWriteBuilder.TestQuotedColumnSql;
+var
+  Pks: TStringList;
+begin
+  // the OPF's FieldQuote reaches the class-driven statements: a
+  // reserved-word column survives the relation writes exactly like it
+  // survives the typed ones ('' keeps the names bare, the shape above)
+  Pks := PersonPks;
+  try
+    AssertEquals('INSERT INTO person ("id", "name") VALUES (:id, :name)',
+      TdRelationWriteBuilder.InsertSql(TPerson, 'person', Pks, False, '"'));
+    AssertEquals('UPDATE person SET "name" = :name WHERE "id" = :id',
+      TdRelationWriteBuilder.UpdateSql(TPerson, 'person', Pks, True, '"'));
+    AssertEquals('DELETE FROM person WHERE "id" = :id',
+      TdRelationWriteBuilder.DeleteSql(TPerson, 'person', Pks, '"'));
+  finally
+    Pks.Free;
+  end;
+end;
+
+procedure TTestRelationWriteBuilder.TestUpdateSql;
+var
+  Pks: TStringList;
+begin
+  // the dirty-update shape: the keys leave the SET and build the WHERE,
+  // exactly like the typed Modify writes
+  Pks := PersonPks;
+  try
+    AssertEquals('UPDATE person SET name = :name WHERE id = :id',
+      TdRelationWriteBuilder.UpdateSql(TPerson, 'person', Pks, True));
+  finally
+    Pks.Free;
+  end;
+end;
+
+procedure TTestRelationWriteBuilder.TestDeleteSql;
+var
+  Pks: TStringList;
+begin
+  Pks := PersonPks;
+  try
+    AssertEquals('DELETE FROM person WHERE id = :id',
+      TdRelationWriteBuilder.DeleteSql(TPerson, 'person', Pks));
+  finally
+    Pks.Free;
+  end;
+end;
+
+procedure TTestRelationWriteBuilder.TestUnpublishedKeyRefused;
+var
+  Pks: TStringList;
+begin
+  // a key component the class does not publish cannot carry its value:
+  // the WHERE would update by the remaining components alone, refused
+  // like the eager loader refuses a partially published composite key
+  Pks := TStringList.Create;
+  try
+    Pks.Add('Id');
+    try
+      TdRelationWriteBuilder.UpdateSql(TNameOnly, 'nameonly', Pks, True);
+      Fail('an unpublished key must be refused');
+    except
+      on E: EdSqlBuilder do
+        AssertEquals('Condition list must not be empty.', E.Message);
+    end;
+    try
+      TdRelationWriteBuilder.DeleteSql(TNameOnly, 'nameonly', Pks);
+      Fail('an unpublished key must be refused');
+    except
+      on E: EdSqlBuilder do
+        AssertEquals('Condition list must not be empty.', E.Message);
+    end;
+  finally
+    Pks.Free;
+  end;
+end;
+
+procedure TTestRelationWriteBuilder.TestObjectPropertyStaysOut;
+var
+  Pks: TStringList;
+begin
+  // a published object property has no column of its own: the snapshot
+  // and the parameter fill skip it, and the statement used to carry a
+  // column for it anyway - an entity publishing one failed its relation
+  // write on the unknown column (the key keeps its WHERE entry all the
+  // same)
+  Pks := PersonPks;
+  try
+    AssertEquals('INSERT INTO person (id, name) VALUES (:id, :name)',
+      TdRelationWriteBuilder.InsertSql(TWithObject, 'person', Pks, False));
+    AssertEquals('UPDATE person SET name = :name WHERE id = :id',
+      TdRelationWriteBuilder.UpdateSql(TWithObject, 'person', Pks, True));
+    AssertEquals('DELETE FROM person WHERE id = :id',
+      TdRelationWriteBuilder.DeleteSql(TWithObject, 'person', Pks));
+  finally
+    Pks.Free;
+  end;
+end;
+
 initialization
   RegisterTest(TTestInsertBuilder);
+  RegisterTest(TTestRelationWriteBuilder);
 end.
 

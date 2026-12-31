@@ -100,6 +100,16 @@ type
     function TrackedCount(AClass: TClass): Integer;
   end;
 
+  { TdUnitOfWork - declared below; the entries carry it as their queue
+    back-pointer (the dependency purge their destructor runs) }
+  TdUnitOfWork = class;
+
+  // named, not inline: FPC 3.2.2 refuses one inline specialization used
+  // both as a field type and in an expression (the same construct as
+  // TdKeyPropagationList)
+  TdWorkEntry = class;
+  TdWorkEntryList = specialize TFPGList<TdWorkEntry>;
+
   { TdWorkKind - what a queued unit of work carries: the persistent
     dirty-check membership (wkTrack, written at Flush when the values
     differ from the snapshot) and the one-shot operations (wkInsert /
@@ -122,6 +132,7 @@ type
     Target: IdOpfWorkTarget;
     IgnorePK: Boolean;
     IgnoreProps: Boolean;
+    ForceWrite: Boolean;
     Snapshot: string;
   end;
 
@@ -155,11 +166,37 @@ type
     Target: IdOpfWorkTarget;
     IgnorePK: Boolean;    // the Add/Modify AIgnorePrimaryKeys flag
     IgnoreProps: Boolean; // the Remove AIgnoreProperties flag
+    // an update the flush must run even when the values match the
+    // snapshot (the related-write entries: their executors carry the
+    // foreign-key propagation, state the snapshot cannot measure).
+    // Cleared when the statement ran; a rollback puts it back with the
+    // registration
+    ForceWrite: Boolean;
     // The delete phase marks its executed entries and hands them over
     // to their journal record in a pass after the walk (removing them
     // inside the ascending walk would shift the indexes above the walk
     // bound)
     Done: Boolean;
+    // The entries whose statements must run before this entry's (the
+    // related-write pairs, see IdOpfWorkQueue.OrderBefore): the Flush
+    // sorts the queue by them before it runs, the list order deciding
+    // the ties. References only - a dying entry is purged out of every
+    // list (TdUnitOfWork.PurgeDependencies), a partner that is no
+    // longer queued is skipped at the sort. The statement consumes the
+    // list when it runs (the journal keeps it for a rollback, the
+    // Flush that sorted by it is over), a delete transition drops it -
+    // the save order says nothing about the order of deletes, and a
+    // stale edge of an earlier save would reorder a later cascade
+    WaitsFor: TdWorkEntryList;
+    // The write context the related-write saves queued on this entry
+    // (see IdOpfWorkQueue.WriteContextOf): opaque to the queue, owned
+    // by the entry - its statement consumes it (the journal of the
+    // open transaction keeps it for a rollback), a delete transition
+    // drops it (a delete propagates no keys)
+    WriteContext: TObject;
+    // The queue this entry sits in (nil once the queue dies): the
+    // destructor uses it to purge itself out of the others' WaitsFor
+    Queue: TdUnitOfWork;
     // Reads the executor's recorded failure, if any, taking it; False
     // when the entry has no reporting target or the last statement ran
     // clean. AApplied tells whether the statement had already run when
@@ -180,6 +217,22 @@ type
     // consumed it
     function Registration: TdWorkState;
     procedure Restore(const ARegistration: TdWorkState);
+    // Registers AEntry as one this entry waits for: no duplicates, the
+    // list created lazily (most entries carry no dependency at all)
+    procedure AddDependency(AEntry: TdWorkEntry);
+    // A rollback putting the consumed state of a statement back: the
+    // journal record hands over the write context and the dependency
+    // list its statement took. The context merges into the one the
+    // entry may already carry again (a re-registered statement's fresh
+    // hand-offs must survive the restore), the dependencies join the
+    // list the same way. True when the entry ADOPTED AContext (it
+    // carried none): the ownership moved, and the record must not free
+    // the context at its own death
+    function RestoreStatementState(AContext: TObject;
+      AWaitsFor: TdWorkEntryList): Boolean;
+    // The entries the others wait for leave those lists behind: a
+    // stale reference would order a later Flush by a dead entry
+    destructor Destroy; override;
   end;
 
   { TdWorkOp - one statement a Flush ran while the transaction it wrote
@@ -205,6 +258,21 @@ type
     // the entry left the queue at its statement (a delete): the record
     // owns it from then on
     Parked: Boolean;
+    // The write context and the dependency list the entry carried when
+    // its statement ran: the statement consumed both (the entry went on
+    // without them, so a later statement of the same entry does not
+    // re-run the keys of an earlier one), and a rollback of the
+    // transaction puts them back. The record owns the context and the
+    // list; the list holds references to entries, which live in the
+    // queue or with their own records. The context's ownership is
+    // released to the entry on a restore that adopts it (the entry had
+    // none - see TdWorkEntry.RestoreStatementState): Restored marks
+    // that, and the destructor leaves it alone
+    Context: TObject;
+    WaitsFor: TdWorkEntryList;
+    // the context left with the entry at the rollback's restore: the
+    // record dies without freeing it (see the Context comment)
+    Restored: Boolean;
     constructor Create(AEntry: TdWorkEntry; AKind: TdWorkKind;
       const APrev: TdWorkState);
     destructor Destroy; override;
@@ -245,6 +313,15 @@ type
     // (RetireEnded). The list owns the records, and through them the
     // entries they parked
     FOps: specialize TFPGObjectList<TdWorkOp>;
+    // True while the destructor frees the entry and journal lists: the
+    // entries' destructors purge their dependencies from the others,
+    // and the others are all going anyway - the purge is off
+    FPurging: Boolean;
+    // True while the journal frees its records (a commit, a retirement,
+    // a rollback's final clear): the purges the dying parked entries
+    // run tidy the live entries only - the journal walk of the purge
+    // would read the records the very clear has freed already
+    FPurgingJournal: Boolean;
     // The entry of AEntity or nil; with ACreate the (tracked, empty
     // snapshot) entry is added when no operation is queued for it yet
     function EntryOf(AEntity: TObject; AClass: TClass;
@@ -278,10 +355,21 @@ type
     // captured and left in FFailureClass for the walk to see
     procedure RunStatement(AEntry: TdWorkEntry; AKind: TdWorkKind;
       AFlag: Boolean; const ADeferRemoval: Boolean);
+    // The flush order over the list order: every queued dependency
+    // (the related-write pairs) is honored, everything else keeps its
+    // place - stable, the smallest list position wins the ties. A
+    // partner that is no longer queued does not block; a cycle of
+    // dependencies breaks at the entry the list order favors (the
+    // database has the last word on the keys)
+    procedure SortByDependencies;
+    // Removes the dead AEntry out of every WaitsFor list: the live
+    // entries' and the ones the journal's records hold
+    procedure PurgeDependencies(AEntry: TdWorkEntry);
     // One phase of the Flush over the entries created up to ASeq
-    // (TdWorkEntry.Seq), in enqueue order: what the write events create
-    // meanwhile goes to the next Flush. Stops with FFailureClass set
-    // when a statement fails
+    // (TdWorkEntry.Seq), in the order Flush sorted the queue into: what
+    // the write events create meanwhile goes to the next Flush,
+    // wherever in the list it sits. Stops with FFailureClass set when
+    // a statement fails
     procedure RunPhase(ASeq: Integer; APhase: TdFlushPhase);
     function GetExecuting: Boolean;
   public
@@ -294,12 +382,37 @@ type
     procedure EnqueueInsert(AEntity: TObject; AClass: TClass;
       AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject);
     procedure EnqueueUpdate(AEntity: TObject; AClass: TClass;
-      AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject);
+      AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject;
+      AForceWrite: Boolean);
     procedure EnqueueDelete(AEntity: TObject; AClass: TClass;
       AIgnoreProps: Boolean; AExec: TdWorkExec; AOwner: TObject);
+    // Orders the pending entry of AFirst before the pending entry of
+    // AThen at the next Flush (see IdOpfWorkQueue.OrderBefore): the
+    // related-write saves register their pairs as dependencies - a
+    // BelongsTo target's key stands before the owner's statement and a
+    // to-many child's statement runs after the owner's, whatever shape
+    // the queue's list holds, and ordering one pair cannot break the
+    // order an earlier pair established
+    procedure OrderBefore(AFirst, AThen: TObject);
     // Drops every entry enqueued by AOwner (called by a session OPF's
     // destructor: its entries call its methods and must not outlive it)
     procedure DropEntriesOf(AOwner: TObject);
+    // Retires a dying write target, see IdOpfWorkQueue: its hand-offs
+    // leave the pending entries and the journal records, its records go
+    // with it, and its entries either drop (like DropEntriesOf drops
+    // them) or hand their pending statement over to the target a
+    // surviving pair names - an entry two OPFs share survives the OPF
+    // that queued it when another OPF's pairs are still on it
+    procedure RetireEntriesOf(AOwner: TObject);
+    // The write context of AEntity's pending entry, see IdOpfWorkQueue:
+    // the related-write layer reads it to append its hand-offs, the
+    // statement hand-off reads it to give it to the executor's owner
+    function WriteContextOf(AEntity: TObject): TObject;
+    // Attaches AContext to the pending entry of AEntity, see
+    // IdOpfWorkQueue: refused when nothing is queued or the entry
+    // carries a context already (the callers consult WriteContextOf and
+    // append to the one it finds)
+    procedure SetWriteContext(AEntity: TObject; AContext: TObject);
     // Drops every entry (session Rollback: the database work is undone,
     // the queue must not replay it); the entity instances stay with the
     // identity map. The journal goes with the queue
@@ -307,10 +420,16 @@ type
     // Executes the queue in phases: the queued inserts, then the
     // dirty-checked entities (only those whose current values differ
     // from their registration snapshot), then the deletes. Each phase
-    // runs the entries created before the Flush started in ENQUEUE
-    // order, so foreign-key dependencies between queued writes hold (a
-    // parent queued before its child inserts first). Entries the write
-    // events create go to the next Flush; what an event changes on an
+    // runs the entries created before the Flush started, in the order
+    // the queue was sorted into (SortByDependencies - the dependencies
+    // the related-write saves registered first, the list order between
+    // them), so foreign-key dependencies between queued writes hold (a
+    // BelongsTo target's statement runs before its owner's, a parent
+    // queued before its child inserts first). Entries the write events
+    // create go to the next Flush - wherever in the list the walk meets
+    // them (a delete an event requests carries its entry to the end of
+    // the queue, behind entries of the next Flush, and still runs in
+    // this very Flush); what an event changes on an
     // EXISTING entry takes effect in the phases still to come (a delete
     // queued from the OnUpdated of an insert runs in this very Flush).
     // A failure aborts the Flush: what did not run yet stays queued,
@@ -344,7 +463,10 @@ type
     // the pending operation it was (measured against the values it had),
     // unless a Delete was registered after its statement: that one
     // stands, a rolled-back insert leaves it nothing to delete. An
-    // executed delete is queued again, unless the entity was registered
+    // executed delete is queued again, in the order its statement ran
+    // among the rolled-back ones (the cascade's children before their
+    // owner - the stale shape the list held when they ran does not
+    // order the re-run), unless the entity was registered
     // again meanwhile - that later registration stands. The records of
     // AFromEpoch on come back; the rest goes with them - a transaction
     // that ended before is not restorable
@@ -764,6 +886,9 @@ end;
 
 destructor TdUnitOfWork.Destroy;
 begin
+  // the entries' destructors purge their dependencies from the others:
+  // off while the lists go down - every entry is going anyway
+  FPurging := True;
   FEntries.Free; // owns the entries; the entities stay with the map
   FOps.Free;     // owns the records, and the entries they parked
   inherited Destroy;
@@ -787,6 +912,9 @@ begin
   // saw at its start, however the indexes move below
   Inc(FSeq);
   Result.Seq := FSeq;
+  // the destructor purges the entry out of the others' dependencies:
+  // the entries know their queue for that
+  Result.Queue := Self;
   // the values snapshot lands here with the dirty check (Flush), a
   // delete entry keeps none
   Result.Snapshot := '';
@@ -836,6 +964,7 @@ begin
   Result.Target := Target;
   Result.IgnorePK := IgnorePK;
   Result.IgnoreProps := IgnoreProps;
+  Result.ForceWrite := ForceWrite;
   Result.Snapshot := Snapshot;
 end;
 
@@ -847,7 +976,64 @@ begin
   Target := ARegistration.Target;
   IgnorePK := ARegistration.IgnorePK;
   IgnoreProps := ARegistration.IgnoreProps;
+  ForceWrite := ARegistration.ForceWrite;
   Snapshot := ARegistration.Snapshot;
+end;
+
+procedure TdWorkEntry.AddDependency(AEntry: TdWorkEntry);
+begin
+  if AEntry = nil then
+    Exit;
+  if WaitsFor = nil then
+    WaitsFor := TdWorkEntryList.Create;
+  if WaitsFor.IndexOf(AEntry) < 0 then
+    WaitsFor.Add(AEntry);
+end;
+
+function TdWorkEntry.RestoreStatementState(AContext: TObject;
+  AWaitsFor: TdWorkEntryList): Boolean;
+var
+  I: Integer;
+begin
+  // the statement that consumed them is undone: the keys the entry's
+  // writes must hand over (and the order its pairs need) are pending
+  // again. The context merges, not replaces: a statement may have been
+  // re-registered between (its fresh hand-offs would be lost to the
+  // older record's list)
+  if AContext <> nil then
+  begin
+    if WriteContext = nil then
+    begin
+      // the record's ownership moves with it
+      WriteContext := AContext;
+      Result := True;
+    end
+    else
+    begin
+      TdWorkContext(WriteContext).AppendFrom(TdWorkContext(AContext));
+      Result := False;
+    end;
+  end
+  else
+    Result := False;
+  if AWaitsFor <> nil then
+    for I := 0 to Pred(AWaitsFor.Count) do
+      AddDependency(AWaitsFor[I]);
+end;
+
+destructor TdWorkEntry.Destroy;
+begin
+  // the entries the others wait for leave those lists behind: a stale
+  // reference would order a later Flush by a dead entry. The live
+  // entries and the ones the journal's records hold are both tidied
+  // (a parked delete's membership-time dependencies go the same way)
+  if (Queue <> nil) and not Queue.FPurging then
+    Queue.PurgeDependencies(Self);
+  WaitsFor.Free;
+  // the context dies with the entry: a consumed one is already gone
+  // (the journal owns it), a pending one belongs to nobody else
+  WriteContext.Free;
+  inherited Destroy;
 end;
 
 { TdWorkOp }
@@ -866,6 +1052,13 @@ begin
   // an entry the record took out of the queue has no other owner
   if Parked then
     Entry.Free;
+  // the statement's consumed state dies with the record: a committed
+  // transaction's keys are handed over for good, a restored one moved
+  // back to the entry (the list holds references only) - a context the
+  // restore adopted belongs to the entry from then on
+  if not Restored then
+    Context.Free;
+  WaitsFor.Free;
   inherited Destroy;
 end;
 
@@ -939,9 +1132,12 @@ begin
   begin
     // a membership from here on: clean against what the statement wrote
     // (not against what an OnUpdated handler changed afterwards), and
-    // its dirty updates write the non-key columns only, like Modify
+    // its dirty updates write the non-key columns only, like Modify.
+    // The forced flag dies with the operation: what the next Flush
+    // writes is the ordinary dirty check's business
     AEntry.Kind := wkTrack;
     AEntry.IgnorePK := True;
+    AEntry.ForceWrite := False;
     AEntry.Snapshot := Baseline(AEntry);
     // ...through the UPDATE executor: an insert's entry carried the
     // INSERT one until now, and the membership writes its later changes
@@ -975,6 +1171,7 @@ var
   Applied: Boolean;
   Failed: Boolean;
   Op: TdWorkOp;
+  Ctx: IdOpfStatementContext;
 begin
   Prev := AEntry.Registration;
   // the executor records a failure instead of raising it (an FPC 3.2.2
@@ -982,6 +1179,14 @@ begin
   // upward) and it is read back below. FExecuting publishes the entry
   // to the registrations the write events may run
   FExecuting := AEntry;
+  // the entry's write context goes to the executor's owner before the
+  // statement: the related-write targets read their key hand-offs off
+  // it. Every run hands the CURRENT context over, nil included - a
+  // target whose earlier statement consumed the pairs must not re-run
+  // them at a later statement of the same entry
+  if (AEntry.Target <> nil) and
+    Supports(AEntry.Target, IdOpfStatementContext, Ctx) then
+    Ctx.SetStatementContext(AEntry.WriteContext);
   AEntry.Exec(AEntry.Entity, AFlag);
   FExecuting := nil;
   Failed := CaptureFailure(AEntry, Applied);
@@ -994,6 +1199,14 @@ begin
   Op := TdWorkOp.Create(AEntry, AKind, Prev);
   // the transaction the statement ran in, as the executor reported it
   Op.Epoch := AEntry.StatementEpoch;
+  // the statement consumed the entry's write context and its
+  // dependency list: the record keeps both for the rollback of the
+  // transaction it ran in, and the entry carries neither into a later
+  // statement (a re-save queues fresh ones)
+  Op.Context := AEntry.WriteContext;
+  AEntry.WriteContext := nil;
+  Op.WaitsFor := AEntry.WaitsFor;
+  AEntry.WaitsFor := nil;
   FOps.Add(Op);
   if Failed then
     // a failure after the statement ran (the OnUpdated event, the key
@@ -1019,9 +1232,20 @@ begin
   // produces no UPDATE, a refill from an identical row never looks like
   // a change. Deletes last: an insert deleted by its own event is one
   I := 0;
-  while (I < FEntries.Count) and (FEntries[I].Seq <= ASeq) do
+  while I < FEntries.Count do
   begin
     E := FEntries[I];
+    // the entries created after this Flush started go to the next one.
+    // Skipped, not stopped: the moves of the write events can put an
+    // older entry behind a newer one (a delete an event requests
+    // carries its entry to the end of the queue), and stopping at the
+    // newer one would silently drop the older statement from this very
+    // Flush - Apply would commit without it
+    if E.Seq > ASeq then
+    begin
+      Inc(I);
+      Continue;
+    end;
     case APhase of
       fpInsert:
         if E.Kind = wkInsert then
@@ -1029,7 +1253,13 @@ begin
       fpDirty:
         if E.Kind in [wkTrack, wkUpdate] then
         begin
-          if dSnapshotValues(E.Entity) <> E.Snapshot then
+          // a forced update (the related-write entries) runs whatever
+          // the values say: its executor carries the foreign-key
+          // propagation - side effects the snapshot cannot measure, and
+          // the only writer of an unchanged child's owner key
+          if E.ForceWrite and (E.Kind = wkUpdate) then
+            RunStatement(E, E.Kind, E.IgnorePK, False)
+          else if dSnapshotValues(E.Entity) <> E.Snapshot then
             RunStatement(E, E.Kind, E.IgnorePK, False)
           else if E.Kind = wkUpdate then
           begin
@@ -1037,6 +1267,7 @@ begin
             // persistent membership, which keeps watching
             E.Kind := wkTrack;
             E.IgnorePK := True;
+            E.ForceWrite := False;
           end;
         end;
       fpDelete:
@@ -1108,7 +1339,8 @@ begin
 end;
 
 procedure TdUnitOfWork.EnqueueUpdate(AEntity: TObject; AClass: TClass;
-  AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject);
+  AIgnorePK: Boolean; AExec: TdWorkExec; AOwner: TObject;
+  AForceWrite: Boolean);
 var
   E: TdWorkEntry;
 begin
@@ -1126,6 +1358,11 @@ begin
   FillTarget(E, AOwner);
   E.IgnorePK := AIgnorePK;
   E.IgnoreProps := False;
+  // once forced, forced until written: a later plain registration of
+  // the same pending write must not un-mark it (the forced run carries
+  // the executor's side effects, not only the values)
+  if AForceWrite then
+    E.ForceWrite := True;
   // a fresh registration snapshots the values now (register first, then
   // edit); an existing membership keeps its baseline snapshot, so the
   // dirt measured at the flush is the dirt since it was first registered
@@ -1137,6 +1374,7 @@ procedure TdUnitOfWork.EnqueueDelete(AEntity: TObject; AClass: TClass;
   AIgnoreProps: Boolean; AExec: TdWorkExec; AOwner: TObject);
 var
   E: TdWorkEntry;
+  At: Integer;
 begin
   if AEntity = nil then
     raise EdOpf.Create('Delete: the entity is not assigned.');
@@ -1166,8 +1404,222 @@ begin
   FillTarget(E, AOwner);
   E.IgnoreProps := AIgnoreProps;
   E.Done := False; // the flush marks it after the statement runs
-  // a delete carries no values baseline
+  // a delete carries no values baseline, and neither the save state it
+  // may carry from an earlier registration: the write context dies here
+  // (a delete propagates no keys, and the owners its pairs name may not
+  // live to see this flush), and the save pairs leave with it - the
+  // delete order is the order the deletes were requested in, and the
+  // stale "child after owner" edge of an earlier save would order a
+  // later cascade's deletes owner-first, breaking the foreign keys
+  E.WriteContext.Free;
+  E.WriteContext := nil;
+  E.WaitsFor.Free;
+  E.WaitsFor := nil;
   E.Snapshot := '';
+  // the delete order is the order the deletes were requested in, not
+  // the order the entities were first registered: an owner tracked or
+  // inserted long before its cascade queued the children would
+  // otherwise sit ahead of them and delete first, breaking the foreign
+  // keys (and the link clears would land after the owner they clear the
+  // way for). The entry goes behind every entry the queue already
+  // holds; its Seq stays, so the Flush that is running keeps it inside
+  // its bound, and the walk's own slot recovery absorbs the shift when
+  // this runs from a write event mid-flush. The entry of the statement
+  // running right now stays where it is: the walk sits on its index
+  if E <> FExecuting then
+  begin
+    At := FEntries.IndexOf(E);
+    if At >= 0 then
+    begin
+      FEntries.FreeObjects := False;
+      FEntries.Delete(At);
+      FEntries.FreeObjects := True;
+      FEntries.Add(E);
+    end;
+  end;
+end;
+
+procedure TdUnitOfWork.OrderBefore(AFirst, AThen: TObject);
+var
+  E, T: TdWorkEntry;
+begin
+  if (AFirst = nil) or (AThen = nil) then
+    Exit;
+  E := EntryOf(AFirst, AFirst.ClassType, False);
+  T := EntryOf(AThen, AThen.ClassType, False);
+  // an entry that is not queued (yet) registers nothing: the save that
+  // creates the missing entry enqueues it behind the entries this call
+  // made, which is the order the pair needs (the owner write still
+  // ahead of the SaveChild call is that shape). The same entry on both
+  // sides needs no order. The entry of the statement running right now
+  // takes the registration all the same - the sort runs at the next
+  // Flush, when nothing is executing
+  if (E = nil) or (T = nil) or (E = T) then
+    Exit;
+  // a save pair with a pending delete on either side orders nothing
+  // useful: the delete order is the order the deletes were requested in
+  // (see EnqueueDelete), and an edge taken from the save would reorder
+  // the deletes - the "target before owner" of a BelongsTo save turns
+  // into the referenced row's delete running ahead of the row that
+  // still references it
+  if (E.Kind = wkDelete) or (T.Kind = wkDelete) then
+    Exit;
+  T.AddDependency(E);
+end;
+
+function TdUnitOfWork.WriteContextOf(AEntity: TObject): TObject;
+var
+  E: TdWorkEntry;
+begin
+  Result := nil;
+  if AEntity = nil then
+    raise EdOpf.Create('WriteContextOf: the entity is not assigned.');
+  E := EntryOf(AEntity, AEntity.ClassType, False);
+  if E <> nil then
+    Result := E.WriteContext;
+end;
+
+procedure TdUnitOfWork.SetWriteContext(AEntity: TObject; AContext: TObject);
+var
+  E: TdWorkEntry;
+begin
+  if (AEntity = nil) or (AContext = nil) then
+    raise EdOpf.Create(
+      'SetWriteContext: the entity and the context must be assigned.');
+  E := EntryOf(AEntity, AEntity.ClassType, False);
+  // both refusals are caller bugs, not states a flush produces: the
+  // enqueue comes first (an entry exists), and the callers consult
+  // WriteContextOf before they attach (the one the entry already
+  // carries serves every call that queued it)
+  if (E = nil) or (E.WriteContext <> nil) then
+    raise EdOpf.Create(
+      'SetWriteContext: the entry must be queued and carry no context yet.');
+  E.WriteContext := AContext;
+end;
+
+procedure TdUnitOfWork.SortByDependencies;
+var
+  Rest: array of TdWorkEntry;
+  Ordered: array of TdWorkEntry;
+  I, J, K, Taken, Met, Count: Integer;
+  AnyDependency, Blocked: Boolean;
+  E, W: TdWorkEntry;
+begin
+  // the flush order over the list order: every queued dependency (the
+  // related-write pairs, see IdOpfWorkQueue.OrderBefore) is honored,
+  // everything else keeps its place. Stable - the smallest list
+  // position wins the ties - so the enqueue order and the delete order
+  // the EnqueueDelete moves encode stand wherever no dependency says
+  // otherwise
+  Count := FEntries.Count;
+  if Count < 2 then
+    Exit;
+  AnyDependency := False;
+  for I := 0 to Pred(Count) do
+    if (FEntries[I].WaitsFor <> nil) and (FEntries[I].WaitsFor.Count > 0) then
+      AnyDependency := True;
+  if not AnyDependency then
+    Exit;
+  SetLength(Rest, Count);
+  SetLength(Ordered, Count);
+  for I := 0 to Pred(Count) do
+    Rest[I] := FEntries[I];
+  K := 0;
+  while K < Count do
+  begin
+    // the first remaining entry whose dependencies are met: already
+    // ordered, or no longer queued (dead, or parked out of the list -
+    // an executed delete held by its journal record; the constraint it
+    // carried is satisfied or moot)
+    Taken := -1;
+    for I := 0 to Pred(Count) do
+    begin
+      E := Rest[I];
+      if E = nil then
+        Continue;
+      Blocked := False;
+      if E.WaitsFor <> nil then
+        for J := 0 to Pred(E.WaitsFor.Count) do
+        begin
+          W := E.WaitsFor[J];
+          // a partner the queue no longer holds (dead, or parked out of
+          // the list - an executed delete held by its journal record)
+          // does not block: its constraint is satisfied or moot
+          if FEntries.IndexOf(W) < 0 then
+            Continue;
+          // a partner ordered already has its statement behind it: met.
+          // One still waiting blocks this entry
+          Met := 0;
+          while (Met < K) and (Ordered[Met] <> W) do
+            Inc(Met);
+          if Met = K then
+          begin
+            Blocked := True;
+            Break;
+          end;
+        end;
+      if not Blocked then
+      begin
+        Taken := I;
+        Break;
+      end;
+    end;
+    if Taken < 0 then
+      // nothing ready: a cycle of dependencies - the statements the
+      // pair's keys need cannot both precede each other. The list order
+      // breaks it: the first remaining entry goes next, whatever it
+      // still waits for, and the database has the last word on the keys
+      for I := 0 to Pred(Count) do
+        if Rest[I] <> nil then
+        begin
+          Taken := I;
+          Break;
+        end;
+    Ordered[K] := Rest[Taken];
+    Rest[Taken] := nil;
+    Inc(K);
+  end;
+  // the sorted order becomes the list's: the entries keep their
+  // objects, the list keeps the ownership (the same dance the moves of
+  // EnqueueDelete and Park do)
+  FEntries.FreeObjects := False;
+  FEntries.Clear;
+  FEntries.FreeObjects := True;
+  for K := 0 to Pred(Count) do
+    FEntries.Add(Ordered[K]);
+end;
+
+procedure TdUnitOfWork.PurgeDependencies(AEntry: TdWorkEntry);
+var
+  I: Integer;
+  E: TdWorkEntry;
+begin
+  // AEntry died: every list that waits for it forgets it. The live
+  // entries first, then the ones the journal's records hold - a parked
+  // entry may still wait for the dead one (the membership of a
+  // later-restored delete carried the edges of its save). The journal
+  // walk is off while the journal itself frees its records: the purges
+  // its dying parked entries run would read records the very clear has
+  // freed already
+  for I := 0 to Pred(FEntries.Count) do
+  begin
+    E := FEntries[I];
+    if (E <> AEntry) and (E.WaitsFor <> nil) then
+      E.WaitsFor.Remove(AEntry);
+  end;
+  if FPurgingJournal then
+    Exit;
+  for I := 0 to Pred(FOps.Count) do
+  begin
+    E := FOps[I].Entry;
+    if (E <> nil) and (E <> AEntry) and (E.WaitsFor <> nil) then
+      E.WaitsFor.Remove(AEntry);
+    // the records carry the dependency lists of the statements that ran
+    // - a rollback puts them back, and a dead partner must not order
+    // the restored entry
+    if FOps[I].WaitsFor <> nil then
+      FOps[I].WaitsFor.Remove(AEntry);
+  end;
 end;
 
 procedure TdUnitOfWork.DropEntriesOf(AOwner: TObject);
@@ -1191,6 +1643,98 @@ begin
       FEntries.Delete(I);
 end;
 
+procedure TdUnitOfWork.RetireEntriesOf(AOwner: TObject);
+var
+  I: Integer;
+  E: TdWorkEntry;
+  Survivor: TObject;
+  T: IdOpfWorkTarget;
+begin
+  // a dying write target (its OPF freed before Flush) takes its key
+  // hand-offs out of the queue first: every pending entry's context and
+  // every journal record of the open transaction - a rollback restores
+  // those into their entries, and the pairs of a dead target must not
+  // come back with them. Its own records go with it, like DropEntriesOf
+  // drops them: a record whose registration carries the dead target's
+  // executor must not put its statement back at a rollback - unless the
+  // record's context still carries a pair of a surviving target: the
+  // statement that ran (the shared child's insert, say) is the one the
+  // surviving OPF's pairs fed from, and dropping the record would lose
+  // the insert for good - the rollback could not replay it, and the
+  // surviving owner's write would carry the rolled-back key (see the
+  // record hand-over below)
+  for I := FOps.Count - 1 downto 0 do
+  begin
+    if FOps[I].Context <> nil then
+      Survivor := TdWorkContext(FOps[I].Context).RetireOwnerPairs(AOwner)
+    else
+      Survivor := nil;
+    if FOps[I].Prev.Owner <> AOwner then
+      Continue;
+    // the record hands itself over when a surviving pair names a live
+    // target: its registration is re-armed to that target's executor
+    // (insert, or update for a membership), so RollbackExecuted puts
+    // the statement back through the target that remains
+    if (Survivor <> nil) and Supports(Survivor, IdOpfWorkTarget, T) and
+      (FOps[I].Prev.Kind in [wkInsert, wkUpdate, wkTrack]) then
+    begin
+      if FOps[I].Prev.Kind = wkInsert then
+        FOps[I].Prev.Exec := T.InsertExecutor
+      else
+        FOps[I].Prev.Exec := T.UpdateExecutor;
+      FOps[I].Prev.Owner := Survivor;
+      FOps[I].Prev.Target := T;
+      // the entry the statement closed into is queued still (an insert
+      // or an update never parks): its membership executor and owner
+      // point at the dead target until the rollback replaces them from
+      // the record - re-arm them now, or a dirty flush before the
+      // rollback would call the dead one. An entry a later registration
+      // turned back into a pending insert or update carries its own
+      // fresh executor; the pending hand-over below re-arms it
+      E := FOps[I].Entry;
+      if (E <> nil) and (E.Kind = wkTrack) then
+      begin
+        E.Exec := T.UpdateExecutor;
+        E.Owner := Survivor;
+        FillTarget(E, Survivor);
+      end;
+    end
+    else
+      FOps.Delete(I);
+  end;
+  for I := FEntries.Count - 1 downto 0 do
+  begin
+    E := FEntries[I];
+    // the purge is not bound to the ownership: an entry two OPFs share
+    // carries pairs of both, and the dying target's pairs leave it even
+    // though another target owns the entry
+    if E.WriteContext <> nil then
+      Survivor := TdWorkContext(E.WriteContext).RetireOwnerPairs(AOwner)
+    else
+      Survivor := nil;
+    if E.Owner <> AOwner then
+      Continue;
+    // the entry drops with its owner unless a surviving pair names the
+    // target to hand the pending statement over to. The hand-over keeps
+    // the kind and takes the survivor's executor for it - insert, or
+    // update for the explicit and the demoted membership - so the
+    // statement runs the same way it would have through the dead one,
+    // with the context the entry carries driving the propagation
+    if (Survivor <> nil) and Supports(Survivor, IdOpfWorkTarget, T) and
+      (E.Kind in [wkInsert, wkUpdate, wkTrack]) then
+    begin
+      if E.Kind = wkInsert then
+        E.Exec := T.InsertExecutor
+      else
+        E.Exec := T.UpdateExecutor;
+      E.Owner := Survivor;
+      FillTarget(E, Survivor);
+    end
+    else
+      FEntries.Delete(I);
+  end;
+end;
+
 procedure TdUnitOfWork.Clear;
 begin
   // a rollback from inside a write event of the flush (a handler calling
@@ -1203,16 +1747,30 @@ begin
       'its own flush.');
   // the entries are owned; the entity instances they reference stay
   // with the identity map. The journal's records go the same way - with
-  // the executed deletes they hold
-  FEntries.Clear;
-  FOps.Clear;
+  // the executed deletes they hold. Everything goes at once, like the
+  // destructor: the purges the dying entries run have nobody left to
+  // tidy
+  FPurging := True;
+  try
+    FEntries.Clear;
+    FOps.Clear;
+  finally
+    FPurging := False;
+  end;
 end;
 
 procedure TdUnitOfWork.CommitExecuted;
 begin
   // the statements are permanent: their records are not restorable
-  // anymore. The executed deletes they hold are done for good
-  FOps.Clear;
+  // anymore. The executed deletes they hold are done for good. The
+  // journal purge is off while the records go down (see
+  // PurgeDependencies)
+  FPurgingJournal := True;
+  try
+    FOps.Clear;
+  finally
+    FPurgingJournal := False;
+  end;
 end;
 
 procedure TdUnitOfWork.RetireEnded(ABeforeEpoch: Integer);
@@ -1220,15 +1778,22 @@ var
   I: Integer;
 begin
   // downwards, so the removals cannot shift the indexes still to
-  // visit; each removal frees the record and the entry it parked
-  for I := FOps.Count - 1 downto 0 do
-    if FOps[I].Epoch < ABeforeEpoch then
-      FOps.Delete(I);
+  // visit; each removal frees the record and the entry it parked. The
+  // journal purge is off while the records go down (see
+  // PurgeDependencies)
+  FPurgingJournal := True;
+  try
+    for I := FOps.Count - 1 downto 0 do
+      if FOps[I].Epoch < ABeforeEpoch then
+        FOps.Delete(I);
+  finally
+    FPurgingJournal := False;
+  end;
 end;
 
 procedure TdUnitOfWork.RollbackExecuted(AFromEpoch: Integer);
 var
-  I, At: Integer;
+  I: Integer;
   Op: TdWorkOp;
   E: TdWorkEntry;
 begin
@@ -1246,35 +1811,70 @@ begin
     // session already undid
     if Op.Epoch < AFromEpoch then
       Continue;
+    // the keys the statement's propagation wrote into owners' unset
+    // reference properties leave them: the rows they name are undone,
+    // and a retried owner write must not carry a rolled-back row's key
+    // (with the foreign keys enforced the retry fails loudly, without
+    // them it writes a dangling reference). Every record of the
+    // rollback takes its undo, restored or not: a delete queued after
+    // the statement stands, but the reference the statement filled
+    // still names a row that is gone now
+    if Op.Context <> nil then
+      TdWorkContext(Op.Context).UndoPropagatedReferences;
     E := Op.Entry;
-    if Op.Kind = wkDelete then
-    begin
-      // the entry left the queue at its statement: it comes back as the
-      // pending delete it was. An entry the entity has by now is a
-      // registration made after that statement - it stands, and the
-      // record frees the one it held on the way out
-      if EntryOf(E.Entity, E.EntityClass, False) = nil then
-      begin
-        Op.Parked := False;
-        E.Done := False;
-        // back where the enqueue order had it
-        At := 0;
-        while (At < FEntries.Count) and (FEntries[At].Seq < E.Seq) do
-          Inc(At);
-        FEntries.Insert(At, E);
-      end;
-    end
     // an insert or an update: the statement turned the operation into a
     // membership, the registration it started from is pending again. A
     // delete registered after that statement stands - a rolled-back
     // insert left it nothing to delete, and writing the entity again
-    // would undo what the caller asked for
-    else if E.Kind <> wkDelete then
+    // would undo what the caller asked for. The executed deletes come
+    // back below, in their statement order
+    if (Op.Kind <> wkDelete) and (E.Kind <> wkDelete) then
+    begin
       E.Restore(Op.Prev);
+      // the statement's consumed state comes back with the
+      // registration: the keys it must propagate and the order its
+      // pairs need are pending again (the re-run writes the rows the
+      // rollback took back, the keys have to land with them). A context
+      // the entry adopts is the entry's from then on - the record dies
+      // at the clear below without freeing it
+      Op.Restored := E.RestoreStatementState(Op.Context, Op.WaitsFor);
+    end;
+  end;
+  // the executed deletes are queued again, in the order their
+  // statements ran among the rolled-back ones: a cascade deleted the
+  // children before the owner, and the moves had left the list in
+  // whatever shape the queue held when they ran - restoring them by
+  // that stale shape (or by their creation sequence) used to put the
+  // owner ahead of its children again, and the re-run broke on the
+  // foreign keys. The order that ran is the order that reruns. An
+  // entry the entity has by now is a registration made after that
+  // statement - it stands, and the record frees the one it held on the
+  // way out
+  for I := 0 to Pred(FOps.Count) do
+  begin
+    Op := FOps[I];
+    if (Op.Epoch < AFromEpoch) or (Op.Kind <> wkDelete) then
+      Continue;
+    E := Op.Entry;
+    if EntryOf(E.Entity, E.EntityClass, False) = nil then
+    begin
+      Op.Parked := False;
+      E.Done := False;
+      FEntries.Add(E);
+    end;
   end;
   // the records go, each taking the entry it still holds - the skipped
-  // ones included: their transaction is over
-  FOps.Clear;
+  // ones included: their transaction is over. The journal purge is off
+  // while the records go down (see PurgeDependencies); the entries the
+  // rollback restored are not parked anymore, and the skipped records'
+  // entries die with them - the restored ones carry no reference to
+  // them (their deletes dropped their dependencies)
+  FPurgingJournal := True;
+  try
+    FOps.Clear;
+  finally
+    FPurgingJournal := False;
+  end;
 end;
 
 function TdUnitOfWork.GetExecuting: Boolean;
@@ -1300,6 +1900,10 @@ begin
   // the entries created up to here belong to this flush; ones the write
   // events create carry a higher sequence number and go to the next one
   Seq := FSeq;
+  // the dependencies the related-write saves registered reshape the
+  // list order where they must (a BelongsTo target before its owner,
+  // a to-many child after it); everything else keeps its place
+  SortByDependencies;
   // inserts first: the later phases see their rows, and each inserted
   // entity joins the dirty-check set with the values the statement
   // wrote (the generated primary key included)
@@ -1618,7 +2222,7 @@ begin
   // resolve first, enqueue second: see Track
   Target := FindWorkTarget(AEntity.ClassType, Opf);
   FWork.EnqueueUpdate(AEntity, AEntity.ClassType, True,
-    Target.UpdateExecutor, Opf);
+    Target.UpdateExecutor, Opf, False);
 end;
 
 procedure TdGSession.Delete(AEntity: TObject);

@@ -502,6 +502,45 @@ type
       const AJoins: array of TdEagerJoinLeg): string;
   end;
 
+  { TdRelationWriteBuilder - INSERT/UPDATE/DELETE statements for a related
+    entity of an arbitrary class. The typed builders work over a
+    TdGTable<T> of a statically known entity type; the relation writers
+    (TdGRelationalOpf.SaveWithRelations, DeleteWithCascade) meet their
+    targets as plain TClass references at run time, where no generic can
+    be specialized any more. This builder drives the same conventions off
+    the class' published properties instead: the properties that carry a
+    column value (the scalar kinds and a nullable wrapper - an object
+    property, a relation value or a plain object field, has no column of
+    its own, the same kinds the snapshot and dSetParams skip), lowercase
+    column names,
+    one :named parameter per column, primary keys left out of the INSERT
+    (and of the UPDATE's SET) while AIgnorePrimaryKeys holds - the
+    database-generated key comes back through the query's GetLastInsertId
+    exactly like the typed Add path reads it. The statement reaches the
+    database through dSetParams(AObject, Params), which fills every
+    parameter from the published property of the same name. The WHERE of
+    the UPDATE and the DELETE is built from APrimaryKeys (the class
+    metadata's primary keys): a key component the class does not publish
+    cannot carry its value and is refused with EdSqlBuilder, like the
+    eager loader refuses a partially published composite key. AFieldQuote
+    quotes every column name with the OPF's own FieldQuote, exactly like
+    the typed builders quote theirs; '' (the default) leaves the names
+    bare. }
+  TdRelationWriteBuilder = class(TdObject)
+  public
+    class function InsertSql(AClass: TClass; const ATable: string;
+      const APrimaryKeys: TStrings;
+      const AIgnorePrimaryKeys: Boolean;
+      const AFieldQuote: String = ''): string;
+    class function UpdateSql(AClass: TClass; const ATable: string;
+      const APrimaryKeys: TStrings;
+      const AIgnorePrimaryKeys: Boolean;
+      const AFieldQuote: String = ''): string;
+    class function DeleteSql(AClass: TClass; const ATable: string;
+      const APrimaryKeys: TStrings;
+      const AFieldQuote: String = ''): string;
+  end;
+
 var
   dDefaultPrimaryKeyName: ShortString = 'id';
   // Longest eager alias, in bytes, a server keeps as it was written. The
@@ -1348,6 +1387,147 @@ begin
     Result := Result + ' LEFT JOIN ' + AJoins[I].TableName + ' ' +
       EagerAlias(AJoins[I].PropertyName, I) + ' ON ' + EagerAlias(AJoins[I].PropertyName, I) +
       '.' + AJoins[I].KeyColumn + ' = ' + ATable + '.' + AJoins[I].ParentKeyColumn;
+end;
+
+{ TdRelationWriteBuilder }
+
+// A published property joins the column list when its kind carries a
+// column value: the scalars dSetParams fills parameters from, and a
+// nullable wrapper (its Value goes into the column). Every other kind -
+// a relation value, a plain object field, an interface - has no column
+// of its own: the snapshot and the parameter fill skip it, so the
+// statement does too (a column with no value would hold NULLs or fail
+// the statement outright)
+function RelationPropIsColumn(APropInfo: PPropInfo): Boolean;
+begin
+  case APropInfo^.PropType^.Kind of
+    tkAString, tkChar, tkInteger, tkInt64, tkQWord, tkBool, tkFloat,
+    tkEnumeration, tkSet:
+      Result := True;
+    tkClass:
+      Result := IsNullableProp(APropInfo);
+  else
+    Result := False;
+  end;
+end;
+
+class function TdRelationWriteBuilder.InsertSql(AClass: TClass;
+  const ATable: string; const APrimaryKeys: TStrings;
+  const AIgnorePrimaryKeys: Boolean; const AFieldQuote: String): string;
+var
+  Props: PPropList;
+  Count, I: Integer;
+  FS, PS: string;
+begin
+  Result := '';
+  Count := GetPropList(PTypeInfo(AClass.ClassInfo), Props);
+  if (Count < 1) or not Assigned(Props) then
+    raise EdSqlBuilder.CreateFmt('Class "%s" publishes no fields to write.',
+      [AClass.ClassName]);
+  try
+    FS := '';
+    PS := '';
+    for I := 0 to Pred(Count) do
+    begin
+      if AIgnorePrimaryKeys and (APrimaryKeys.IndexOf(Props^[I]^.Name) > -1) then
+        Continue;
+      // a published property without a column value (an object property -
+      // a relation value, a plain object field) takes no column
+      if not RelationPropIsColumn(Props^[I]) then
+        Continue;
+      FS := FS + AFieldQuote + Props^[I]^.Name + AFieldQuote + ', ';
+      PS := PS + ':' + Props^[I]^.Name + ', ';
+    end;
+  finally
+    FreeMem(Props);
+  end;
+  // a class of primary keys only with the keys ignored has no column to
+  // insert: the typed builder refuses the same shape
+  if FS = '' then
+    raise EdSqlBuilder.Create('Field list must not be empty.');
+  SetLength(FS, Length(FS) - 2);
+  SetLength(PS, Length(PS) - 2);
+  Result := 'INSERT INTO ' + ATable + ' (' + LowerCase(FS) + ') ' +
+    'VALUES (' + LowerCase(PS) + ')';
+end;
+
+class function TdRelationWriteBuilder.UpdateSql(AClass: TClass;
+  const ATable: string; const APrimaryKeys: TStrings;
+  const AIgnorePrimaryKeys: Boolean; const AFieldQuote: String): string;
+var
+  Props: PPropList;
+  Count, I: Integer;
+  N: string;
+  FS, PS: string;
+begin
+  Result := '';
+  Count := GetPropList(PTypeInfo(AClass.ClassInfo), Props);
+  if (Count < 1) or not Assigned(Props) then
+    raise EdSqlBuilder.CreateFmt('Class "%s" publishes no fields to write.',
+      [AClass.ClassName]);
+  try
+    FS := '';
+    PS := '';
+    for I := 0 to Pred(Count) do
+    begin
+      N := Props^[I]^.Name;
+      if APrimaryKeys.IndexOf(N) > -1 then
+      begin
+        // the WHERE needs the key's value, and only a published property
+        // carries one: a key component the class does not publish would
+        // update by the remaining components alone, updating rows it
+        // cannot tell apart - refused, like the eager loader refuses a
+        // partially published composite key
+        PS := PS + AFieldQuote + N + AFieldQuote + ' = :' + N + ' AND ';
+        if AIgnorePrimaryKeys then
+          Continue;
+      end;
+      // a published property without a column value (an object property -
+      // a relation value, a plain object field) has no SET entry, exactly
+      // like it has no INSERT column
+      if not RelationPropIsColumn(Props^[I]) then
+        Continue;
+      FS := FS + AFieldQuote + N + AFieldQuote + ' = :' + N + ', ';
+    end;
+  finally
+    FreeMem(Props);
+  end;
+  if FS = '' then
+    raise EdSqlBuilder.Create('Field list must not be empty.');
+  if PS = '' then
+    raise EdSqlBuilder.Create('Condition list must not be empty.');
+  SetLength(FS, Length(FS) - 2);
+  SetLength(PS, Length(PS) - 5);
+  Result := 'UPDATE ' + ATable + ' SET ' + LowerCase(FS) + ' WHERE ' +
+    LowerCase(PS);
+end;
+
+class function TdRelationWriteBuilder.DeleteSql(AClass: TClass;
+  const ATable: string; const APrimaryKeys: TStrings;
+  const AFieldQuote: String): string;
+var
+  Props: PPropList;
+  Count, I: Integer;
+  PS: string;
+begin
+  Result := '';
+  Count := GetPropList(PTypeInfo(AClass.ClassInfo), Props);
+  if (Count < 1) or not Assigned(Props) then
+    raise EdSqlBuilder.CreateFmt('Class "%s" publishes no fields to write.',
+      [AClass.ClassName]);
+  try
+    PS := '';
+    for I := 0 to Pred(Count) do
+      if APrimaryKeys.IndexOf(Props^[I]^.Name) > -1 then
+        PS := PS + AFieldQuote + Props^[I]^.Name + AFieldQuote + ' = :' +
+          Props^[I]^.Name + ' AND ';
+  finally
+    FreeMem(Props);
+  end;
+  if PS = '' then
+    raise EdSqlBuilder.Create('Condition list must not be empty.');
+  SetLength(PS, Length(PS) - 5);
+  Result := 'DELETE FROM ' + ATable + ' WHERE ' + LowerCase(PS);
 end;
 
 { Typed criteria }
