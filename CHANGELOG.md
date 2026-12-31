@@ -10,6 +10,19 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- The relations demo shows the transaction wrapper its README section prescribes:
+  `demos/relations` fills the order_items table (which stayed empty before), enables
+  the enforced foreign keys as a connect-time param, and runs the cascaded delete of
+  person 1 inside RunInTransaction twice - a scope whose caller fails right after
+  the walk rolls the whole graph back (the counts survive: person, profile, orders,
+  items), a succeeding scope commits it (the counts fall to zero). RunInTransaction
+  takes a method (TdTransactionProc is "procedure of object"), so the two scopes are
+  TCascadeDemo's methods; the fixture's item properties spell their columns now
+  (Order_Id over order_id, Product_Name over product_name) - the save path writes
+  columns from the property mapping, the same declaration/property contract the
+  README spells, and the old OrderId/ProductName names wrote columns the demo's DDL
+  never had. The demo exits 0 with heaptrc reporting no unfreed blocks. No library
+  code changed. dopfrt.lpk 4.1.19.2.
 - The README (both languages) spells the declaration/property contract of the
   related-write key propagation (the Grok review of the PR #27): the save
   writes the owner's key through the child's published property whose name is

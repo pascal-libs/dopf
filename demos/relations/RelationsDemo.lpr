@@ -3,8 +3,8 @@ program RelationsDemo;
 {$mode objfpc}{$H+}
 
 uses
-  dOpf, dSQLdbBroker, sysutils, sqlite3conn, dOpfRelations, fgl, Classes,
-  Contnrs;
+  dOpf, dSQLdbBroker, sysutils, SQLdb, sqlite3conn, dOpfRelations, fgl,
+  Classes, Contnrs;
 
 type
 
@@ -28,8 +28,12 @@ type
     function GetOrder: TOrder;
   published
     property Id: Int64 read FId write FId;
-    property OrderId: Int64 read FOrderId write FOrderId;
-    property ProductName: string read FProductName write FProductName;
+    // the property spells the column: the column is the lowercased
+    // property name, and the relation declaration's foreign key is the
+    // same name the key propagation looks the property up by
+    property Order_Id: Int64 read FOrderId write FOrderId;
+    // like Order_Id above: the property spells the column
+    property Product_Name: string read FProductName write FProductName;
     property Quantity: Integer read FQuantity write FQuantity;
     property Price: Double read FPrice write FPrice;
   end;
@@ -98,6 +102,26 @@ type
   TPersonOpf = specialize TdGRelationalEntityOpf<TdSQLdbConnector, TdSQLdbQuery, TPerson>;
   TOrderOpf = specialize TdGRelationalEntityOpf<TdSQLdbConnector, TdSQLdbQuery, TOrder>;
   TProfileOpf = specialize TdGRelationalEntityOpf<TdSQLdbConnector, TdSQLdbQuery, TProfile>;
+  TOrderItemOpf = specialize TdGRelationalEntityOpf<TdSQLdbConnector, TdSQLdbQuery, TOrderItem>;
+
+  { TCascadeDemo - the scopes RunInTransaction runs: TdTransactionProc is
+    "procedure of object", so the delete walks are methods of this helper,
+    not nested procedures. DoCascadeDelete deletes the whole graph behind
+    person 1 (the cascade reads the database, deletes depth-first - items,
+    orders, profile - and removes the person last);
+    DoCascadeDeleteAndFail walks the same graph and raises right after it:
+    the wrapper rolls every delete back and re-raises, which is the
+    atomicity the wrapper exists for }
+  TCascadeDemo = class
+  private
+    FPersonOpf: TPersonOpf;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure LoadPerson1;
+    procedure DoCascadeDelete;
+    procedure DoCascadeDeleteAndFail;
+  end;
 
 var
   _con: TdSQLdbConnector = nil;
@@ -112,6 +136,14 @@ begin
     _con.Logger.FileName := 'RELATIONS_OUTPUT.LOG';
     _con.Driver := 'sqlite3';
     _con.Database := 'relations_demo.sqlite3';
+    // SQLite enforces foreign keys only when the connection asks for it:
+    // the caller's explicit decision, never the library's. The connect
+    // param is applied outside every transaction, where the pragma would
+    // be a no-op. The enforced keys are what make the cascade demo
+    // honest: the transaction wrapper is the only thing standing between
+    // a mid-failure and a half-deleted graph
+    (_con.Broker.Connection as TSQLConnection).Params.Text :=
+      'foreign_keys=ON';
   end;
   Result := _con;
 end;
@@ -249,6 +281,107 @@ begin
   end;
 end;
 
+{ TCascadeDemo }
+
+constructor TCascadeDemo.Create;
+begin
+  inherited Create;
+  FPersonOpf := TPersonOpf.Create(GetConnection, 'person');
+end;
+
+destructor TCascadeDemo.Destroy;
+begin
+  FreeAndNil(FPersonOpf);
+  inherited Destroy;
+end;
+
+procedure TCascadeDemo.LoadPerson1;
+begin
+  FPersonOpf.Entity.Id := 1;
+  if not FPersonOpf.Get then
+    raise Exception.Create('Person 1 is not in the database.');
+end;
+
+procedure TCascadeDemo.DoCascadeDelete;
+begin
+  LoadPerson1;
+  // the argument-less facade: the walk reads the database, deletes
+  // depth-first and removes the owner row last
+  FPersonOpf.DeleteWithCascade;
+end;
+
+procedure TCascadeDemo.DoCascadeDeleteAndFail;
+begin
+  DoCascadeDelete;
+  // the cascade succeeded; the caller's own rule did not - the wrapper
+  // must take every delete back
+  raise Exception.Create('the business rule failed after the cascade');
+end;
+
+// The row count of one table: the state reporter of the cascade demo
+function CountRows(const ATableName: string): Int64;
+var
+  qry: TdSQLdbQuery;
+begin
+  qry := TdSQLdbQuery.Create(GetConnection);
+  try
+    qry.SQL.Text := 'SELECT COUNT(*) FROM ' + ATableName;
+    qry.Open;
+    Result := qry.Fields[0].AsLargeInt;
+  finally
+    qry.Free;
+  end;
+end;
+
+// The shape of the graph the cascade demo works on
+procedure WriteGraphState;
+begin
+  WriteLn('  person rows: ', CountRows('person'),
+    ', profiles: ', CountRows('profiles'),
+    ', orders: ', CountRows('orders'),
+    ', order_items: ', CountRows('order_items'));
+end;
+
+// Cascaded delete under an explicit transaction scope: RunInTransaction
+// commits the whole graph delete on success and rolls every delete back
+// when the scope fails - the cascade itself runs no transaction
+// management (the README documents that)
+procedure DemonstrateCascadeDelete;
+var
+  Demo: TCascadeDemo;
+begin
+  WriteLn('');
+  WriteLn('=== Demonstrating Cascaded Delete in a Transaction ===');
+
+  Demo := TCascadeDemo.Create;
+  try
+    WriteLn('Before:');
+    WriteGraphState;
+
+    // Scope 1 - the delete runs, the caller fails right after it: the
+    // wrapper rolls every delete back and re-raises the failure
+    WriteLn('Scope 1: a cascade whose caller fails right after it...');
+    try
+      GetConnection.RunInTransaction(@Demo.DoCascadeDeleteAndFail);
+      WriteLn('  NOT REACHED: the failure must have raised.');
+      ExitCode := 1;
+    except
+      on E: Exception do
+        WriteLn('  raised and rolled back (', E.ClassName, ': ', E.Message, ')');
+    end;
+    WriteLn('After the rollback:');
+    WriteGraphState;
+
+    // Scope 2 - the same walk without the failure: the wrapper commits
+    WriteLn('Scope 2: the same cascade that succeeds...');
+    GetConnection.RunInTransaction(@Demo.DoCascadeDelete);
+    WriteLn('After the commit:');
+    WriteGraphState;
+  finally
+    Demo.Free;
+  end;
+end;
+
 // Procedure to create tables
 procedure CreateTables;
 var
@@ -352,6 +485,7 @@ var
   personOpf: TPersonOpf;
   orderOpf: TOrderOpf;
   profileOpf: TProfileOpf;
+  itemOpf: TOrderItemOpf;
   personId: Int64;
 begin
   WriteLn('Filling test data...');
@@ -401,6 +535,38 @@ begin
       orderOpf.Apply;
     finally
       orderOpf.Free;
+    end;
+
+    // Create the order items: the grandchildren the cascade deletes
+    // before the orders themselves
+    itemOpf := TOrderItemOpf.Create(GetConnection, 'order_items');
+    try
+      GetConnection.StartTransaction; // strict default: the writes need one
+      // The first order buys two
+      itemOpf.Entity.Order_Id := 1;
+      itemOpf.Entity.Product_Name := 'Laptop stand';
+      itemOpf.Entity.Quantity := 1;
+      itemOpf.Entity.Price := 24.90;
+      itemOpf.Add;
+
+      itemOpf.Entity.Id := 0;
+      itemOpf.Entity.Order_Id := 1;
+      itemOpf.Entity.Product_Name := 'USB-C hub';
+      itemOpf.Entity.Quantity := 2;
+      itemOpf.Entity.Price := 17.50;
+      itemOpf.Add;
+
+      // The second order buys one
+      itemOpf.Entity.Id := 0;
+      itemOpf.Entity.Order_Id := 2;
+      itemOpf.Entity.Product_Name := 'Mechanical keyboard';
+      itemOpf.Entity.Quantity := 1;
+      itemOpf.Entity.Price := 89.00;
+      itemOpf.Add;
+
+      itemOpf.Apply;
+    finally
+      itemOpf.Free;
     end;
   finally
     personOpf.Free;
@@ -552,6 +718,9 @@ begin
 
     // Lazy loading demo
     DemonstrateLazyLoading;
+
+    // Cascaded delete wrapped in a transaction (rollback, then commit)
+    DemonstrateCascadeDelete;
 
     WriteLn('');
     WriteLn('Demo completed successfully!');

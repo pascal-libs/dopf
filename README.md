@@ -214,7 +214,9 @@ add/modify/remove/get steps of the example over more rows, explicit keys through
 `demos/opf/normal` (the call-parameter flavor), `demos/opf/validate` (a `DoUpdating`
 override that validates the entity before the write), `demos/entity` (the query-level
 `TdGSQLdbEntityQuery`), `demos/query` (the criteria API with no SQL strings),
-`demos/relations` (relations and typed collections), `demos/session` (a session unit of
+`demos/relations` (relations and typed collections, and the cascaded delete wrapped
+in `RunInTransaction` — a caller failing right after the walk rolls the whole graph
+back, a succeeding one commits it), `demos/session` (a session unit of
 work, committed and rolled back) and `demos/sqlbuilder` (the statements the builders
 generate).
 
@@ -434,7 +436,8 @@ Loading:
   rollback requeues them in that same order, and the re-run deletes the children
   before the owner again. Wrap
   the call in a transaction (`RunInTransaction` or the session) when atomicity
-  matters: the cascade runs no transaction management of its own.
+  matters: the cascade runs no transaction management of its own (the
+  `demos/relations` demo runs the wrapper over enforced foreign keys).
 
 The section below covers `LoadWith`, the one-query eager JOIN of the HasMany/HasOne/
 BelongsTo relations; `BelongsToMany` loads through the lazy and the batch loaders only.
