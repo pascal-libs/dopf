@@ -720,6 +720,22 @@ type
     // as the string
     procedure CheckPendingChildTable(ARelation: TdRelationInfo;
       AChild: TObject; AMap: TStringList);
+    // The key-propagation contract of the whole graph a save is about to
+    // write, checked BEFORE anything of the call is declared, queued or
+    // run: every relation the call actually saves (its value is set - a
+    // nil value carries no intent and is never refused) must have the
+    // property its propagation writes the key into. A HasMany/HasOne
+    // declaration's foreign key names the target class's property, a
+    // BelongsTo declaration's local key the owner's reference property;
+    // a class publishing no property of that name used to be skipped by
+    // the propagation's silent exit, and the row went out without the
+    // key - with enforced foreign keys the INSERT failed, without them
+    // an orphan row. BelongsToMany joins are not checked: their link
+    // sync writes link rows, no property carries a key. AOwnerClass is
+    // the class of the entity the call saves - the owner whose reference
+    // property the BelongsTo propagation writes into
+    procedure CheckPropagationProperties(ARelEntity: IdRelationalEntity;
+      AOwnerClass: TClass);
     // Saves one related entity of ARelation: the insert-or-update decision
     // by the child's first metadata key ('' or '0' is a new row, the rule
     // of Save), immediate through a fresh target, deferred through an
@@ -3937,6 +3953,12 @@ begin
 
   RelEntity := GetRelationalEntity(AEntity);
 
+  // The key-propagation contract of the whole graph holds before
+  // everything else of this call, the first SQL included: the BelongsTo
+  // targets of the walk below save before the owner, and a refusal
+  // arriving after their inserts would leave rows behind
+  CheckPropagationProperties(RelEntity, AEntity.ClassType);
+
   // The pending-table rule of the whole graph holds BEFORE anything of
   // this call is queued: the refusal a child's second relation would
   // raise used to fire mid-walk, with the earlier relations of the very
@@ -4159,6 +4181,71 @@ begin
       Exit;
     end;
   AMap.AddObject(ChildTable, AChild);
+end;
+
+procedure TdGRelationalOpf.CheckPropagationProperties(
+  ARelEntity: IdRelationalEntity; AOwnerClass: TClass);
+var
+  RelInfo: TdRelationInfo;
+  RelObj: TObject;
+  I: Integer;
+begin
+  // the walk mirrors the save walk's children - the BelongsTo targets
+  // first, then the HasOne/HasMany values - and refuses on the property
+  // the propagation would write into, before the first SQL. GetPropInfo
+  // matches the name ignoring case, so only a property missing
+  // altogether refuses: a deliberately assigned key never saves a
+  // declaration whose property is absent
+  for I := 0 to ARelEntity.GetRelations.Count - 1 do
+  begin
+    RelInfo := ARelEntity.GetRelations[I];
+    case RelInfo.RelationType of
+      rtManyToOne:
+        // the saved target hands its key into the owner's reference
+        // property (PropagateOwnerReferences): the owner class must
+        // publish it. A target that is not set saves nothing
+        if ARelEntity.GetRelationValue(RelInfo.PropertyName) <> nil then
+          if GetPropInfo(PTypeInfo(AOwnerClass.ClassInfo),
+              RelInfo.LocalKey) = nil then
+            raise EdOpf.CreateFmt(
+              'SaveWithRelations: relation "%s" writes its saved ' +
+              'target''s key into the owner''s "%s" property, but "%s" ' +
+              'publishes no property of that name - the owner row would ' +
+              'be written without the reference; publish the property ' +
+              'the declaration''s local key names (the name match ' +
+              'ignores case).',
+              [RelInfo.PropertyName, RelInfo.LocalKey,
+               AOwnerClass.ClassName]);
+      rtOneToOne, rtOneToMany:
+        begin
+          RelObj := ARelEntity.GetRelationValue(RelInfo.PropertyName);
+          if RelObj = nil then
+            Continue;
+          // a to-many value that is no object list is the save walk's
+          // own refusal (with the owner already written) - not this
+          // one's; an empty list saves no child, nothing to check
+          if (RelInfo.RelationType = rtOneToMany) and
+            ((not (RelObj is TObjectList)) or
+             (TObjectList(RelObj).Count = 0)) then
+            Continue;
+          // the owner's key travels into the child's foreign-key
+          // property (PropagateChildForeignKeys): the target class must
+          // publish it - the published properties are inherited, so the
+          // declaration's class carries the check for a subclass child
+          if GetPropInfo(PTypeInfo(RelInfo.TargetClass.ClassInfo),
+              RelInfo.ForeignKey) = nil then
+            raise EdOpf.CreateFmt(
+              'SaveWithRelations: relation "%s" writes the owner''s key ' +
+              'into the "%s" property of its "%s" targets, but the ' +
+              'class publishes no property of that name - the row would ' +
+              'be written without its owner key; publish the property ' +
+              'the declaration''s foreign key names (the name match ' +
+              'ignores case).',
+              [RelInfo.PropertyName, RelInfo.ForeignKey,
+               RelInfo.TargetClass.ClassName]);
+        end;
+    end;
+  end;
 end;
 
 procedure TdGRelationalOpf.SaveChild(ARelation: TdRelationInfo;

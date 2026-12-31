@@ -124,9 +124,40 @@ type
     property Title: string read FTitle write FTitle;
   end;
 
+  { TSaveBareOrder - the HasMany target WITHOUT the foreign-key property:
+    the bare person's declaration names personid, the class publishes no
+    such property - the shape whose save used to write the child row
+    without its owner key }
+  TSaveBareOrder = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FAmount: Double;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Amount: Double read FAmount write FAmount;
+  end;
+
+  { TSaveBarePerson - the owner of the missing-key tests: its HasMany
+    declares the personid foreign key over the bare order, and its
+    BelongsTo names the companyid reference property the class itself
+    publishes neither }
+  TSaveBarePerson = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+  end;
+
   TSavePersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSavePerson>;
   TSavePersonEntityOpf = specialize TdGRelationalEntityOpf<TdSQLdbConnector, TdSQLdbQuery, TSavePerson>;
   TSaveOrderOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSaveOrder>;
+  TBarePersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSaveBarePerson>;
 
   { TTestSaveWithRelations - SaveWithRelations writes the whole graph the
     loaded relation values describe: the children by their own key
@@ -162,6 +193,9 @@ type
     procedure TestBelongsToManySyncIsIdempotent;
     procedure TestBelongsToManyKeylessTargetRefuses;
     procedure TestPlainTargetChildRefuses;
+    procedure TestMissingChildKeyPropertyRefuses;
+    procedure TestMissingOwnerReferenceRefuses;
+    procedure TestNilRelationValueSkipsKeyCheck;
     procedure TestCascadeDeletesChildrenRecursively;
     procedure TestCascadeSparesReferencedRows;
     procedure TestCascadeRefusesOwnerWithoutKey;
@@ -237,6 +271,26 @@ end;
 procedure TKeylessTag.ConfigureRelations(ARelations: TdRelationList);
 begin
   // nothing to declare
+end;
+
+{ TSaveBareOrder }
+
+procedure TSaveBareOrder.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the bare person names this relation from its side
+end;
+
+{ TSaveBarePerson }
+
+procedure TSaveBarePerson.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // the HasMany whose target publishes no personid property: the save
+  // refuses instead of writing an order row without its owner key
+  HasMany('Orders', TSaveBareOrder, 'orders', 'personid', 'id');
+  // the BelongsTo whose reference property the owner class itself
+  // publishes neither: the save refuses instead of writing a company
+  // row whose key has nowhere to go
+  BelongsTo('Company', TSaveCompany, 'company', 'id', 'companyid');
 end;
 
 { TTestSaveWithRelations }
@@ -642,6 +696,115 @@ begin
     end;
   finally
     Person.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestMissingChildKeyPropertyRefuses;
+var
+  Opf: TBarePersonOpf;
+  Person: TSaveBarePerson;
+  Orders: TObjectList;
+  Order: TSaveBareOrder;
+begin
+  // the target class publishes no personid property: the save refuses
+  // BEFORE its first SQL instead of writing the child row without its
+  // owner key (with enforced foreign keys the INSERT would fail, with
+  // none the row would be an orphan)
+  Opf := TBarePersonOpf.Create(FCon, 'person');
+  try
+    Person := TSaveBarePerson.Create;
+    try
+      Person.Name := 'Bare Child';
+      Orders := TObjectList.Create(True);
+      Order := TSaveBareOrder.Create;
+      Order.Amount := 42.5;
+      Orders.Add(Order);
+      Person.SetRelationValue('Orders', Orders);
+      try
+        Opf.SaveWithRelations(Person);
+        Fail('a target without the foreign-key property must be refused');
+      except
+        on E: EdOpf do
+          AssertTrue('Expected the foreign-key refusal, got: ' + E.Message,
+            (Pos('TSaveBareOrder', E.Message) > 0) and
+            (Pos('personid', E.Message) > 0) and
+            (Pos('Orders', E.Message) > 0));
+      end;
+      AssertEquals('The owner row was never written', 0,
+        Scalar('select count(*) from person'));
+      AssertEquals('The child row was never written', 0,
+        Scalar('select count(*) from orders'));
+    finally
+      Person.Free;
+    end;
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestMissingOwnerReferenceRefuses;
+var
+  Opf: TBarePersonOpf;
+  Person: TSaveBarePerson;
+  Company: TSaveCompany;
+begin
+  // the owner class publishes no companyid reference property: the
+  // saved company's key has nowhere to go, the save refuses before its
+  // first SQL - the BelongsTo targets save before the owner, so the
+  // refusal must beat that insert too
+  Opf := TBarePersonOpf.Create(FCon, 'person');
+  try
+    Person := TSaveBarePerson.Create;
+    try
+      Person.Name := 'Bare Owner';
+      Company := TSaveCompany.Create;
+      Company.Name := 'ACME';
+      Person.SetRelationValue('Company', Company);
+      try
+        Opf.SaveWithRelations(Person);
+        Fail('an owner without the reference property must be refused');
+      except
+        on E: EdOpf do
+          AssertTrue('Expected the reference refusal, got: ' + E.Message,
+            (Pos('TSaveBarePerson', E.Message) > 0) and
+            (Pos('companyid', E.Message) > 0) and
+            (Pos('Company', E.Message) > 0));
+      end;
+      AssertEquals('The company row was never written', 0,
+        Scalar('select count(*) from company'));
+      AssertEquals('The owner row was never written', 0,
+        Scalar('select count(*) from person'));
+    finally
+      Person.Free;
+    end;
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestNilRelationValueSkipsKeyCheck;
+var
+  Opf: TBarePersonOpf;
+  Person: TSaveBarePerson;
+begin
+  // the bare person's relations are declared but not set: a nil value
+  // carries no intent, the key check refuses only a relation the call
+  // actually saves - the save goes through
+  Opf := TBarePersonOpf.Create(FCon, 'person');
+  try
+    Person := TSaveBarePerson.Create;
+    try
+      Person.Name := 'No Intent';
+      Opf.SaveWithRelations(Person);
+      AssertEquals('The save went through', 1,
+        Scalar('select count(*) from person'));
+      AssertEquals('No children without the relation value', 0,
+        Scalar('select count(*) from orders'));
+    finally
+      Person.Free;
+    end;
+  finally
+    Opf.Free;
   end;
 end;
 

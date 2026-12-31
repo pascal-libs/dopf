@@ -10,6 +10,33 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- SaveWithRelations refuses a relation whose key-propagation property is missing
+  with EdOpf instead of writing the row without its key: a pre-graph walk (the
+  discipline of the round-5 pending-table refusal - nothing of the call is
+  declared, queued or run before it) checks every relation the call actually
+  saves for the property its propagation writes into - a HasMany/HasOne
+  declaration's foreign key on the target class, a BelongsTo declaration's local
+  key on the owner's class - and the refusal names the class, the property and
+  the relation. The missing property used to exit the propagation silently, so
+  the child row went out without its owner key (with enforced foreign keys the
+  INSERT failed, without them an orphan row) - the declaration/property contract
+  the README recorded but nothing enforced. The name match ignores case
+  (GetPropInfo), a deliberately assigned key never saves a declaration whose
+  property is absent, a nil relation value carries no intent and is never
+  refused, an empty to-many list saves no child and is not checked, the
+  BelongsToMany joins are not checked (their link sync writes link rows, no
+  property carries a key), and the silent exit in
+  TdKeyPropagationContext.WriteReference/ClearReference stays as a guard - the
+  pre-graph walk leaves a missing property no way to reach it. Four tests pin
+  the refusal: a HasMany target without the foreign-key property (immediate,
+  nothing written), a BelongsTo owner without the reference property (immediate,
+  the company row the walk would save first never goes out), the same refusal in
+  the deferred mode before anything queues (the Flush runs nothing of the
+  refused call), and the nil relation value saving through. Each fix was
+  verified by reverting it and watching its test fail (the reverted nil-gate
+  dies on the Company refusal of the nil-value save). Under heaptrc the suite
+  leaks the same 1470 blocks - byte for byte the round-6 baseline; the
+  pre-graph walk raises before any allocation. dopfrt.lpk 4.1.20.0.
 - The relations demo shows the transaction wrapper its README section prescribes:
   `demos/relations` fills the order_items table (which stayed empty before), enables
   the enforced foreign keys as a connect-time param, and runs the cascaded delete of

@@ -360,10 +360,17 @@ Loading:
   under the name convention (a column spells its property lowercased) the key
   lands in exactly the column the declaration names; the BelongsTo side mirrors
   it, the target's key landing in the owner's property the declaration's local
-  key names. A class publishing no property of that name receives no key: the
-  propagation silently skips it and the row is written without it — spell the
+  key names. A class publishing no property of that name refuses the save with
+  `EdOpf` before anything is written or queued: the walk that precedes every
+  `SaveWithRelations` checks every relation the call actually saves — a relation
+  whose value is nil carries no intent and is never checked, an empty to-many
+  list saves no child and is not checked, and the BelongsToMany joins are never
+  checked (their link sync writes link rows rather than keys into properties) —
+  for the property its propagation writes into, the declaration's foreign key on
+  the target class and its local key on the owner's, and the refusal names the
+  class, the property and the relation. The name match ignores case — spell the
   property like the column (the test fixture declares `personid` over the
-  property `PersonId`; the name match ignores case). Children absent from
+  property `PersonId`). Children absent from
   a loaded list are never deleted. A BelongsToMany relation syncs its link table to
   exactly the loaded list — the semantics of Django's `.set()`: missing pairs are
   added, surplus pairs are removed per pair, existing ones are never touched; a

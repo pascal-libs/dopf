@@ -147,6 +147,35 @@ type
 
   TShopUowOpf = specialize TdGSQLdbRelationalSessionOpf<TUowShop>;
 
+  { TUowBareOrder - the HasMany target WITHOUT the foreign-key property:
+    the bare person's declaration names personid, the class publishes no
+    such property - the shape whose save used to write the child row
+    without its owner key }
+  TUowBareOrder = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FAmount: Double;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Amount: Double read FAmount write FAmount;
+  end;
+
+  { TUowBarePerson - the owner of the deferred missing-key refusal test }
+  TUowBarePerson = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+  end;
+
+  TBarePersonUowOpf = specialize TdGSQLdbRelationalSessionOpf<TUowBarePerson>;
+
   { EUowCallback - raised by the write-event handlers of the tests, a
     class of their own so the tests can tell the callback error from
     any other one }
@@ -338,6 +367,7 @@ type
     procedure TestFreedSharedValueOutlivesItsFirstOwner;
     procedure TestFreedOpfHandsExecutedInsertToSurvivor;
     procedure TestSharedChildThroughTwoTablesRefuses;
+    procedure TestDeferredMissingChildKeyPropertyRefuses;
     procedure TestTrackedChildKeepsTargetBeforeOwner;
     procedure TestEventQueuedDeleteBehindNewEntryRuns;
     procedure TestScopeRollbackRestoresFlushedInsert;
@@ -418,6 +448,20 @@ procedure TUowShop.ConfigureRelations(ARelations: TdRelationList);
 begin
   BelongsTo('Manager', TUowStaff, 'uowstaff', 'id', 'managerid');
   BelongsTo('Cleaner', TUowStaff, 'uowstaffer', 'id', 'cleanerid');
+end;
+
+{ TUowBareOrder - the HasMany target without the foreign-key property }
+procedure TUowBareOrder.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the bare person names this relation from its side
+end;
+
+{ TUowBarePerson - the owner of the deferred missing-key refusal test }
+procedure TUowBarePerson.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // the HasMany whose target publishes no personid property: the save
+  // refuses before it queues anything
+  HasMany('Orders', TUowBareOrder, 'uowbareorder', 'personid', 'id');
 end;
 
 procedure TTestSessionUow.SetUp;
@@ -3317,6 +3361,76 @@ begin
     // names, both release, the object frees once (its death used to
     // free that instance twice, so the entity stayed alive here)
     ShopOpf.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestDeferredMissingChildKeyPropertyRefuses;
+var
+  BareOpf: TBarePersonUowOpf;
+  Orders: TObjectList;
+  Order: TUowBareOrder;
+  Raised: Boolean;
+  Q: TdSQLdbQuery;
+begin
+  // the review round that followed the table refusal: the target class
+  // publishes no personid property, so the owner's key has nowhere to
+  // go - the propagation used to exit silently and the child row went
+  // out without its key (an enforced foreign key fails the INSERT,
+  // nothing enforced leaves an orphan). The pre-graph walk refuses the
+  // save BEFORE anything of it is declared or queued, in the deferred
+  // mode too: the Flush has nothing of the refused call to run
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uowbareperson (id integer primary key autoincrement, ' +
+      'name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowbareorder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  BareOpf := TBarePersonUowOpf.Create(FSess);
+  try
+    BareOpf.Entity.Name := 'Bare';
+    Orders := TObjectList.Create(True);
+    Order := TUowBareOrder.Create;
+    Order.Amount := 42.5;
+    Orders.Add(Order);
+    BareOpf.Entity.SetRelationValue('Orders', Orders);
+    Raised := False;
+    try
+      BareOpf.SaveWithRelations;
+    except
+      on E: EdOpf do
+      begin
+        Raised := True;
+        AssertTrue('the refusal names the class, the property and the relation',
+          (Pos('TUowBareOrder', E.Message) > 0) and
+          (Pos('personid', E.Message) > 0) and
+          (Pos('Orders', E.Message) > 0));
+      end;
+    end;
+    AssertTrue('the missing foreign-key property refused', Raised);
+    // nothing of the refused call registered - not the owner's save,
+    // not the child's write: the Flush runs nothing of this save
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('the refused call queued nothing', 0,
+      SqlCount('INSERT INTO uowbareperson'));
+    AssertEquals('the refused call queued nothing', 0,
+      SqlCount('INSERT INTO uowbareorder'));
+    AssertEquals('the owner table stayed empty', 0,
+      DbScalar('select count(*) from uowbareperson'));
+    AssertEquals('the child table stayed empty', 0,
+      DbScalar('select count(*) from uowbareorder'));
+  finally
+    BareOpf.Free;
   end;
 end;
 
