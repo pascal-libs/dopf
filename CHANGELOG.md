@@ -20,6 +20,85 @@ the commit dates; merge commits are folded into their branches' content.
   property). The sharp edge the note records: a class publishing no property
   of that name receives no key - the propagation silently skips it and the
   row is written without it. No code changed; dopfrt.lpk 4.1.19.0.
+- The shared relation values are retained thread-safely, found in constant time
+  and down to their last list element, and a rollback takes the propagated keys
+  back (the PR #27 review, round 6). The retained-values registry lock was
+  broken: GRetainedLockDepth sat in a plain var where the metadata build stack's
+  twin sits in a threadvar, so a second thread reading depth > 0 skipped the
+  EnterCriticalSection and worked the registry concurrently with the holder -
+  corrupted list, desynced count, an unbalanced leave, exactly the hang the
+  review predicted. The counter is gone: a TRTLCriticalSection is re-entrant on
+  its owning thread on both platforms, and the release is nested - the last
+  slot's free runs a relational entity's destructor, which releases its own
+  values on the way down. The registry stopped scanning a TObjectList linearly
+  (every relation value of every entity passes through it, so a session loading
+  thousands of related entities paid an O(N^2) walk on the load and again on
+  the free, all under one global lock): TdRetainedTable is open addressing over
+  the retained pointer, linear probing, power-of-two buckets, backward-shift
+  deletions, grow at three quarters - find and release are O(1). A to-many list
+  that owns its children hands them to the registry at its first retain and
+  owns nothing from then on: every element dies at its last holder (one Tag
+  shared by two persons' Tags lists no longer dies at the first freed list),
+  and the takeover happens once per entry - a repeated retain only counts its
+  slot. The write context records every key the propagation wrote into an
+  owner's unset reference property (TdFilledReference, remembering the write
+  target that wrote it), and RollbackExecuted undoes them record by record
+  before the restore - a retried write re-propagates the retried rows' keys
+  instead of carrying a rolled-back row's key (with enforced foreign keys the
+  retry fails loudly, without them it writes a dangling reference). Three tests
+  pin the fixes: four threads piling their retains onto one shared value and
+  churning transient ones while the table grows, two persons' owning lists over
+  one Tag with the first holder freed before the second, and the
+  rollback-retry with foreign keys enforced; each fix was verified by reverting
+  it and watching its test fail. Tests: tests/console --all --format=plain:
+  536 run, 0 errors, 0 failures.
+- The shared relation values are retained, the different-tables refusal runs
+  ahead of the queue, and an executed insert replays after a freed OPF (the
+  PR #27 review, round 5). Relation values own their objects outright, so two
+  entities carrying one BelongsTo target died at the first holder's destroy,
+  leaving the other holders - and a deferred flush still to write the shared
+  child - on freed memory: every relation-value slot retains and releases
+  through the unit-level registry of dOpfRelations, and the object frees at its
+  last holder. The pending-table check moved out of SaveChild into
+  TdGRelationalOpf.CheckPendingWriteTables, which SaveWithRelations runs before
+  anything of the call is registered: it walks every child the call would save
+  and refuses when its pending write's table or the call's own earlier
+  relations' table differs - a refusal can no longer leave half the graph of a
+  failed save in the queue. A dying OPF's journal records hand themselves over:
+  the registration re-arms to the surviving target's executor (insert, or
+  update for a membership), TdWorkEntry.RestoreStatementState reports the
+  context it adopts into an entry that carries none, the record marks it
+  (TdWorkOp.Restored) and leaves the context to the entry - the rollback
+  restores the shared insert and the retry repeats it through the surviving
+  target. Four tests pin the fixes: the literal two-entities-one-person shape,
+  the freed-OPF executed-insert hand-over, the graph-wide pre-queue refusal,
+  and the plain rollback-retry relation write; each fix was verified by
+  reverting it and watching its test fail. Tests: tests/console
+  --all --format=plain: 533 run, 0 errors, 0 failures.
+- The deferred relation writes are keyed by their declarations and owned by
+  their OPFs (the PR #27 review, round 4). RelatedTargetOf keys the write
+  target by the relation declaration, not the child's address - the child
+  instance dies with its flush and a new object can take its address, and a
+  target found by the old pointer wrote the new save into the old declaration's
+  table; the declaration's table resolution moved onto
+  TdRelationInfo.TargetTable, a method, because FPC refuses a global generic
+  that references the unit's static symtable. One pending write serves one table: relations
+  whose declarations resolve to the same table keep sharing the child's single
+  queued entry (the one statement serves every pair), and a second relation
+  whose table differs refuses with EdOpf at the save. Every key pair remembers
+  the write target that added it (TdKeyPropagation.AddedBy): the new
+  IdOpfWorkQueue.RetireEntriesOf, called by TdGRelationalOpf.Destroy for every
+  target it owns, takes the dying OPF's pairs out of every pending entry's
+  context and every journal record a rollback may restore, drops the target's
+  own records, and hands an entry whose context still carries pairs another
+  OPF registered to the first surviving pair's target (the kind decides the
+  executor: insert, or update for the demoted membership). TdWorkContext
+  carries the purge as a virtual, so the session unit stays ignorant of what
+  the pairs mean. Three tests pin the fixes: the freed entry-owning OPF, the
+  freed pair-registering OPF, and one staff instance saved through two
+  relations whose declarations name different tables; each fix was verified by
+  reverting it and watching its test fail. Tests: tests/console
+  --all --format=plain: 530 run, 0 errors, 0 failures.
 - The key pairs and the orderings a related-write save registers move off the
   per-OPF write targets onto the work-queue entry itself, and die with the
   Flush that ran them (the PR #27 review, round 3). The entry carries its pairs
