@@ -352,7 +352,16 @@ Loading:
   fills a still-unset property: a reference (or foreign key) the caller assigned
   deliberately is never overwritten — replacing the BelongsTo target of an owner
   whose reference is already set saves the new target and leaves the owner pointing
-  at the old one. Children absent from
+  at the old one. The key itself travels through the child's published property
+  whose name is the declaration's foreign key — the same string the loads join
+  the target's column by — so the target class must publish that property, and
+  under the name convention (a column spells its property lowercased) the key
+  lands in exactly the column the declaration names; the BelongsTo side mirrors
+  it, the target's key landing in the owner's property the declaration's local
+  key names. A class publishing no property of that name receives no key: the
+  propagation silently skips it and the row is written without it — spell the
+  property like the column (the test fixture declares `personid` over the
+  property `PersonId`; the name match ignores case). Children absent from
   a loaded list are never deleted. A BelongsToMany relation syncs its link table to
   exactly the loaded list — the semantics of Django's `.set()`: missing pairs are
   added, surplus pairs are removed per pair, existing ones are never touched; a

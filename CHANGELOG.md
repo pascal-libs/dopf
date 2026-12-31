@@ -10,6 +10,16 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- The README (both languages) spells the declaration/property contract of the
+  related-write key propagation (the Grok review of the PR #27): the save
+  writes the owner's key through the child's published property whose name is
+  the declaration's foreign key - the same string the loads join the target's
+  column by - so the target class must publish that property, and under the
+  name convention the key then lands in exactly the declared column (the
+  BelongsTo side mirrors it over the local key naming the owner's reference
+  property). The sharp edge the note records: a class publishing no property
+  of that name receives no key - the propagation silently skips it and the
+  row is written without it. No code changed; dopfrt.lpk 4.1.19.0.
 - The key pairs and the orderings a related-write save registers move off the
   per-OPF write targets onto the work-queue entry itself, and die with the
   Flush that ran them (the PR #27 review, round 3). The entry carries its pairs
