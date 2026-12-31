@@ -378,15 +378,23 @@ Loading:
   take its address). One pending write serves one table: relations whose
   declarations resolve to the same table share the child's single queued entry
   (the one statement serves every pair), and a second relation whose table
-  differs refuses with `EdOpf` — save the two in separate flushes. Freeing a
-  relational OPF before the Flush takes the key pairs it registered out of every
-  entry and journal record they sit on and drops its own queued entries with it —
-  unless an entry still carries pairs another OPF registered: that one hands its
-  pending statement over to the target the surviving pair names, and the shared
-  write runs without reading the dead OPF's owners. A rollback requeues the
-  executed deletes in the order
-  their statements ran, so the cascade's children still delete before their
-  owner on the re-run.
+  differs refuses with `EdOpf` — and the refusal walks the whole graph BEFORE
+  the call queues anything, so a failed save leaves nothing of itself in the
+  queue (no half-written graph for the next Flush to commit). Relation values
+  RETAIN their objects: an object several entities carry (two orders over one
+  BelongsTo target) or one entity carries under several names lives until its
+  LAST holder releases it — freeing the first owner does not free it and the
+  deferred writes still read it whole; do not `Free` such an object behind the
+  holders' backs (destroy the owning entities, or `UnloadRelation` first).
+  Freeing a relational OPF before the Flush takes the key pairs it registered
+  out of every entry and journal record they sit on and drops its own queued
+  entries with it — unless another OPF's pairs are still on them: a pending
+  entry hands its statement over to the target the surviving pair names, and
+  an executed statement's journal record hands itself over the same way, so a
+  rollback of the open transaction replays the shared child's insert through
+  the surviving target instead of losing it. A rollback requeues the executed
+  deletes in the order their statements ran, so the cascade's children still
+  delete before their owner on the re-run.
 - `DeleteWithCascade` deletes the entity's row and, over the declared relations,
   everything that hangs off it in the database. The owner must carry a key (an
   unset one refuses with `EdOpf` — the relations are resolved by it). The walk
@@ -924,7 +932,11 @@ The rules, in detail:
   A relational OPF's key pairs (the hand-offs its relation saves
   registered) die with it the same way: they leave the pending entries
   and the journals, and an entry two OPFs share survives the OPF that
-  queued it when the other's pairs are still on it.
+  queued it when the other's pairs are still on it — a pending entry
+  hands its statement over to the surviving pair's target, and so does
+  the journal record of a statement that already ran into the open
+  transaction: a rollback then replays the shared write through the
+  surviving target instead of losing it.
 - `SaveWithRelations` follows `Deferred` like `Add`/`Modify`: under a
   deferred session it registers the main entity's write — an insert, or
   an update that the dirty check measures like a queued `Update` (so

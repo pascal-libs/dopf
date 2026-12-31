@@ -225,9 +225,11 @@ type
     // list its statement took. The context merges into the one the
     // entry may already carry again (a re-registered statement's fresh
     // hand-offs must survive the restore), the dependencies join the
-    // list the same way
-    procedure RestoreStatementState(AContext: TObject;
-      AWaitsFor: TdWorkEntryList);
+    // list the same way. True when the entry ADOPTED AContext (it
+    // carried none): the ownership moved, and the record must not free
+    // the context at its own death
+    function RestoreStatementState(AContext: TObject;
+      AWaitsFor: TdWorkEntryList): Boolean;
     // The entries the others wait for leave those lists behind: a
     // stale reference would order a later Flush by a dead entry
     destructor Destroy; override;
@@ -262,9 +264,15 @@ type
     // re-run the keys of an earlier one), and a rollback of the
     // transaction puts them back. The record owns the context and the
     // list; the list holds references to entries, which live in the
-    // queue or with their own records
+    // queue or with their own records. The context's ownership is
+    // released to the entry on a restore that adopts it (the entry had
+    // none - see TdWorkEntry.RestoreStatementState): Restored marks
+    // that, and the destructor leaves it alone
     Context: TObject;
     WaitsFor: TdWorkEntryList;
+    // the context left with the entry at the rollback's restore: the
+    // record dies without freeing it (see the Context comment)
+    Restored: Boolean;
     constructor Create(AEntry: TdWorkEntry; AKind: TdWorkKind;
       const APrev: TdWorkState);
     destructor Destroy; override;
@@ -982,8 +990,8 @@ begin
     WaitsFor.Add(AEntry);
 end;
 
-procedure TdWorkEntry.RestoreStatementState(AContext: TObject;
-  AWaitsFor: TdWorkEntryList);
+function TdWorkEntry.RestoreStatementState(AContext: TObject;
+  AWaitsFor: TdWorkEntryList): Boolean;
 var
   I: Integer;
 begin
@@ -995,11 +1003,19 @@ begin
   if AContext <> nil then
   begin
     if WriteContext = nil then
+    begin
       // the record's ownership moves with it
-      WriteContext := AContext
+      WriteContext := AContext;
+      Result := True;
+    end
     else
+    begin
       TdWorkContext(WriteContext).AppendFrom(TdWorkContext(AContext));
-  end;
+      Result := False;
+    end;
+  end
+  else
+    Result := False;
   if AWaitsFor <> nil then
     for I := 0 to Pred(AWaitsFor.Count) do
       AddDependency(AWaitsFor[I]);
@@ -1038,8 +1054,10 @@ begin
     Entry.Free;
   // the statement's consumed state dies with the record: a committed
   // transaction's keys are handed over for good, a restored one moved
-  // back to the entry (the list holds references only)
-  Context.Free;
+  // back to the entry (the list holds references only) - a context the
+  // restore adopted belongs to the entry from then on
+  if not Restored then
+    Context.Free;
   WaitsFor.Free;
   inherited Destroy;
 end;
@@ -1638,12 +1656,50 @@ begin
   // those into their entries, and the pairs of a dead target must not
   // come back with them. Its own records go with it, like DropEntriesOf
   // drops them: a record whose registration carries the dead target's
-  // executor must not put its statement back at a rollback
+  // executor must not put its statement back at a rollback - unless the
+  // record's context still carries a pair of a surviving target: the
+  // statement that ran (the shared child's insert, say) is the one the
+  // surviving OPF's pairs fed from, and dropping the record would lose
+  // the insert for good - the rollback could not replay it, and the
+  // surviving owner's write would carry the rolled-back key (see the
+  // record hand-over below)
   for I := FOps.Count - 1 downto 0 do
   begin
     if FOps[I].Context <> nil then
-      TdWorkContext(FOps[I].Context).RetireOwnerPairs(AOwner);
-    if FOps[I].Prev.Owner = AOwner then
+      Survivor := TdWorkContext(FOps[I].Context).RetireOwnerPairs(AOwner)
+    else
+      Survivor := nil;
+    if FOps[I].Prev.Owner <> AOwner then
+      Continue;
+    // the record hands itself over when a surviving pair names a live
+    // target: its registration is re-armed to that target's executor
+    // (insert, or update for a membership), so RollbackExecuted puts
+    // the statement back through the target that remains
+    if (Survivor <> nil) and Supports(Survivor, IdOpfWorkTarget, T) and
+      (FOps[I].Prev.Kind in [wkInsert, wkUpdate, wkTrack]) then
+    begin
+      if FOps[I].Prev.Kind = wkInsert then
+        FOps[I].Prev.Exec := T.InsertExecutor
+      else
+        FOps[I].Prev.Exec := T.UpdateExecutor;
+      FOps[I].Prev.Owner := Survivor;
+      FOps[I].Prev.Target := T;
+      // the entry the statement closed into is queued still (an insert
+      // or an update never parks): its membership executor and owner
+      // point at the dead target until the rollback replaces them from
+      // the record - re-arm them now, or a dirty flush before the
+      // rollback would call the dead one. An entry a later registration
+      // turned back into a pending insert or update carries its own
+      // fresh executor; the pending hand-over below re-arms it
+      E := FOps[I].Entry;
+      if (E <> nil) and (E.Kind = wkTrack) then
+      begin
+        E.Exec := T.UpdateExecutor;
+        E.Owner := Survivor;
+        FillTarget(E, Survivor);
+      end;
+    end
+    else
       FOps.Delete(I);
   end;
   for I := FEntries.Count - 1 downto 0 do
@@ -1768,8 +1824,10 @@ begin
       // the statement's consumed state comes back with the
       // registration: the keys it must propagate and the order its
       // pairs need are pending again (the re-run writes the rows the
-      // rollback took back, the keys have to land with them)
-      E.RestoreStatementState(Op.Context, Op.WaitsFor);
+      // rollback took back, the keys have to land with them). A context
+      // the entry adopts is the entry's from then on - the record dies
+      // at the clear below without freeing it
+      Op.Restored := E.RestoreStatementState(Op.Context, Op.WaitsFor);
     end;
   end;
   // the executed deletes are queued again, in the order their

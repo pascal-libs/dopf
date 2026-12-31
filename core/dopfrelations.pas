@@ -70,8 +70,8 @@ type
     // registry when it is empty (the same resolution every relation
     // load uses). The write targets keep their declaration's table, and
     // a deferred save refuses a second relation whose table differs
-    // while the entity is already queued (see
-    // TdGRelationalOpf.SaveChild)
+    // while the entity is queued for one (see
+    // TdGRelationalOpf.CheckPendingWriteTables)
     function TargetTable: string;
     property RelationType: TdRelationType read FRelationType;
     property PropertyName: string read FPropertyName;
@@ -660,6 +660,24 @@ type
     // target found by the old pointer would write the new save into
     // the old declaration's table
     function RelatedTargetOf(ARelation: TdRelationInfo): TRelatedTarget;
+    // The pending-table rule of the whole graph a deferred save is about
+    // to queue, checked BEFORE anything of the call is registered: every
+    // child the call would save must carry one table - the one its
+    // already-pending write serves (an earlier call queued the child),
+    // and the one the earlier relations of this very call queue it for.
+    // Raising mid-walk instead used to leave the already-registered
+    // relations of the same save in the queue: the next Flush wrote half
+    // the graph of a call that failed. An immediate session skips the
+    // check - nothing queues
+    procedure CheckPendingWriteTables(ARelEntity: IdRelationalEntity);
+    // The rule for one child of the walk above: the tables of the pairs
+    // already pending for it (WriteContextOf) and the table ARelation
+    // saves it into must agree, and so must the tables of the relations
+    // of this one call that save it. AMap carries the children the call
+    // has decided to queue so far - the child as the object, its table
+    // as the string
+    procedure CheckPendingChildTable(ARelation: TdRelationInfo;
+      AChild: TObject; AMap: TStringList);
     // Saves one related entity of ARelation: the insert-or-update decision
     // by the child's first metadata key ('' or '0' is a new row, the rule
     // of Save), immediate through a fresh target, deferred through an
@@ -918,6 +936,106 @@ threadvar
   // Nesting depth of MetadataLock on the calling thread: > 0 while held
   GLockDepth: Integer;
 
+type
+  { TdRetainedValue - one entry of the relation-value registry: the
+    retained object and the number of relation-value slots holding it.
+    The reference is weak: the slots hold the object too }
+  TdRetainedValue = class(TObject)
+    Value: TObject;
+    Count: Integer;
+  end;
+
+var
+  // Serialises the relation-value registry. Re-entrant on the calling
+  // thread through GRetainedLockDepth, like MetadataLock: releasing the
+  // last slot frees the object, and a freed relational entity releases
+  // its own values on the way down
+  RetainedValuesLock: TRTLCriticalSection;
+  // Nesting depth of RetainedValuesLock on the calling thread
+  GRetainedLockDepth: Integer = 0;
+  // The registry itself, created on the first retain under the lock
+  GRetainedValues: TObjectList; // of TdRetainedValue, owns the entries
+
+procedure LockRetainedValues;
+begin
+  if GRetainedLockDepth = 0 then
+    EnterCriticalSection(RetainedValuesLock);
+  Inc(GRetainedLockDepth);
+end;
+
+procedure UnlockRetainedValues;
+begin
+  Dec(GRetainedLockDepth);
+  if GRetainedLockDepth = 0 then
+    LeaveCriticalSection(RetainedValuesLock);
+end;
+
+// Retains AValue as a relation value: the object lives until the last
+// slot holding it releases. One object may sit in many slots - two
+// entities sharing one BelongsTo target, one entity carrying it under
+// two names - and it dies exactly once, at the last release, instead of
+// at the first entity to die (which used to leave the other holders -
+// and a deferred flush still to write it - on freed memory)
+procedure dRetainRelationValue(AValue: TObject);
+var
+  I: Integer;
+  Retained: TdRetainedValue;
+begin
+  if AValue = nil then
+    Exit;
+  LockRetainedValues;
+  try
+    if GRetainedValues = nil then
+      GRetainedValues := TObjectList.Create(True);
+    for I := 0 to Pred(GRetainedValues.Count) do
+      if TdRetainedValue(GRetainedValues[I]).Value = AValue then
+      begin
+        Inc(TdRetainedValue(GRetainedValues[I]).Count);
+        Exit;
+      end;
+    Retained := TdRetainedValue.Create;
+    Retained.Value := AValue;
+    Retained.Count := 1;
+    GRetainedValues.Add(Retained);
+  finally
+    UnlockRetainedValues;
+  end;
+end;
+
+// Releases one relation-value slot of AValue: the object is freed when
+// the last slot holding it releases, and stays alive (with its
+// registry entry) for every holder that remains
+procedure dReleaseRelationValue(AValue: TObject);
+var
+  I: Integer;
+  Retained: TdRetainedValue;
+  Value: TObject;
+begin
+  if AValue = nil then
+    Exit;
+  LockRetainedValues;
+  try
+    if GRetainedValues <> nil then
+      for I := 0 to Pred(GRetainedValues.Count) do
+        if TdRetainedValue(GRetainedValues[I]).Value = AValue then
+        begin
+          Retained := TdRetainedValue(GRetainedValues[I]);
+          Dec(Retained.Count);
+          if Retained.Count <= 0 then
+          begin
+            Value := Retained.Value;
+            GRetainedValues.Delete(I); // the entry dies with its last slot
+            // re-entrant: a freed relational entity releases its own
+            // values on the way down
+            Value.Free;
+          end;
+          Exit;
+        end;
+  finally
+    UnlockRetainedValues;
+  end;
+end;
+
 { TdRelationInfo }
 
 // The rule of the relation identifiers: the one plain-identifier rule
@@ -1019,7 +1137,14 @@ constructor TdRelationalEntity.Create;
 begin
   inherited Create;
   FRelationValues := TStringList.Create;
-  FRelationValues.OwnsObjects := True; // Automatic memory management
+  // The list does NOT own its objects: every stored value is retained
+  // in the shared registry (dRetainRelationValue below), and releasing
+  // it there frees it at the LAST holder - an object several slots
+  // share (two entities over one BelongsTo target, one entity carrying
+  // it under two names) used to die at the first entity to destroy,
+  // leaving the other holders - and a deferred flush still to write it
+  // - on freed memory
+  FRelationValues.OwnsObjects := False;
   // Loaded flags are per-instance state (case-insensitive: relation names
   // match SameText, like TdRelationList.FindByProperty); the relation map
   // itself is NOT built here - it is shared per class in TdMetadataRegistry
@@ -1032,8 +1157,18 @@ begin
 end;
 
 destructor TdRelationalEntity.Destroy;
+var
+  I: Integer;
 begin
   FLoadedRelations.Free;
+  // releasing, not freeing: an object several relation-value slots hold
+  // dies at its last holder, not at the first entity to destroy
+  if FRelationValues <> nil then
+    for I := 0 to Pred(FRelationValues.Count) do
+    begin
+      dReleaseRelationValue(FRelationValues.Objects[I]);
+      FRelationValues.Objects[I] := nil;
+    end;
   FRelationValues.Free;
   inherited Destroy;
 end;
@@ -1066,15 +1201,21 @@ end;
 procedure TdRelationalEntity.UnloadRelation(const APropertyName: string);
 var
   Index: Integer;
+  Value: TObject;
 begin
   Index := FLoadedRelations.IndexOf(APropertyName);
   if Index >= 0 then
     FLoadedRelations.Delete(Index);
-  // FRelationValues owns its objects: deleting the entry frees the
-  // cached value (a related entity or the to-many list)
+  // the registry releases the cached value (a related entity or the
+  // to-many list): it dies here unless another slot still holds it
   Index := FRelationValues.IndexOf(APropertyName);
   if Index >= 0 then
+  begin
+    Value := FRelationValues.Objects[Index];
+    FRelationValues.Objects[Index] := nil;
     FRelationValues.Delete(Index);
+    dReleaseRelationValue(Value);
+  end;
 end;
 
 procedure TdRelationalEntity.RegisterRelation(AInfo: TdRelationInfo);
@@ -1125,11 +1266,17 @@ begin
   Index := FRelationValues.IndexOf(APropertyName);
   if Index >= 0 then
   begin
-    FRelationValues.Objects[Index].Free; //? Recheck. Frees old one before assigning
+    // retained before the old slot releases: re-setting the very same
+    // object must not free it between the two calls
+    dRetainRelationValue(AValue);
+    dReleaseRelationValue(FRelationValues.Objects[Index]);
     FRelationValues.Objects[Index] := AValue
   end
   else
+  begin
+    dRetainRelationValue(AValue);
     FRelationValues.AddObject(APropertyName, AValue);
+  end;
 end;
 
 function TdRelationalEntity.GetRelationValue(const APropertyName: string): TObject;
@@ -3463,6 +3610,13 @@ begin
 
   RelEntity := GetRelationalEntity(AEntity);
 
+  // The pending-table rule of the whole graph holds BEFORE anything of
+  // this call is queued: the refusal a child's second relation would
+  // raise used to fire mid-walk, with the earlier relations of the very
+  // same call (the BelongsTo targets, the owner itself) already in the
+  // queue - the next Flush wrote half the graph of a failed save
+  CheckPendingWriteTables(RelEntity);
+
   // The BelongsTo targets save first: a new one is inserted with its
   // generated key read back (at Flush in the deferred mode), so the
   // owner's reference property can take it into the owner write that
@@ -3589,12 +3743,102 @@ begin
       Exit(TRelatedTarget(FRelatedTargets[I]));
 end;
 
+procedure TdGRelationalOpf.CheckPendingWriteTables(
+  ARelEntity: IdRelationalEntity);
+var
+  Deferred: Boolean;
+  RelInfo: TdRelationInfo;
+  RelObj: TObject;
+  RelList: TObjectList;
+  Map: TStringList;
+  I, J: Integer;
+begin
+  Deferred := (WorkQueue <> nil) and WorkQueue.GetDeferred;
+  if not Deferred then
+    Exit; // the immediate save writes at once, nothing queues
+  // the walk mirrors the save walk's children - the BelongsTo targets
+  // first, then the HasOne/HasMany/BelongsToMany values - and decides
+  // the table of every child it would queue, without queueing anything
+  Map := TStringList.Create;
+  try
+    for I := 0 to ARelEntity.GetRelations.Count - 1 do
+    begin
+      RelInfo := ARelEntity.GetRelations[I];
+      RelObj := ARelEntity.GetRelationValue(RelInfo.PropertyName);
+      if RelObj = nil then
+        Continue;
+      if RelInfo.RelationType in [rtManyToOne, rtOneToOne] then
+        CheckPendingChildTable(RelInfo, RelObj, Map)
+      else
+      begin
+        // a relation whose value is no object list is refused by the
+        // save walk itself (with the owner already queued - the shape
+        // this walk does not change); the table rule applies to lists
+        if not (RelObj is TObjectList) then
+          Continue;
+        RelList := TObjectList(RelObj);
+        for J := 0 to RelList.Count - 1 do
+          if RelList[J] <> nil then
+            CheckPendingChildTable(RelInfo, RelList[J], Map);
+      end;
+    end;
+  finally
+    Map.Free;
+  end;
+end;
+
+procedure TdGRelationalOpf.CheckPendingChildTable(ARelation: TdRelationInfo;
+  AChild: TObject; AMap: TStringList);
+var
+  CtxObj: TObject;
+  PendingTable, ChildTable: string;
+  I: Integer;
+begin
+  ChildTable := ARelation.TargetTable;
+  // the entry an earlier call queued for the child carries the pairs of
+  // the relations it was queued for: one pending write per entity
+  // instance, and a second relation whose declaration resolves to a
+  // DIFFERENT table cannot share the entry - its statement would write
+  // the pending table or die on a column it does not have
+  CtxObj := WorkQueue.WriteContextOf(AChild);
+  if CtxObj <> nil then
+    for I := 0 to Pred(TdKeyPropagationContext(CtxObj).Pairs.Count) do
+    begin
+      PendingTable :=
+        TdKeyPropagationContext(CtxObj).Pairs[I].Relation.TargetTable;
+      if not SameText(PendingTable, ChildTable) then
+        raise EdOpf.CreateFmt(
+          'SaveWithRelations: relation "%s" saves "%s" into table "%s", ' +
+          'but the entity is already queued for a write into "%s" - one ' +
+          'pending write serves one table; save the two relations in ' +
+          'separate flushes.',
+          [ARelation.PropertyName, AChild.ClassName,
+           ChildTable, PendingTable]);
+    end;
+  // the relations of this very call that save the same child must
+  // resolve to one table as well: the call raises here, before its
+  // first relation registered anything
+  for I := 0 to Pred(AMap.Count) do
+    if AMap.Objects[I] = AChild then
+    begin
+      if not SameText(AMap.Strings[I], ChildTable) then
+        raise EdOpf.CreateFmt(
+          'SaveWithRelations: relation "%s" saves "%s" into table "%s", ' +
+          'but the same save already queues the entity for a write into ' +
+          '"%s" - one pending write serves one table; save the two ' +
+          'relations in separate flushes.',
+          [ARelation.PropertyName, AChild.ClassName,
+           ChildTable, AMap.Strings[I]]);
+      Exit;
+    end;
+  AMap.AddObject(ChildTable, AChild);
+end;
+
 procedure TdGRelationalOpf.SaveChild(ARelation: TdRelationInfo;
   AChild: TObject; AOwner: T3);
 var
   Deferred: Boolean;
-  I: Integer;
-  Key, PendingTable: string;
+  Key: string;
   Pks: TStrings;
   Target: TRelatedTarget;
   Ctx: TdKeyPropagationContext;
@@ -3612,38 +3856,18 @@ begin
     Key := '';
   if Deferred then
   begin
-    // the pending table check comes first, while nothing of this call
-    // is registered: the entry the queue may already hold for the child
-    // (an earlier call's, this OPF's or another one's) carries the
-    // pairs of the relations it was queued for. One pending write per
-    // entity instance: a second relation whose declaration resolves to
-    // a DIFFERENT table cannot share the entry - its statement would
-    // write the pending table or die on a column it does not have.
-    // Relations onto the same table share the entry the way they always
-    // have (the columns come from the child class, the same for both)
-    CtxObj := WorkQueue.WriteContextOf(AChild);
-    if CtxObj <> nil then
-      for I := 0 to Pred(TdKeyPropagationContext(CtxObj).Pairs.Count) do
-      begin
-        PendingTable :=
-          TdKeyPropagationContext(CtxObj).Pairs[I].Relation.TargetTable;
-        if not SameText(PendingTable, ARelation.TargetTable) then
-          raise EdOpf.CreateFmt(
-            'SaveChild: relation "%s" saves "%s" into table "%s", but the ' +
-            'entity is already queued for a write into "%s" - one pending ' +
-            'write serves one table; save the two relations in separate ' +
-            'flushes.',
-            [ARelation.PropertyName, AChild.ClassName,
-             ARelation.TargetTable, PendingTable]);
-      end;
-    // the target must outlive the call - its executors run at Flush.
-    // One target per relation declaration: a relation whose child was
-    // queued before is served by the target the first call created, and
-    // the statements it builds write that declaration's own table. The
-    // child instance is not a reuse key - it dies with its flush, a new
-    // object can take its address, and a target found by the old
-    // pointer would write the new save into the old declaration's
-    // table
+    // The pending-table rule held before anything of the call queued
+    // (CheckPendingWriteTables, called by SaveWithRelations): the child
+    // reaching this point carries one table - its pending write's, this
+    // call's earlier relations'. The check itself lives on the save
+    // walk, so a refusal can no longer leave the earlier relations of
+    // the same save in the queue. One target per relation declaration:
+    // a relation whose child was queued before is served by the target
+    // the first call created, and the statements it builds write that
+    // declaration's own table. The child instance is not a reuse key -
+    // it dies with its flush, a new object can take its address, and a
+    // target found by the old pointer would write the new save into the
+    // old declaration's table
     Target := RelatedTargetOf(ARelation);
     if Target = nil then
     begin
@@ -3669,6 +3893,7 @@ begin
     // before the Flush (IdOpfWorkQueue.RetireEntriesOf). The context
     // dies with the statement that consumed it, so no pair outlives
     // the write it fed
+    CtxObj := WorkQueue.WriteContextOf(AChild);
     if CtxObj = nil then
     begin
       Ctx := TdKeyPropagationContext.Create;
@@ -4083,9 +4308,12 @@ end;
 
 initialization
   InitCriticalSection(MetadataLock);
+  InitCriticalSection(RetainedValuesLock);
 
 finalization
   FreeAndNil(TdMetadataRegistry.FInstance);
+  FreeAndNil(GRetainedValues);
   DoneCriticalSection(MetadataLock);
+  DoneCriticalSection(RetainedValuesLock);
 
 end.

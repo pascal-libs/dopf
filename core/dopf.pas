@@ -530,7 +530,13 @@ type
     // hand-offs another target registered, hand their pending statement
     // over to the first surviving pair's target: its executors run the
     // entry from here on, and its declaration names the table the
-    // surviving pairs name too
+    // surviving pairs name too. A journal record of AOwner whose
+    // context still carries surviving pairs hands itself over the same
+    // way: the statement it ran (the shared child's insert) is the one
+    // the surviving pairs fed from, so a rollback replays it through
+    // the surviving target instead of losing the insert for good - and
+    // the entry the statement closed into is re-armed to the surviving
+    // executor while it waits for that rollback
     procedure RetireEntriesOf(AOwner: TObject);
   end;
 
