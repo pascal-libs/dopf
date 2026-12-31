@@ -385,7 +385,16 @@ Loading:
   BelongsTo target) or one entity carries under several names lives until its
   LAST holder releases it — freeing the first owner does not free it and the
   deferred writes still read it whole; do not `Free` such an object behind the
-  holders' backs (destroy the owning entities, or `UnloadRelation` first).
+  holders' backs (destroy the owning entities, or `UnloadRelation` first). A
+  to-many list that owns its children hands them to the registry at its first
+  retain: every element the list held is retained too, so an instance two
+  lists carry (two persons whose Tags hold one Tag) dies at its LAST holder
+  as well, and the list frees no children of its own anymore — objects added
+  to it afterwards are the adder's to free, and an object removed from it
+  stays alive until the holder entities release the list. A session's list
+  keeps its `OwnsObjects=False` (the identity map owns the children) and is
+  left as it is. The registry is serialised process-wide: entities of
+  different threads retain and release their values through one lock.
   Freeing a relational OPF before the Flush takes the key pairs it registered
   out of every entry and journal record they sit on and drops its own queued
   entries with it — unless another OPF's pairs are still on them: a pending
@@ -394,7 +403,11 @@ Loading:
   rollback of the open transaction replays the shared child's insert through
   the surviving target instead of losing it. A rollback requeues the executed
   deletes in the order their statements ran, so the cascade's children still
-  delete before their owner on the re-run.
+  delete before their owner on the re-run, and takes the keys the flush's
+  propagation wrote into owners' unset reference properties back: a retried
+  write re-propagates the retried rows' keys instead of carrying a
+  rolled-back row's key (otherwise the foreign keys make the retry fail
+  loudly, and without them it writes a dangling reference).
 - `DeleteWithCascade` deletes the entity's row and, over the declared relations,
   everything that hangs off it in the database. The owner must carry a key (an
   unset one refuses with `EdOpf` — the relations are resolved by it). The walk

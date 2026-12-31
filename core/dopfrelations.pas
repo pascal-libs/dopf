@@ -307,6 +307,23 @@ type
   // both as a field type and in an expression (Duplicate identifier)
   TdKeyPropagationList = specialize TFPGObjectList<TdKeyPropagation>;
 
+  { TdFilledReference - one key the statements' propagation wrote into
+    an owner's unset reference property (see
+    TdRelatedWriteTarget.PropagateOwnerReferences). The rollback of the
+    transaction the write ran in clears it again: the row it names is
+    undone, and a retried owner write must not carry the rolled-back
+    row's key (with the foreign keys enforced the retry fails loudly,
+    without them it writes a dangling reference). AddedBy is the write
+    target that wrote the key: it leaves with the target when the
+    target's OPF dies (see TdWorkContext.RetireOwnerPairs) - the
+    entities it names may die with that OPF, and the undo must not
+    touch them }
+  TdFilledReference = class(TObject)
+    Owner: TObject;       // the entity whose property took the key, not owned
+    PropertyName: string; // the reference property the key landed in
+    AddedBy: TObject;     // the write target that wrote it, not owned
+  end;
+
   { TdKeyPropagationContext - the write context one pending work entry
     carries (see IdOpfWorkQueue.WriteContextOf): every SaveChild call
     that queued the entry adds its pair - the relation declaration
@@ -325,6 +342,7 @@ type
   TdKeyPropagationContext = class(TdWorkContext)
   private
     FPairs: TdKeyPropagationList;
+    FFilledRefs: TObjectList; // of TdFilledReference, owns them
   public
     constructor Create;
     destructor Destroy; override;
@@ -333,19 +351,43 @@ type
     // call - the pair leaves the queue when its target is retired
     procedure Add(ARelation: TdRelationInfo; AOwner: TObject;
       AAddedBy: TObject);
+    // Notes one key the statement's propagation wrote into an owner's
+    // unset reference property: AAddedBy (the write target) owns the
+    // fill the way it owns its pair, and the rollback's undo clears
+    // what its statements wrote
+    procedure MarkReferenceFilled(AOwner: TObject;
+      const APropertyName: string; AAddedBy: TObject);
+    // The RTTI halves of the reference writes, shared by the write
+    // target's propagation and this context's undo. Methods, not
+    // unit-level routines: the write target is a generic, and FPC
+    // refuses a generic template that references the unit's own
+    // routines. WriteReference takes integer and string properties
+    // (the key decisions only fill those), the rest stays untouched;
+    // ClearReference puts the unset value back - the propagation
+    // writes into unset properties only (the '' or '0' rule), so ''
+    // and 0 are what stood there
+    procedure WriteReference(AEntity: TObject; const APropName,
+      AValue: string);
+    procedure ClearReference(AEntity: TObject; const APropName: string);
     // The pairs in registration order; the statement reads them all
     property Pairs: TdKeyPropagationList read FPairs;
     // TdWorkContext: the rollback's restore appends every pair of
     // ASource (a context of the same entry, of a statement that ran
     // earlier) this context does not carry yet - the same relation
     // declaration and owner. The pairs are copied: the record keeps
-    // its own until it dies
+    // its own until it dies. The FILLED references are not copied:
+    // they belong to the statement that made them, and its undo (which
+    // runs before the restore merges) cleared them already
     procedure AppendFrom(AContext: TdWorkContext); override;
     // TdWorkContext: the pairs AOwner registered leave the context and
     // the first remaining pair's target comes back - the one an entry
     // of AOwner hands its statement over to (see
     // IdOpfWorkQueue.RetireEntriesOf); nil when nothing remains
     function RetireOwnerPairs(AOwner: TObject): TObject; override;
+    // TdWorkContext: the keys the statements' propagation wrote into
+    // owners' unset reference properties leave them again (see
+    // TdFilledReference)
+    procedure UndoPropagatedReferences; override;
   end;
 
   { TdRelatedWriteTarget - the write executor of the related-entity saves
@@ -939,101 +981,321 @@ threadvar
 type
   { TdRetainedValue - one entry of the relation-value registry: the
     retained object and the number of relation-value slots holding it.
-    The reference is weak: the slots hold the object too }
+    The reference is weak: the slots hold the object too. Elements is
+    the takeover of a to-many list that owned its children (see
+    dRetainRelationValue): the element entries the registry retained
+    then, in list order - references only, the elements' own entries
+    keep them alive }
   TdRetainedValue = class(TObject)
     Value: TObject;
     Count: Integer;
+    Elements: TList; // of TdRetainedValue, references only
+  end;
+
+  { TdRetainedTable - the registry itself: an open-addressing hash of
+    the entries over the retained pointer, linear probing, power-of-two
+    bucket count, backward-shift deletions (no tombstones, every probe
+    still terminates at a nil bucket). The linear scan the first draft
+    ran over a TObjectList made every retain and release O(registry):
+    every relation value of every entity passes through the registry,
+    so a session loading thousands of related entities paid a quadratic
+    walk on the load and again on the free - all under one global lock.
+    Find and release are O(1) here, a grow is O(entries) and amortizes
+    over the inserts that asked for it. The table owns its entries; the
+    values themselves die in the release path, never here }
+  TdRetainedTable = class(TObject)
+  private
+    FBuckets: array of TdRetainedValue; // nil = empty, length = 2^FBucketBits
+    FBucketBits: Integer;
+    FCount: Integer;
+    // The bucket an object's probe starts at
+    function StartBucket(AValue: TObject): Integer;
+    // The slot of AValue's entry, -1 without one
+    function FindSlot(AValue: TObject): Integer;
+    // Whether X lies cyclically in (A, B] over the bucket count - the
+    // backward shift's test for an entry that stays findable behind the
+    // gap a removal opened
+    function InProbeRun(X, A, B: Integer): Boolean;
+    procedure Grow;
+  public
+    constructor Create;
+    destructor Destroy; override; // the leftover entries, not the values
+    function Find(AValue: TObject): TdRetainedValue;
+    procedure Add(AEntry: TdRetainedValue);
+    // Takes the entry out of the buckets; the caller frees it
+    procedure Remove(AEntry: TdRetainedValue);
   end;
 
 var
-  // Serialises the relation-value registry. Re-entrant on the calling
-  // thread through GRetainedLockDepth, like MetadataLock: releasing the
-  // last slot frees the object, and a freed relational entity releases
-  // its own values on the way down
+  // Serialises the registry. A TRTLCriticalSection is re-entrant on its
+  // owning thread on both platforms the library builds for - a
+  // CRITICAL_SECTION on Windows, a PTHREAD_MUTEX_RECURSIVE mutex in
+  // InitCriticalSection on the unixes - and the release IS nested: the
+  // last slot's free runs a relational entity's destructor, which
+  // releases its own values on the way down. The explicit depth counter
+  // the first draft guarded the entry with sat in a plain var where the
+  // metadata build stack's twin sits in a threadvar: a second thread
+  // reading depth > 0 skipped the EnterCriticalSection and worked the
+  // registry concurrently with the holder - a corrupted table, a
+  // desynced count, an unbalanced leave
   RetainedValuesLock: TRTLCriticalSection;
-  // Nesting depth of RetainedValuesLock on the calling thread
-  GRetainedLockDepth: Integer = 0;
   // The registry itself, created on the first retain under the lock
-  GRetainedValues: TObjectList; // of TdRetainedValue, owns the entries
+  GRetainedValues: TdRetainedTable;
 
 procedure LockRetainedValues;
 begin
-  if GRetainedLockDepth = 0 then
-    EnterCriticalSection(RetainedValuesLock);
-  Inc(GRetainedLockDepth);
+  EnterCriticalSection(RetainedValuesLock);
 end;
 
 procedure UnlockRetainedValues;
 begin
-  Dec(GRetainedLockDepth);
-  if GRetainedLockDepth = 0 then
-    LeaveCriticalSection(RetainedValuesLock);
+  LeaveCriticalSection(RetainedValuesLock);
 end;
 
-// Retains AValue as a relation value: the object lives until the last
-// slot holding it releases. One object may sit in many slots - two
-// entities sharing one BelongsTo target, one entity carrying it under
-// two names - and it dies exactly once, at the last release, instead of
-// at the first entity to die (which used to leave the other holders -
-// and a deferred flush still to write it - on freed memory)
-procedure dRetainRelationValue(AValue: TObject);
+// Retains AValue as a relation value; the lock is held by the caller,
+// so the element takeover below needs no second entry. Returns the
+// entry the object lives behind: it dies exactly once, at the last
+// release, instead of at the first entity to die (which used to leave
+// the other holders - and a deferred flush still to write it - on
+// freed memory). One object may sit in many slots - two entities
+// sharing one BelongsTo target, one entity carrying it under two names
+function RetainValueUnlocked(AValue: TObject): TdRetainedValue;
 var
   I: Integer;
-  Retained: TdRetainedValue;
+begin
+  if GRetainedValues = nil then
+    GRetainedValues := TdRetainedTable.Create;
+  Result := GRetainedValues.Find(AValue);
+  if Result <> nil then
+  begin
+    Inc(Result.Count);
+    Exit;
+  end;
+  Result := TdRetainedValue.Create;
+  Result.Value := AValue;
+  Result.Count := 1;
+  GRetainedValues.Add(Result);
+  // A to-many list that owns its children hands the ownership over: the
+  // registry retains every element and remembers the entries on the
+  // list's own entry, so the elements die at THEIR last holder too -
+  // one instance in two holders' lists (two persons whose Tags hold one
+  // Tag) used to die at each list, once per holder. A session's list
+  // keeps its OwnsObjects=False (the identity map owns the children)
+  // and is left alone. The takeover happens once, at the entry's
+  // creation: a repeated retain of the same list only counts its slot
+  // up, or the elements' counts would grow with no releases to answer
+  // them. From then on the list owns nothing: an object added to it
+  // later is the adder's to free, an object removed from it stays alive
+  // until this entry dies - the snapshot below releases what the list
+  // held at the takeover, removed or not
+  if (AValue is TObjectList) and TObjectList(AValue).OwnsObjects then
+  begin
+    TObjectList(AValue).OwnsObjects := False;
+    Result.Elements := TList.Create;
+    for I := 0 to Pred(TObjectList(AValue).Count) do
+      if TObjectList(AValue)[I] <> nil then
+        Result.Elements.Add(RetainValueUnlocked(TObjectList(AValue)[I]));
+  end;
+end;
+
+procedure dRetainRelationValue(AValue: TObject);
 begin
   if AValue = nil then
     Exit;
   LockRetainedValues;
   try
-    if GRetainedValues = nil then
-      GRetainedValues := TObjectList.Create(True);
-    for I := 0 to Pred(GRetainedValues.Count) do
-      if TdRetainedValue(GRetainedValues[I]).Value = AValue then
-      begin
-        Inc(TdRetainedValue(GRetainedValues[I]).Count);
-        Exit;
-      end;
-    Retained := TdRetainedValue.Create;
-    Retained.Value := AValue;
-    Retained.Count := 1;
-    GRetainedValues.Add(Retained);
+    RetainValueUnlocked(AValue);
   finally
     UnlockRetainedValues;
   end;
 end;
 
-// Releases one relation-value slot of AValue: the object is freed when
-// the last slot holding it releases, and stays alive (with its
-// registry entry) for every holder that remains
-procedure dReleaseRelationValue(AValue: TObject);
+// Releases one relation-value slot of AValue; the lock is held by the
+// caller. The object is freed when the last slot holding it releases,
+// and stays alive (with its registry entry) for every holder that
+// remains
+procedure ReleaseValueUnlocked(AValue: TObject);
 var
-  I: Integer;
   Retained: TdRetainedValue;
+  I: Integer;
   Value: TObject;
 begin
+  if GRetainedValues = nil then
+    Exit;
+  Retained := GRetainedValues.Find(AValue);
+  if Retained = nil then
+    Exit;
+  Dec(Retained.Count);
+  if Retained.Count > 0 then
+    Exit;
+  Value := Retained.Value;
+  // the takeover's elements release first: each dies at its own last
+  // holder (the entry may live on for another list), and the list frees
+  // without them - the takeover cleared its OwnsObjects. The snapshot
+  // releases what the list held at the takeover, so an element removed
+  // from the list after it stays alive until here, not forever
+  if Retained.Elements <> nil then
+  begin
+    for I := 0 to Pred(Retained.Elements.Count) do
+      ReleaseValueUnlocked(TdRetainedValue(Retained.Elements[I]).Value);
+    FreeAndNil(Retained.Elements);
+  end;
+  // the entry leaves the table before the value dies: its destructor
+  // may release further values, and the entry it just closed must not
+  // be found again
+  GRetainedValues.Remove(Retained);
+  Retained.Free;
+  // re-entrant: a freed relational entity releases its own values on
+  // the way down
+  Value.Free;
+end;
+
+procedure dReleaseRelationValue(AValue: TObject);
+begin
   if AValue = nil then
     Exit;
   LockRetainedValues;
   try
-    if GRetainedValues <> nil then
-      for I := 0 to Pred(GRetainedValues.Count) do
-        if TdRetainedValue(GRetainedValues[I]).Value = AValue then
-        begin
-          Retained := TdRetainedValue(GRetainedValues[I]);
-          Dec(Retained.Count);
-          if Retained.Count <= 0 then
-          begin
-            Value := Retained.Value;
-            GRetainedValues.Delete(I); // the entry dies with its last slot
-            // re-entrant: a freed relational entity releases its own
-            // values on the way down
-            Value.Free;
-          end;
-          Exit;
-        end;
+    ReleaseValueUnlocked(AValue);
   finally
     UnlockRetainedValues;
   end;
+end;
+
+{ TdRetainedTable }
+
+constructor TdRetainedTable.Create;
+begin
+  inherited Create;
+  // 64 buckets to start: a registry a handful of entities fits, and the
+  // grows double it - the shr below must stay inside the word, so the
+  // count never starts at zero
+  FBucketBits := 6;
+  SetLength(FBuckets, 1 shl FBucketBits);
+end;
+
+destructor TdRetainedTable.Destroy;
+var
+  I: Integer;
+begin
+  // the values are somebody else's: only the entries die here
+  for I := 0 to Pred(Length(FBuckets)) do
+    if FBuckets[I] <> nil then
+      FBuckets[I].Free;
+  inherited Destroy;
+end;
+
+function TdRetainedTable.StartBucket(AValue: TObject): Integer;
+var
+  H: PtrUInt;
+begin
+  // the multiplicative hash of the pointer: the allocator's alignment
+  // zeroes the low bits, the golden-ratio multiply spreads the rest,
+  // the top bits pick the bucket
+  H := (PtrUInt(AValue) shr 3) * PtrUInt(2654435761);
+  Result := Integer(H shr (SizeOf(PtrUInt) * 8 - FBucketBits));
+end;
+
+function TdRetainedTable.InProbeRun(X, A, B: Integer): Boolean;
+var
+  N, DX, DB: Integer;
+begin
+  N := Length(FBuckets);
+  DX := (X - A + N) mod N;
+  DB := (B - A + N) mod N;
+  Result := (DX > 0) and (DX <= DB);
+end;
+
+function TdRetainedTable.FindSlot(AValue: TObject): Integer;
+var
+  I: Integer;
+begin
+  Result := -1;
+  if FCount = 0 then
+    Exit;
+  I := StartBucket(AValue);
+  // the probe ends at the first nil bucket: the load factor keeps one
+  // behind every run (Add grows at three quarters)
+  while FBuckets[I] <> nil do
+  begin
+    if FBuckets[I].Value = AValue then
+      Exit(I);
+    I := (I + 1) and (Length(FBuckets) - 1);
+  end;
+end;
+
+procedure TdRetainedTable.Grow;
+var
+  NewBuckets: array of TdRetainedValue;
+  I, Slot: Integer;
+begin
+  Inc(FBucketBits);
+  // the fresh layout fills first, from the old field, and swaps in
+  // last: a dynamic array is not copy-on-write, so an Old-local kept
+  // across a SetLength of the field would see the same buffer - the
+  // rehash would read its own half-migrated state and insert entries
+  // twice, filling the table behind FCount's back until a probe never
+  // finds a nil bucket
+  SetLength(NewBuckets, 1 shl FBucketBits);
+  for I := 0 to Pred(Length(FBuckets)) do
+    if FBuckets[I] <> nil then
+    begin
+      Slot := StartBucket(FBuckets[I].Value);
+      while NewBuckets[Slot] <> nil do
+        Slot := (Slot + 1) and (Length(NewBuckets) - 1);
+      NewBuckets[Slot] := FBuckets[I];
+    end;
+  FBuckets := NewBuckets; // the old buffer goes with the assignment
+end;
+
+function TdRetainedTable.Find(AValue: TObject): TdRetainedValue;
+var
+  Slot: Integer;
+begin
+  Result := nil;
+  Slot := FindSlot(AValue);
+  if Slot >= 0 then
+    Result := FBuckets[Slot];
+end;
+
+procedure TdRetainedTable.Add(AEntry: TdRetainedValue);
+var
+  Slot: Integer;
+begin
+  if (FCount + 1) * 4 > Length(FBuckets) * 3 then
+    Grow;
+  Slot := StartBucket(AEntry.Value);
+  while FBuckets[Slot] <> nil do
+    Slot := (Slot + 1) and (Length(FBuckets) - 1);
+  FBuckets[Slot] := AEntry;
+  Inc(FCount);
+end;
+
+procedure TdRetainedTable.Remove(AEntry: TdRetainedValue);
+var
+  I, J: Integer;
+begin
+  I := FindSlot(AEntry.Value);
+  if I < 0 then
+    Exit;
+  Dec(FCount);
+  // the backward shift: every entry the removed one's slot shields -
+  // its probe would stop at the new nil bucket and lose its entry -
+  // slides into the gap; an entry whose home lies in (I, J] probes past
+  // the gap behind I and stays where it is
+  J := I;
+  while True do
+  begin
+    J := (J + 1) and (Length(FBuckets) - 1);
+    if FBuckets[J] = nil then
+      Break;
+    if not InProbeRun(StartBucket(FBuckets[J].Value), I, J) then
+    begin
+      FBuckets[I] := FBuckets[J];
+      I := J;
+    end;
+  end;
+  FBuckets[I] := nil;
 end;
 
 { TdRelationInfo }
@@ -1626,12 +1888,73 @@ constructor TdKeyPropagationContext.Create;
 begin
   inherited Create;
   FPairs := TdKeyPropagationList.Create(True);
+  FFilledRefs := TObjectList.Create(True);
 end;
 
 destructor TdKeyPropagationContext.Destroy;
 begin
+  FFilledRefs.Free;
   FPairs.Free;
   inherited Destroy;
+end;
+
+procedure TdKeyPropagationContext.MarkReferenceFilled(AOwner: TObject;
+  const APropertyName: string; AAddedBy: TObject);
+var
+  Filled: TdFilledReference;
+begin
+  Filled := TdFilledReference.Create;
+  Filled.Owner := AOwner;
+  Filled.PropertyName := APropertyName;
+  Filled.AddedBy := AAddedBy;
+  FFilledRefs.Add(Filled);
+end;
+
+procedure TdKeyPropagationContext.WriteReference(AEntity: TObject;
+  const APropName, AValue: string);
+var
+  PI: PPropInfo;
+begin
+  PI := GetPropInfo(PTypeInfo(AEntity.ClassInfo), APropName);
+  if PI = nil then
+    Exit;
+  case PI^.PropType^.Kind of
+    tkInteger, tkInt64, tkQWord:
+      SetOrdProp(AEntity, PI, StrToInt64Def(AValue, 0));
+    tkAString, tkLString, tkUString:
+      SetStrProp(AEntity, PI, AValue);
+  end;
+end;
+
+procedure TdKeyPropagationContext.ClearReference(AEntity: TObject;
+  const APropName: string);
+var
+  PI: PPropInfo;
+begin
+  PI := GetPropInfo(PTypeInfo(AEntity.ClassInfo), APropName);
+  if PI = nil then
+    Exit;
+  case PI^.PropType^.Kind of
+    tkInteger, tkInt64, tkQWord:
+      SetOrdProp(AEntity, PI, 0);
+    tkAString, tkLString, tkUString:
+      SetStrProp(AEntity, PI, '');
+  end;
+end;
+
+procedure TdKeyPropagationContext.UndoPropagatedReferences;
+var
+  I: Integer;
+begin
+  // the rollback's undo: the keys the statements' propagation wrote
+  // into owners' unset reference properties leave them again, and the
+  // fills die here - the statement that made them is undone, a re-run
+  // records its own. The target's own fills left at the retire (the
+  // entities they name may have died with its OPF)
+  for I := 0 to Pred(FFilledRefs.Count) do
+    ClearReference(TdFilledReference(FFilledRefs[I]).Owner,
+      TdFilledReference(FFilledRefs[I]).PropertyName);
+  FFilledRefs.Clear;
 end;
 
 procedure TdKeyPropagationContext.Add(ARelation: TdRelationInfo;
@@ -1652,12 +1975,16 @@ var
   I: Integer;
 begin
   // the pairs of a retired write target leave the context - the owners
-  // they name may die with the target's OPF - and the first remaining
-  // pair's target is the one an entry of AOwner hands its statement
-  // over to
+  // they name may die with the target's OPF - and the fills the target
+  // wrote leave with them: the undo must not touch an owner that died
+  // with its OPF. The first remaining pair's target is the one an entry
+  // of AOwner hands its statement over to
   for I := FPairs.Count - 1 downto 0 do
     if FPairs[I].AddedBy = AOwner then
       FPairs.Delete(I);
+  for I := FFilledRefs.Count - 1 downto 0 do
+    if TdFilledReference(FFilledRefs[I]).AddedBy = AOwner then
+      FFilledRefs.Delete(I);
   if FPairs.Count > 0 then
     Result := FPairs[0].AddedBy
   else
@@ -1759,18 +2086,12 @@ end;
 
 procedure TdRelatedWriteTarget.SetReference(AEntity: TObject;
   const APropName: string; const AValue: string);
-var
-  PI: PPropInfo;
 begin
-  PI := GetPropInfo(PTypeInfo(AEntity.ClassInfo), APropName);
-  if PI = nil then
-    Exit;
-  case PI^.PropType^.Kind of
-    tkInteger, tkInt64, tkQWord:
-      SetOrdProp(AEntity, PI, StrToInt64Def(AValue, 0));
-    tkAString, tkLString, tkUString:
-      SetStrProp(AEntity, PI, AValue);
-  end;
+  // through the context: a generic template cannot call the unit's
+  // own routines, and this method only runs for a statement whose
+  // context is set (the propagation checks it first)
+  TdKeyPropagationContext(FContext).WriteReference(AEntity, APropName,
+    AValue);
 end;
 
 procedure TdRelatedWriteTarget.PropagateChildForeignKeys(AEntity: TObject);
@@ -1835,7 +2156,13 @@ begin
     if Unset(ChildValue) then
       Continue;
     if Unset(GetKeyPropValue(Pair.Owner, Pair.Relation.LocalKey)) then
+    begin
       SetReference(Pair.Owner, Pair.Relation.LocalKey, ChildValue);
+      // the undo of a rollback must find it: the key names a row the
+      // transaction may still take back
+      TdKeyPropagationContext(FContext).MarkReferenceFilled(Pair.Owner,
+        Pair.Relation.LocalKey, Self);
+    end;
   end;
 end;
 

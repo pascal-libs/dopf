@@ -1811,6 +1811,16 @@ begin
     // session already undid
     if Op.Epoch < AFromEpoch then
       Continue;
+    // the keys the statement's propagation wrote into owners' unset
+    // reference properties leave them: the rows they name are undone,
+    // and a retried owner write must not carry a rolled-back row's key
+    // (with the foreign keys enforced the retry fails loudly, without
+    // them it writes a dangling reference). Every record of the
+    // rollback takes its undo, restored or not: a delete queued after
+    // the statement stands, but the reference the statement filled
+    // still names a row that is gone now
+    if Op.Context <> nil then
+      TdWorkContext(Op.Context).UndoPropagatedReferences;
     E := Op.Entry;
     // an insert or an update: the statement turned the operation into a
     // membership, the registration it started from is pending again. A

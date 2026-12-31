@@ -202,6 +202,22 @@ type
     procedure TestAddRelation;
   end;
 
+  { TRegistryHammerThread - hammers the relation-value registry through
+    the entity API from its own thread: every iteration churns one
+    transient value through a full retain/release cycle (its last
+    release frees it inside the destroy), keeps a growing set of local
+    holders of the shared value alive (their retains force the table's
+    grows while the other threads work) and frees them at the end (the
+    backward-shift deletions run under the other threads' probes) }
+  TRegistryHammerThread = class(TThread)
+  public
+    Shared: TObject; // the value every thread's holders retain, not freed here
+    Holders: Integer; // how many local holders stay alive through the run
+    Iterations: Integer; // how many transient churn cycles run
+    Completed: Boolean;
+    procedure Execute; override;
+  end;
+
   TTestRelationalEntity = class(TTestCase)
   published
     procedure TestImplementsInterface;
@@ -211,6 +227,7 @@ type
     procedure TestRelationRedeclaredInRecipeReplaces;
     procedure TestRelationRedeclaredAfterBuild;
     procedure TestRelationDeclaredAfterBuildIsRejected;
+    procedure TestRelationValueRegistrySurvivesThreads;
   end;
 
   { TTestClassMetadata - per-class metadata registry (stage 10): metadata
@@ -782,6 +799,97 @@ begin
     Person.Free;
     // TestOrder will be freed automatically via TStringList.OwnsObjects
   end;
+end;
+
+procedure TRegistryHammerThread.Execute;
+var
+  Local: array of TTestPerson;
+  Churn: TTestPerson;
+  Transient: TObject;
+  I, J: Integer;
+begin
+  Completed := False;
+  try
+    // the local holders pile their retains onto the shared value one
+    // slot at a time, so the table grows while the other threads probe
+    // and delete in it
+    SetLength(Local, Holders);
+    for I := 0 to Holders - 1 do
+    begin
+      Local[I] := TTestPerson.Create;
+      Local[I].SetRelationValue('Holder', Shared);
+    end;
+    for I := 1 to Iterations do
+    begin
+      // the transient's last release frees it inside the churn
+      // entity's destroy - the nested-release path, under the lock its
+      // thread owns while the others hammer the same table
+      Transient := TObject.Create;
+      Churn := TTestPerson.Create;
+      Churn.SetRelationValue('Holder', Transient);
+      Churn.Free;
+      // every so often one of the holders lets its slot go and takes
+      // it again: deletions and re-inserts interleaved with the grows
+      if (I mod 64) = 0 then
+      begin
+        J := (I div 64) mod Holders;
+        Local[J].Free;
+        Local[J] := TTestPerson.Create;
+        Local[J].SetRelationValue('Holder', Shared);
+      end;
+    end;
+    for I := 0 to Holders - 1 do
+      Local[I].Free;
+    Completed := True;
+  except
+    Completed := False;
+  end;
+end;
+
+procedure TTestRelationalEntity.TestRelationValueRegistrySurvivesThreads;
+const
+  ThreadCount = 4;
+  HolderCount = 96;
+  ChurnCount = 1500;
+var
+  Threads: array[0..ThreadCount - 1] of TRegistryHammerThread;
+  Baseline: TTestPerson;
+  Shared: TObject;
+  I: Integer;
+begin
+  // the relation-value registry is process-global, and every entity of
+  // every thread retains and releases through it. The first draft
+  // guarded its entry with a depth counter that sat in a plain var
+  // where the metadata build stack's twin sits in a threadvar: a second
+  // thread reading depth > 0 skipped the critical section and worked
+  // the table concurrently with the holder - a corrupted table, a lost
+  // entry (a leak under heaptrc), an access violation right here. The
+  // counter is gone (a TRTLCriticalSection is re-entrant on its owning
+  // thread), and these threads pile their retains onto one shared value
+  // and churn transient ones at the same moment
+  Shared := TObject.Create;
+  Baseline := TTestPerson.Create;
+  Baseline.SetRelationValue('Holder', Shared);
+  for I := 0 to ThreadCount - 1 do
+  begin
+    Threads[I] := TRegistryHammerThread.Create(True);
+    Threads[I].Shared := Shared;
+    Threads[I].Holders := HolderCount;
+    Threads[I].Iterations := ChurnCount;
+  end;
+  for I := 0 to ThreadCount - 1 do
+    Threads[I].Start;
+  for I := 0 to ThreadCount - 1 do
+  begin
+    Threads[I].WaitFor;
+    AssertTrue('Thread ' + IntToStr(I) + ' survived the hammering',
+      Threads[I].Completed);
+    Threads[I].Free;
+  end;
+  // the baseline's death is the shared value's last release: the
+  // registry frees it here, once - a lost entry would leak it (and its
+  // baseline holder) under heaptrc
+  Baseline.Free;
 end;
 
 { TTestRelationSelectBuilder }

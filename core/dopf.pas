@@ -599,6 +599,14 @@ type
     // statement over to; nil when nothing remains. The base class
     // carries no pairs: nothing to remove, nobody to hand over to
     function RetireOwnerPairs(AOwner: TObject): TObject; virtual;
+    // A rollback of the transaction the statement wrote in takes the
+    // keys the statement's propagation wrote into owners' reference
+    // properties back: the rows they name are undone, and a retried
+    // owner write must not carry a rolled-back row's key (with the
+    // foreign keys enforced the retry fails loudly, without them it
+    // writes a dangling reference). The base class wrote nothing:
+    // nothing to undo
+    procedure UndoPropagatedReferences; virtual;
   end;
 
   { IdOpfStatementContext - the hand-off of a queued statement's write
@@ -1040,6 +1048,12 @@ begin
   // no pairs of its own: nothing to remove, nobody to hand an entry
   // over to (the related-write context overrides this)
   Result := nil;
+end;
+
+procedure TdWorkContext.UndoPropagatedReferences;
+begin
+  // nothing of its own was written (the related-write context
+  // overrides this)
 end;
 
 { TdConnectionBroker }

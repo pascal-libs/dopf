@@ -359,6 +359,8 @@ type
     procedure TestScopeLeavesWhatItsBodyApplied;
     procedure TestScopeRollbackRestoresInsertBeforeItsUpdate;
     procedure TestFreeingOpfDropsItsExecutedWork;
+    procedure TestSharedListElementOutlivesItsFirstList;
+    procedure TestRollbackClearsPropagatedReference;
   end;
 
 implementation
@@ -3977,6 +3979,153 @@ begin
   finally
     E.Free;
   end;
+end;
+
+procedure TTestSessionUow.TestSharedListElementOutlivesItsFirstList;
+var
+  Q: TdSQLdbQuery;
+  RelOpf: TUowPersonRelOpf;
+  Person1, Person2: TUowPerson;
+  Tag: TUowTag;
+  Tags1, Tags2: TObjectList;
+  Ctor: TUowPerson; // the constructor entity the Entity := assignment replaces
+begin
+  // the review's list-element shape: one Tag instance sits in TWO
+  // holders' to-many lists, and the first holder dies. The registry
+  // used to retain the LIST objects only: the first person's death
+  // freed its list, the owning list freed the Tag, and the second
+  // person's list kept a freed element - its death freed the Tag
+  // again. A list that owns its children hands them to the registry
+  // now (see dRetainRelationValue): the Tag lives until its LAST
+  // holder dies, and the lists themselves are the registry's from
+  // their first retain - the test frees none of them
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uowtags (id integer primary key, name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowpersontags (personid integer not null, ' +
+      'tagid integer not null, primary key (personid, tagid))';
+    Q.Execute;
+    Q.SQL.Text := 'insert into uowtags (id, name) values (1, ''shared'')';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  Tag := TUowTag.Create;
+  Tag.Id := 1;
+  Tag.Name := 'shared';
+  Tags1 := TObjectList.Create; // the owning list a caller would build
+  Tags1.Add(Tag);
+  Tags2 := TObjectList.Create;
+  Tags2.Add(Tag);
+  Person1 := TUowPerson.Create;
+  Person1.Name := 'first';
+  Person1.SetRelationValue('Tags', Tags1);
+  Person2 := TUowPerson.Create;
+  Person2.Name := 'second';
+  Person2.SetRelationValue('Tags', Tags2);
+  RelOpf := TUowPersonRelOpf.Create(FSess);
+  Ctor := RelOpf.Entity; // the swap below takes no ownership of it
+  RelOpf.Entity := Person1;
+  RelOpf.SaveWithRelations;
+  RelOpf.Entity := Person2;
+  RelOpf.SaveWithRelations;
+  FSess.RunInTransaction(@JustFlush);
+  AssertEquals('both link rows were written', 2,
+    DbScalar('select count(*) from uowpersontags'));
+  AssertEquals('the tag row lives on, written once', 1,
+    DbScalar('select count(*) from uowtags'));
+  // the holders die: the first death releases its list (and the
+  // elements its entry took over stay alive through the second list's
+  // entry), the second death is the Tag's last release - freed once,
+  // or heaptrc reports the double
+  RelOpf.Entity := nil;
+  Ctor.Free;
+  Person1.Free;
+  Person2.Free;
+  AssertEquals('the rows stand after both holders died', 2,
+    DbScalar('select count(*) from uowpersontags'));
+end;
+
+procedure TTestSessionUow.TestRollbackClearsPropagatedReference;
+var
+  Raw: TSQLConnector;
+  Q: TdSQLdbQuery;
+  RelOpf: TUowOrderRelOpf;
+  Order: TUowOrder;
+  Person: TUowPerson;
+  Ctor: TUowOrder; // the constructor entity the Entity := assignment replaces
+  P: Int64;
+begin
+  // the review's rollback gap: the Flush propagated the saved person's
+  // key into the order's unset personid, then the scope rolled back -
+  // the rows went, the KEY STAYED on the order. The retry repeated the
+  // person insert (a new key), the propagation filled nothing (the
+  // reference was set), and the order's row carried the rolled-back
+  // row's key: with the foreign keys enforced the retry fails loudly,
+  // without them it writes a dangling reference. The rollback clears
+  // the fills now, the retry re-propagates the new key
+  Raw := FCon.Broker.Connection as TSQLConnector;
+  FCon.Disconnect;
+  Raw.Params.Add('foreign_keys=ON');
+  FCon.Connect;
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    // the reconnect opened a fresh in-memory database: the fixture
+    // tables of SetUp are gone, the schema comes back here
+    Q.SQL.Text :=
+      'create table uowperson (id integer primary key autoincrement, ' +
+      'name varchar(100), amount double)';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer not null references uowperson(id), amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  AssertEquals('the foreign keys are enforced', 1,
+    DbScalar('PRAGMA foreign_keys'));
+  FSess.Deferred := True;
+  Person := TUowPerson.Create;
+  Person.Name := 'Shared';
+  Order := TUowOrder.Create;
+  Order.Amount := 1;
+  Order.SetRelationValue('Person', Person);
+  RelOpf := TUowOrderRelOpf.Create(FSess);
+  Ctor := RelOpf.Entity; // the swap below takes no ownership of it
+  RelOpf.Entity := Order;
+  RelOpf.SaveWithRelations;
+  // the flush runs inside a scope that fails: the person's and the
+  // order's rows are written, then the rollback takes them back
+  RunFailingScope(@FlushAndRaise);
+  AssertEquals('the rollback undid the person row', 0,
+    DbScalar('select count(*) from uowperson'));
+  AssertEquals('the rollback undid the order row', 0,
+    DbScalar('select count(*) from uoworder'));
+  AssertEquals('the rollback cleared the propagated reference', 0,
+    Order.PersonId);
+  // the restored statements are pending again: the retry repeats both
+  // writes, and the person's new key re-propagates into the order
+  AssertEquals('the writes are queued again', 2, FSess.PendingCount);
+  FSess.RunInTransaction(@JustFlush);
+  P := DbScalar('select id from uowperson where name = ''Shared''');
+  AssertTrue('the person row is there again', P > 0);
+  AssertEquals('the order row carries the retried person''s key', P,
+    DbScalar('select personid from uoworder'));
+  AssertEquals('the reference holds the retried key', P, Order.PersonId);
+  // the memberships keep the entities to the session's end; the person
+  // dies with its last holder here
+  RelOpf.Entity := nil;
+  Ctor.Free;
+  Order.Free;
 end;
 
 procedure TTestSessionUow.ApplyAndRaise;
