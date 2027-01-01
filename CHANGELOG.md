@@ -10,6 +10,26 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- The key-propagation walk refuses a write-only key receiver before the
+  save (the third Claude review of the PR #28): the propagation READS a
+  write property before it writes it - the unset check of
+  PropagateChildForeignKeys and PropagateOwnerReferences decides whether a
+  write goes to it at all - so a plain receiver publishing a setter but no
+  getter passed the write-side check (IsWriteableProp alone) and died on
+  GetKeyPropValue's EPropertyError mid-save, after the owner row was
+  already out. The read check (IsReadableProp) now runs before the
+  nullable/plain split of RequireWritableKey, for every receiver: a
+  nullable wrapper is fetched through the same getter, a plain key is read
+  by the same unset check. dKeyPropIsSet already answered False for an
+  unreadable property, so the read-only branch let it through as "unset" -
+  the same fall. One test pins it: a HasMany target whose foreign key
+  publishes a setter but no getter refuses with EdOpf before the first SQL,
+  naming the class, the property and the relation; verified by narrowing
+  the check back to the nullable branch and watching the test die on
+  EPropertyError "Cannot read property". Tests: tests/console --all
+  --format=plain: 556 run, 0 errors, 0 failures. Under heaptrc the suite
+  leaks the same 1470 blocks - byte for byte the round-6 baseline.
+  dopfrt.lpk 4.1.23.0.
 - The key-propagation walk refuses the properties it could neither write
   nor read, before the save instead of from inside it (the second Claude
   review of the PR #28): a plain write property with no setter refuses with

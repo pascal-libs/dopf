@@ -742,12 +742,16 @@ type
     // leave the row without its key), and a nullable write property
     // whose instance holds no wrapper object refuses with it (the
     // entity owns its wrappers, the lazy getter creates). Both ends must
-    // also be reachable: a plain write property with no setter refuses
-    // unless it already holds a key (the propagation fills unset
-    // properties only - SetOrdProp/SetStrProp raise EPropertyError on a
-    // read-only one, mid-save), a read property or a nullable write
-    // property with no getter refuses outright (GetObjectProp and the
-    // key reads raise the same way). BelongsToMany
+    // also be reachable: EVERY key property must be readable - the
+    // propagation reads a write property before it writes it, to find
+    // whether it is unset (PropagateChildForeignKeys and its BelongsTo
+    // twin), so a property with no getter and no field fails on that
+    // read mid-save whatever it publishes; a plain write property with
+    // no setter refuses unless it already holds a key (the propagation
+    // fills unset properties only - SetOrdProp/SetStrProp raise
+    // EPropertyError on a read-only one, mid-save), a nullable write
+    // property needs no setter of its own (the key travels through the
+    // wrapper's Value). BelongsToMany
     // joins are not checked: their link sync writes link rows, no
     // property carries a key. AOwner is the entity the call saves - the
     // owner whose reference property the BelongsTo propagation writes
@@ -4356,20 +4360,26 @@ var
         'AnsiString keys, and the nullable wrappers over them; %s.',
         [RelInfo.PropertyName, APropName, AInstance.ClassName,
          PI^.PropType^.Name, AConsequence]);
+    // the propagation READS the property before it writes it - the
+    // unset check of PropagateChildForeignKeys/PropagateOwnerReferences
+    // decides whether a write goes to it at all - so a property with no
+    // getter and no field fails on that read, whatever else it
+    // publishes: the wrapper instance of a nullable is fetched through
+    // the same getter (GetObjectProp raises no less than GetOrdProp)
+    if not IsReadableProp(PI) then
+      raise EdOpf.CreateFmt(
+        'SaveWithRelations: relation "%s" writes a key into the "%s" ' +
+        'property of "%s", but the property cannot be read (it ' +
+        'publishes neither a getter nor a field) - the propagation reads ' +
+        'a property before it writes it, to find whether it is unset; ' +
+        'the read would fail mid-save; %s.',
+        [RelInfo.PropertyName, APropName, AInstance.ClassName,
+         AConsequence]);
     if IsNullableProp(PI) then
     begin
-      // the wrapper instance is FETCHED through the property's getter
-      // (GetObjectProp raises on a property with none), and the key
-      // travels on through the wrapper's own Value - the property needs
-      // no setter of its own
-      if not IsReadableProp(PI) then
-        raise EdOpf.CreateFmt(
-          'SaveWithRelations: relation "%s" writes a key into the "%s" ' +
-          'nullable property of "%s", but the property cannot be read ' +
-          '(it publishes neither a getter nor a field) - the wrapper ' +
-          'instance could not be fetched; %s.',
-          [RelInfo.PropertyName, APropName, AInstance.ClassName,
-           AConsequence]);
+      // the wrapper instance is fetched through the getter checked
+      // above, and the key travels on through the wrapper's own Value -
+      // the property needs no setter of its own
       W := GetNullableWrapper(AInstance, PI);
       if W = nil then
         raise EdOpf.CreateFmt(
@@ -4383,7 +4393,8 @@ var
     else if not IsWriteableProp(PI) then
     begin
       // the propagation writes an unset property only: one that already
-      // holds a key takes no write, read-only or not
+      // holds a key takes no write, read-only or not. The is-set read
+      // is safe here - the property is readable, checked above
       if dKeyPropIsSet(AInstance, PI) then
         Exit;
       raise EdOpf.CreateFmt(
