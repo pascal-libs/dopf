@@ -271,12 +271,64 @@ type
     property Name: string read FName write FName;
   end;
 
+  { TSaveReadOnlyOrder - the HasMany target whose foreign key publishes
+    no setter: the propagation would raise EPropertyError on it mid-save
+    (the owner row already out) - the pre-graph walk refuses instead,
+    unless the property already holds a key }
+  TSaveReadOnlyOrder = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FPersonId: Int64;
+    FAmount: Double;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+    // the one way in: the class keeps its setter private, the published
+    // property is read-only to the RTTI
+    procedure AssignPersonId(AValue: Int64);
+  published
+    property Id: Int64 read FId write FId;
+    property PersonId: Int64 read FPersonId;
+    property Amount: Double read FAmount write FAmount;
+  end;
+
+  { TSaveWriteOnlyPerson - the owner whose local key publishes no getter
+    (write-only): the propagation reads the owner's key through it and
+    GetKeyPropValue would raise EPropertyError mid-save - the walk
+    refuses the unreadable source }
+  TSaveWriteOnlyPerson = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+    // the one way out: the published key property is write-only
+    function ReadId: Int64;
+  published
+    property Id: Int64 write FId;
+    property Name: string read FName write FName;
+  end;
+
+  { TSaveRoPerson - the owner of the read-only foreign-key tests: its
+    HasMany targets the read-only order }
+  TSaveRoPerson = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+  end;
+
   TSavePersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSavePerson>;
   TSavePersonEntityOpf = specialize TdGRelationalEntityOpf<TdSQLdbConnector, TdSQLdbQuery, TSavePerson>;
   TSaveOrderOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSaveOrder>;
   TBarePersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSaveBarePerson>;
   TNullablePersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSaveNullablePerson>;
   TDeepPersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSaveDeepPerson>;
+  TRoPersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSaveRoPerson>;
+  TWriteOnlyPersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSaveWriteOnlyPerson>;
 
   { TTestSaveWithRelations - SaveWithRelations writes the whole graph the
     loaded relation values describe: the children by their own key
@@ -323,6 +375,9 @@ type
     procedure TestMissingTargetKeySourceRefuses;
     procedure TestDescendantChildKeepsPropagation;
     procedure TestForeignElementRefuses;
+    procedure TestReadOnlyForeignKeyRefuses;
+    procedure TestReadOnlyForeignKeyHoldingKeySaves;
+    procedure TestWriteOnlyLocalKeyRefuses;
     procedure TestCascadeDeletesChildrenRecursively;
     procedure TestCascadeSparesReferencedRows;
     procedure TestCascadeRefusesOwnerWithoutKey;
@@ -516,6 +571,40 @@ begin
   // publishes no personid, the descendant the test saves does - the
   // declared-class check used to refuse exactly this save
   HasOne('Profile', TSaveBareProfile, 'profiles', 'personid', 'id');
+end;
+
+{ TSaveReadOnlyOrder }
+
+procedure TSaveReadOnlyOrder.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the read-only person names this relation from
+  // its side
+end;
+
+procedure TSaveReadOnlyOrder.AssignPersonId(AValue: Int64);
+begin
+  // the class's own way around its read-only property
+  FPersonId := AValue;
+end;
+
+{ TSaveWriteOnlyPerson }
+
+procedure TSaveWriteOnlyPerson.ConfigureRelations(ARelations: TdRelationList);
+begin
+  HasMany('Orders', TSaveOrder, 'orders', 'personid', 'id');
+end;
+
+function TSaveWriteOnlyPerson.ReadId: Int64;
+begin
+  // the class's own way around its write-only key
+  Result := FId;
+end;
+
+{ TSaveRoPerson }
+
+procedure TSaveRoPerson.ConfigureRelations(ARelations: TdRelationList);
+begin
+  HasMany('Orders', TSaveReadOnlyOrder, 'orders', 'personid', 'id');
 end;
 
 { TTestSaveWithRelations }
@@ -1353,6 +1442,132 @@ begin
       Scalar('select count(*) from orders'));
   finally
     Person.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestReadOnlyForeignKeyRefuses;
+var
+  Opf: TRoPersonOpf;
+  Person: TSaveRoPerson;
+  Orders: TObjectList;
+  Order: TSaveReadOnlyOrder;
+begin
+  // the foreign key publishes no setter: the propagation writes unset
+  // properties through SetOrdProp, which raises EPropertyError on a
+  // read-only one - and it used to raise mid-save, with the owner row
+  // already out (the half-written graph). The walk refuses before the
+  // first SQL, naming the read-only property
+  Opf := TRoPersonOpf.Create(FCon, 'person');
+  try
+    Person := TSaveRoPerson.Create;
+    try
+      Person.Name := 'Read-Only Key';
+      Orders := TObjectList.Create(True);
+      Order := TSaveReadOnlyOrder.Create;
+      Order.Amount := 13.5;
+      Orders.Add(Order);
+      Person.SetRelationValue('Orders', Orders);
+      try
+        Opf.SaveWithRelations(Person);
+        Fail('a read-only foreign key must be refused');
+      except
+        on E: EdOpf do
+          AssertTrue('Expected the read-only refusal, got: ' + E.Message,
+            (Pos('TSaveReadOnlyOrder', E.Message) > 0) and
+            (Pos('personid', E.Message) > 0) and
+            (Pos('read-only', E.Message) > 0) and
+            (Pos('Orders', E.Message) > 0));
+      end;
+      AssertEquals('The owner row was never written', 0,
+        Scalar('select count(*) from person'));
+      AssertEquals('The child row was never written', 0,
+        Scalar('select count(*) from orders'));
+    finally
+      Person.Free;
+    end;
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestReadOnlyForeignKeyHoldingKeySaves;
+var
+  Opf: TRoPersonOpf;
+  Person: TSaveRoPerson;
+  Orders: TObjectList;
+  Order: TSaveReadOnlyOrder;
+begin
+  // the same read-only foreign key, already holding a key: the
+  // propagation fills unset properties only, no write ever goes to the
+  // property, and the save goes through with the key the class itself
+  // assigned - the shape the read-only refusal must not break
+  Opf := TRoPersonOpf.Create(FCon, 'person');
+  try
+    Person := TSaveRoPerson.Create;
+    try
+      Person.Name := 'Read-Only Set';
+      Orders := TObjectList.Create(True);
+      Order := TSaveReadOnlyOrder.Create;
+      Order.Amount := 14.5;
+      Order.AssignPersonId(77);
+      Orders.Add(Order);
+      Person.SetRelationValue('Orders', Orders);
+      Opf.SaveWithRelations(Person);
+      AssertTrue('The owner row carries its generated key', Person.Id > 0);
+      AssertEquals('One order row', 1, Scalar('select count(*) from orders'));
+      // the key stays the one the class assigned: the read-only property
+      // was never written over
+      AssertEquals('The read-only key survives the save', 77,
+        Scalar('select personid from orders where amount = 14.5'));
+    finally
+      Person.Free;
+    end;
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestWriteOnlyLocalKeyRefuses;
+var
+  Opf: TWriteOnlyPersonOpf;
+  Person: TSaveWriteOnlyPerson;
+  Orders: TObjectList;
+  Order: TSaveOrder;
+begin
+  // the owner's local key publishes no getter (write-only): the
+  // propagation READS the owner's key through it, and GetKeyPropValue
+  // would raise EPropertyError mid-save - after the owner's own insert.
+  // The walk refuses the unreadable source before the first SQL
+  Opf := TWriteOnlyPersonOpf.Create(FCon, 'person');
+  try
+    Person := TSaveWriteOnlyPerson.Create;
+    try
+      Person.Name := 'Write-Only Key';
+      Orders := TObjectList.Create(True);
+      Order := TSaveOrder.Create;
+      Order.Amount := 15.5;
+      Orders.Add(Order);
+      Person.SetRelationValue('Orders', Orders);
+      try
+        Opf.SaveWithRelations(Person);
+        Fail('a write-only local key must be refused');
+      except
+        on E: EdOpf do
+          AssertTrue('Expected the unreadable-key refusal, got: ' + E.Message,
+            (Pos('TSaveWriteOnlyPerson', E.Message) > 0) and
+            (Pos('"id"', E.Message) > 0) and
+            (Pos('cannot be read', E.Message) > 0) and
+            (Pos('Orders', E.Message) > 0));
+      end;
+      AssertEquals('The owner row was never written', 0,
+        Scalar('select count(*) from person'));
+      AssertEquals('The child row was never written', 0,
+        Scalar('select count(*) from orders'));
+    finally
+      Person.Free;
+    end;
+  finally
+    Opf.Free;
   end;
 end;
 

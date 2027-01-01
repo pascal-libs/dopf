@@ -741,7 +741,13 @@ type
     // over them; a property of any other kind refuses (the write would
     // leave the row without its key), and a nullable write property
     // whose instance holds no wrapper object refuses with it (the
-    // entity owns its wrappers, the lazy getter creates). BelongsToMany
+    // entity owns its wrappers, the lazy getter creates). Both ends must
+    // also be reachable: a plain write property with no setter refuses
+    // unless it already holds a key (the propagation fills unset
+    // properties only - SetOrdProp/SetStrProp raise EPropertyError on a
+    // read-only one, mid-save), a read property or a nullable write
+    // property with no getter refuses outright (GetObjectProp and the
+    // key reads raise the same way). BelongsToMany
     // joins are not checked: their link sync writes link rows, no
     // property carries a key. AOwner is the entity the call saves - the
     // owner whose reference property the BelongsTo propagation writes
@@ -4272,9 +4278,11 @@ var
 
   // The key the propagation READS: the holder class must publish a
   // property of the declaration's name, of a kind dKeyPropValue reads -
-  // the key vocabulary. An unset value is no refusal here: '' and '0'
-  // and a nil wrapper are the legitimate no-key states, the read
-  // decides at the statement
+  // the key vocabulary - and one it can READ (a property without a
+  // getter or a field makes GetOrdProp/GetStrProp raise EPropertyError
+  // in the middle of the save). An unset value is no refusal here: ''
+  // and '0' and a nil wrapper are the legitimate no-key states, the
+  // read decides at the statement
   procedure RequireReadableKey(AHolderClass: TClass;
     const APropName, AConsequence: string);
   var
@@ -4297,6 +4305,18 @@ var
         'keys, and the nullable wrappers over them; %s.',
         [RelInfo.PropertyName, APropName, AHolderClass.ClassName,
          PI^.PropType^.Name, AConsequence]);
+    // the read goes through the property's getter or field whatever the
+    // kind - a nullable wrapper is fetched by GetObjectProp (which
+    // raises on a property with no getter no less than GetOrdProp does),
+    // a plain key by GetOrdProp/GetStrProp
+    if not IsReadableProp(PI) then
+      raise EdOpf.CreateFmt(
+        'SaveWithRelations: relation "%s" reads a key by the "%s" ' +
+        'property of "%s", but the property cannot be read (it ' +
+        'publishes neither a getter nor a field) - the read would fail ' +
+        'mid-save; %s.',
+        [RelInfo.PropertyName, APropName, AHolderClass.ClassName,
+         AConsequence]);
   end;
 
   // The property the propagation WRITES the key into: the actual class
@@ -4304,7 +4324,15 @@ var
   // class would refuse a subclass child that carries the property and
   // pass a foreign list element that does not), of a kind WriteReference
   // delivers, and for a nullable wrapper the instance must provide the
-  // wrapper object to write through
+  // wrapper object to write through. A plain property must be WRITABLE
+  // when the propagation would actually write it: SetOrdProp/SetStrProp
+  // raise EPropertyError on a property without a setter, and that raise
+  // used to land mid-save - the owner row of a HasMany/HasOne already
+  // out in the immediate mode, the half-written graph this walk exists
+  // to prevent. A read-only property already holding a key never takes
+  // a write (the propagation fills unset properties only) and saves on;
+  // a nullable wrapper needs no setter of its own - the key travels
+  // through the wrapper's Value
   procedure RequireWritableKey(AInstance: TObject;
     const APropName, AConsequence: string);
   var
@@ -4330,6 +4358,18 @@ var
          PI^.PropType^.Name, AConsequence]);
     if IsNullableProp(PI) then
     begin
+      // the wrapper instance is FETCHED through the property's getter
+      // (GetObjectProp raises on a property with none), and the key
+      // travels on through the wrapper's own Value - the property needs
+      // no setter of its own
+      if not IsReadableProp(PI) then
+        raise EdOpf.CreateFmt(
+          'SaveWithRelations: relation "%s" writes a key into the "%s" ' +
+          'nullable property of "%s", but the property cannot be read ' +
+          '(it publishes neither a getter nor a field) - the wrapper ' +
+          'instance could not be fetched; %s.',
+          [RelInfo.PropertyName, APropName, AInstance.ClassName,
+           AConsequence]);
       W := GetNullableWrapper(AInstance, PI);
       if W = nil then
         raise EdOpf.CreateFmt(
@@ -4339,6 +4379,22 @@ var
           'wrappers, the lazy getter creates; %s.',
           [RelInfo.PropertyName, APropName, AInstance.ClassName,
            AConsequence]);
+    end
+    else if not IsWriteableProp(PI) then
+    begin
+      // the propagation writes an unset property only: one that already
+      // holds a key takes no write, read-only or not
+      if dKeyPropIsSet(AInstance, PI) then
+        Exit;
+      raise EdOpf.CreateFmt(
+        'SaveWithRelations: relation "%s" writes a key into the "%s" ' +
+        'property of "%s", but the property is read-only (it publishes ' +
+        'no setter) and holds no key yet - the write would fail ' +
+        'mid-save, with the owner row already out in the immediate ' +
+        'mode; give the property a setter, or publish the key through a ' +
+        'nullable wrapper; %s.',
+        [RelInfo.PropertyName, APropName, AInstance.ClassName,
+         AConsequence]);
     end;
   end;
 

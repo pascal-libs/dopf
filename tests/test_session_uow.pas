@@ -6,7 +6,7 @@ interface
 
 uses
   fpcunit, testregistry, dOpf, dSQLdbBroker, dOpfSession, dOpfRelations,
-  dSqlBuilder, sqlite3conn, sqldb, Classes, SysUtils, Contnrs;
+  dSqlBuilder, dNullable, sqlite3conn, sqldb, Classes, SysUtils, Contnrs;
 
 type
   { TUowPlainNote - a plain (non-relational) to-many target: the lazy
@@ -176,6 +176,61 @@ type
 
   TBarePersonUowOpf = specialize TdGSQLdbRelationalSessionOpf<TUowBarePerson>;
 
+  { TUowNullableOrder - the BelongsTo owner whose reference property is a
+    nullable wrapper: the saved target's key lands in the wrapper's
+    Value, and a rollback takes it back out of the wrapper }
+  TUowNullableOrder = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FPersonId: TdNullableInt;
+    FAmount: Double;
+    function GetPersonId: TdNullableInt;
+    procedure SetPersonId(AValue: TdNullableInt);
+  public
+    destructor Destroy; override;
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property PersonId: TdNullableInt read GetPersonId write SetPersonId;
+    property Amount: Double read FAmount write FAmount;
+  end;
+
+  TNullableOrderUowOpf = specialize TdGSQLdbRelationalSessionOpf<TUowNullableOrder>;
+
+  { TUowReadOnlyOrder - the BelongsTo owner whose reference property
+    publishes no setter: the deferred save refuses before it queues }
+  TUowReadOnlyOrder = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FPersonId: Int64;
+    FAmount: Double;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property PersonId: Int64 read FPersonId;
+    property Amount: Double read FAmount write FAmount;
+  end;
+
+  TReadOnlyOrderUowOpf = specialize TdGSQLdbRelationalSessionOpf<TUowReadOnlyOrder>;
+
+  { TUowNullWrapOrder - the BelongsTo owner whose nullable reference
+    holds no wrapper object: the deferred save refuses before it queues }
+  TUowNullWrapOrder = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FPersonId: TdNullableInt;
+    FAmount: Double;
+  public
+    procedure ConfigureRelations(ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property PersonId: TdNullableInt read FPersonId write FPersonId;
+    property Amount: Double read FAmount write FAmount;
+  end;
+
+  TNullWrapOrderUowOpf = specialize TdGSQLdbRelationalSessionOpf<TUowNullWrapOrder>;
+
   { EUowCallback - raised by the write-event handlers of the tests, a
     class of their own so the tests can tell the callback error from
     any other one }
@@ -196,6 +251,12 @@ type
     // the invoice OPF the failing scope of the executed-insert hand-over
     // test frees between its flush and its rollback
     FScopeInvoiceOpf: TInvoiceUowOpf;
+    // the nullable rollback test's witnesses: the probed owner and what
+    // its wrapper and row held right after the flush inside the scope
+    FProbeOrder: TUowNullableOrder;
+    FProbeWrapperHasKey: Boolean;
+    FProbeWrapperValue: Int64;
+    FProbeRowPersonId: Int64;
     FTracked: TPersonUowOpf.TEntities; // the loaded rows of the scope tests
     // the rows FlushCommitDirectFlushAndRaise flushes on either side
     // of its direct commit
@@ -263,6 +324,10 @@ type
     // what the scope does before it ends
     procedure JustFlush;
     procedure FlushAndRaise;
+    // the nullable rollback test's scope body: flushes, records what the
+    // flush put into the probed owner's wrapper and into its row (the
+    // witness the rollback assertions compare against), then aborts
+    procedure FlushProbeAndRaise;
     // flushes, frees the invoice OPF of the hand-over test, then fails:
     // the OPF dies inside the transaction its flush wrote into
     procedure FlushFreeInvoiceOpfAndRaise;
@@ -368,6 +433,10 @@ type
     procedure TestFreedOpfHandsExecutedInsertToSurvivor;
     procedure TestSharedChildThroughTwoTablesRefuses;
     procedure TestDeferredMissingChildKeyPropertyRefuses;
+    procedure TestDeferredTypoLocalKeyRefuses;
+    procedure TestDeferredReadOnlyReferenceRefuses;
+    procedure TestDeferredNilWrapperReferenceRefuses;
+    procedure TestDeferredNullableReferenceThenRollback;
     procedure TestTrackedChildKeepsTargetBeforeOwner;
     procedure TestEventQueuedDeleteBehindNewEntryRuns;
     procedure TestScopeRollbackRestoresFlushedInsert;
@@ -462,6 +531,62 @@ begin
   // the HasMany whose target publishes no personid property: the save
   // refuses before it queues anything
   HasMany('Orders', TUowBareOrder, 'uowbareorder', 'personid', 'id');
+  // the HasMany whose local key names 'idx': the owner publishes no such
+  // property, the read would come back empty and the children would go
+  // out without their owner key - the deferred typo'd-source refusal
+  HasMany('ExtraOrders', TUowBareOrder, 'uowbareorder', 'personid', 'idx');
+end;
+
+{ TUowNullableOrder }
+
+procedure TUowNullableOrder.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // the deferred BelongsTo test saves an order whose Person value is a
+  // brand-new person: the target's generated key reaches the order's
+  // nullable personid wrapper, and a rollback takes it back out
+  BelongsTo('Person', TUowPerson, 'uowperson', 'id', 'personid');
+end;
+
+function TUowNullableOrder.GetPersonId: TdNullableInt;
+begin
+  // the lazy getter of the ownership contract: the entity creates its
+  // wrapper on first access
+  if FPersonId = nil then
+    FPersonId := TdNullableInt.Create;
+  Result := FPersonId;
+end;
+
+procedure TUowNullableOrder.SetPersonId(AValue: TdNullableInt);
+begin
+  if FPersonId = AValue then
+    Exit; // assigning the current wrapper back must not free it
+  FPersonId.Free;
+  FPersonId := AValue;
+end;
+
+destructor TUowNullableOrder.Destroy;
+begin
+  FPersonId.Free; // the entity owns its wrapper
+  inherited Destroy;
+end;
+
+{ TUowReadOnlyOrder }
+
+procedure TUowReadOnlyOrder.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // the reference property publishes no setter: the propagation writes
+  // the saved target's key into it, so the deferred save refuses before
+  // it queues anything
+  BelongsTo('Person', TUowPerson, 'uowperson', 'id', 'personid');
+end;
+
+{ TUowNullWrapOrder }
+
+procedure TUowNullWrapOrder.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // the nullable reference whose instance holds no wrapper object: the
+  // key has nowhere to land, the deferred save refuses before it queues
+  BelongsTo('Person', TUowPerson, 'uowperson', 'id', 'personid');
 end;
 
 procedure TTestSessionUow.SetUp;
@@ -2038,6 +2163,20 @@ begin
   raise EUowCallback.Create('abort the scope');
 end;
 
+procedure TTestSessionUow.FlushProbeAndRaise;
+begin
+  FSess.Flush;
+  // the witness, read before the rollback can take anything back: the
+  // wrapper's state and value, and the key the owner's row carries
+  FProbeWrapperHasKey := FProbeOrder.PersonId.HasValue;
+  if FProbeWrapperHasKey then
+    FProbeWrapperValue := FProbeOrder.PersonId.Value
+  else
+    FProbeWrapperValue := 0;
+  FProbeRowPersonId := DbScalar('select personid from uownullableorder');
+  raise EUowCallback.Create('abort the scope');
+end;
+
 procedure TTestSessionUow.FlushFreeInvoiceOpfAndRaise;
 begin
   FSess.Flush;
@@ -3432,6 +3571,259 @@ begin
   finally
     BareOpf.Free;
   end;
+end;
+
+procedure TTestSessionUow.TestDeferredTypoLocalKeyRefuses;
+var
+  BareOpf: TBarePersonUowOpf;
+  Orders: TObjectList;
+  Order: TUowBareOrder;
+  Raised: Boolean;
+  Q: TdSQLdbQuery;
+begin
+  // the deferred twin of the typo'd-source refusal: the HasMany's local
+  // key names 'idx', the owner publishes no such property - the read
+  // would come back empty and the children would go out without their
+  // owner key. The walk refuses before anything of the call queues
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uowbareperson (id integer primary key autoincrement, ' +
+      'name varchar(100))';
+    Q.Execute;
+    Q.SQL.Text :=
+      'create table uowbareorder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  BareOpf := TBarePersonUowOpf.Create(FSess);
+  try
+    BareOpf.Entity.Name := 'Bare';
+    Orders := TObjectList.Create(True);
+    Order := TUowBareOrder.Create;
+    Order.Amount := 42.5;
+    Orders.Add(Order);
+    BareOpf.Entity.SetRelationValue('ExtraOrders', Orders);
+    Raised := False;
+    try
+      BareOpf.SaveWithRelations;
+    except
+      on E: EdOpf do
+      begin
+        Raised := True;
+        AssertTrue('the refusal names the class, the property and the relation',
+          (Pos('TUowBarePerson', E.Message) > 0) and
+          (Pos('idx', E.Message) > 0) and
+          (Pos('ExtraOrders', E.Message) > 0));
+      end;
+    end;
+    AssertTrue('the typo''d local key refused', Raised);
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('the refused call queued nothing', 0,
+      SqlCount('INSERT INTO uowbareperson'));
+    AssertEquals('the refused call queued nothing', 0,
+      SqlCount('INSERT INTO uowbareorder'));
+    AssertEquals('the owner table stayed empty', 0,
+      DbScalar('select count(*) from uowbareperson'));
+    AssertEquals('the child table stayed empty', 0,
+      DbScalar('select count(*) from uowbareorder'));
+  finally
+    BareOpf.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestDeferredReadOnlyReferenceRefuses;
+var
+  RoOpf: TReadOnlyOrderUowOpf;
+  Raised: Boolean;
+  Q: TdSQLdbQuery;
+begin
+  // the deferred twin of the read-only refusal: the owner's reference
+  // property publishes no setter, the propagation would raise
+  // EPropertyError on it when the saved target's key lands - after the
+  // target's insert went out. The walk refuses before anything queues
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  RoOpf := TReadOnlyOrderUowOpf.Create(FSess);
+  try
+    RoOpf.Entity.Amount := 1;
+    RoOpf.Entity.SetRelationValue('Person', TUowPerson.Create);
+    Raised := False;
+    try
+      RoOpf.SaveWithRelations;
+    except
+      on E: EdOpf do
+      begin
+        Raised := True;
+        AssertTrue('the refusal names the class, the property and the relation',
+          (Pos('TUowReadOnlyOrder', E.Message) > 0) and
+          (Pos('personid', E.Message) > 0) and
+          (Pos('read-only', E.Message) > 0));
+      end;
+    end;
+    AssertTrue('the read-only reference refused', Raised);
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('the refused call queued nothing', 0,
+      SqlCount('INSERT INTO uowperson'));
+    AssertEquals('the refused call queued nothing', 0,
+      SqlCount('INSERT INTO uoworder'));
+    AssertEquals('the target table stayed empty', 0,
+      DbScalar('select count(*) from uowperson'));
+    AssertEquals('the owner table stayed empty', 0,
+      DbScalar('select count(*) from uoworder'));
+  finally
+    RoOpf.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestDeferredNilWrapperReferenceRefuses;
+var
+  WrapOpf: TNullWrapOrderUowOpf;
+  Raised: Boolean;
+  Q: TdSQLdbQuery;
+begin
+  // the deferred twin of the nil-wrapper refusal: the nullable reference
+  // holds no wrapper object, the key has nowhere to land - the walk
+  // refuses before anything queues
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    Q.SQL.Text :=
+      'create table uoworder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  WrapOpf := TNullWrapOrderUowOpf.Create(FSess);
+  try
+    WrapOpf.Entity.Amount := 1;
+    WrapOpf.Entity.SetRelationValue('Person', TUowPerson.Create);
+    Raised := False;
+    try
+      WrapOpf.SaveWithRelations;
+    except
+      on E: EdOpf do
+      begin
+        Raised := True;
+        AssertTrue('the refusal names the class, the property and the relation',
+          (Pos('TUowNullWrapOrder', E.Message) > 0) and
+          (Pos('personid', E.Message) > 0) and
+          (Pos('wrapper', E.Message) > 0));
+      end;
+    end;
+    AssertTrue('the nil wrapper refused', Raised);
+    StartCounting;
+    FSess.Flush;
+    AssertEquals('the refused call queued nothing', 0,
+      SqlCount('INSERT INTO uowperson'));
+    AssertEquals('the refused call queued nothing', 0,
+      SqlCount('INSERT INTO uoworder'));
+    AssertEquals('the target table stayed empty', 0,
+      DbScalar('select count(*) from uowperson'));
+    AssertEquals('the owner table stayed empty', 0,
+      DbScalar('select count(*) from uoworder'));
+  finally
+    WrapOpf.Free;
+  end;
+end;
+
+procedure TTestSessionUow.TestDeferredNullableReferenceThenRollback;
+var
+  NOpf: TNullableOrderUowOpf;
+  Order: TUowNullableOrder;
+  Person: TUowPerson;
+  Ctor: TUowNullableOrder; // the constructor entity the assignment replaces
+  P: Int64;
+  Q: TdSQLdbQuery;
+begin
+  // the review's test gap: the saved target's key lands in the OWNER's
+  // nullable reference (the BelongsTo side of the nullable write), the
+  // flush commits, and a scope's rollback takes the key back out of the
+  // wrapper (the nullable branch of ClearReference) - the retry
+  // re-propagates the new key. Without the clear the wrapper would keep
+  // the rolled-back row's key, and the retry would write a dangling
+  // reference
+  Q := TdSQLdbQuery.Create(FCon);
+  try
+    // the owner's table is the class's own name (the registry's
+    // fallback), the nullable order's - not the plain order's
+    Q.SQL.Text :=
+      'create table uownullableorder (id integer primary key autoincrement, ' +
+      'personid integer, amount double)';
+    Q.Execute;
+  finally
+    Q.Free;
+  end;
+  if FCon.InTransaction then
+    FCon.Commit;
+  FSess.Deferred := True;
+  Person := TUowPerson.Create;
+  Person.Name := 'Nullable Target';
+  Order := TUowNullableOrder.Create;
+  Order.Amount := 1;
+  Order.SetRelationValue('Person', Person);
+  NOpf := TNullableOrderUowOpf.Create(FSess);
+  Ctor := NOpf.Entity; // the swap below takes no ownership of it
+  NOpf.Entity := Order;
+  AssertFalse('the reference wrapper is unset before the save',
+    Order.PersonId.HasValue);
+  NOpf.SaveWithRelations;
+  // the scope flushes, the body records what the flush wrote into the
+  // wrapper and the row, then aborts: the rollback takes both rows back
+  FProbeOrder := Order;
+  FProbeWrapperHasKey := False;
+  FProbeWrapperValue := 0;
+  FProbeRowPersonId := 0;
+  RunFailingScope(@FlushProbeAndRaise);
+  // the witnesses first: the key WAS in the wrapper and in the row before
+  // the rollback - otherwise the clear below proves nothing
+  AssertTrue('the flush landed the key in the owner''s nullable wrapper',
+    FProbeWrapperHasKey);
+  AssertTrue('the wrapper carried a real key', FProbeWrapperValue > 0);
+  AssertEquals('the owner''s row carried the wrapper''s key',
+    FProbeWrapperValue, FProbeRowPersonId);
+  AssertEquals('the rollback undid the person row', 0,
+    DbScalar('select count(*) from uowperson'));
+  AssertEquals('the rollback undid the order row', 0,
+    DbScalar('select count(*) from uownullableorder'));
+  AssertFalse('the rollback cleared the propagated key out of the wrapper',
+    Order.PersonId.HasValue);
+  // the restored statements are pending again: the retry repeats both
+  // writes, and the target's new key re-propagates into the wrapper
+  AssertEquals('the writes are queued again', 2, FSess.PendingCount);
+  FSess.RunInTransaction(@JustFlush);
+  P := DbScalar('select id from uowperson where name = ''Nullable Target''');
+  AssertTrue('the person row is there again', P > 0);
+  AssertEquals('the order row carries the retried person''s key', P,
+    DbScalar('select personid from uownullableorder'));
+  AssertTrue('the wrapper holds the retried key', Order.PersonId.HasValue);
+  AssertEquals('the wrapper carries the retried key', P, Order.PersonId.Value);
+  // the memberships keep the entities to the session's end; the person
+  // dies with its last holder here
+  NOpf.Entity := nil;
+  Ctor.Free;
+  Order.Free;
+  FProbeOrder := nil;
 end;
 
 procedure TTestSessionUow.TestTrackedChildKeepsTargetBeforeOwner;

@@ -379,7 +379,14 @@ Loading:
   `EdOpf` before anything is written or queued — the write would leave the
   row without its key — and a nullable write property whose instance holds
   no wrapper object refuses with it: the entity owns its wrappers, the lazy
-  getter creates. Every refusal names the class, the property and the
+  getter creates. Both ends must also be reachable: a plain write property
+  without a setter refuses unless it already holds a key (the propagation
+  fills unset properties only, so a read-only property carrying a key saves
+  on untouched — `SetOrdProp` would raise `EPropertyError` on a read-only
+  one mid-save, after the owner row is out), while a read property or a
+  nullable write property without a getter refuses outright (the wrapper
+  instance is fetched through the getter; a nullable property needs no
+  setter of its own). Every refusal names the class, the property and the
   relation. The name match ignores case — spell the
   property like the column (the test fixture declares `personid` over the
   property `PersonId`). Children absent from

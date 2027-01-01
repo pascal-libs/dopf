@@ -146,6 +146,11 @@ procedure SetKeyPropValue(AObject: TObject; const APropName: string;
 // string kinds the write builder maps no column for, so a ShortString or
 // UnicodeString key would travel into the object and never into its row
 function KeyPropSupports(PI: PPropInfo): Boolean;
+// Whether a key property already holds a key, by the propagation's own
+// rule: '' and '0' are "no value yet", a nil or unset nullable wrapper is
+// no key. False for a property that cannot be read at all (no getter, no
+// field) - nothing there a write decision could leave alone
+function dKeyPropIsSet(AObject: TObject; PI: PPropInfo): Boolean;
 // Frames one identity-map key component: length-prefixed, so a composite
 // key ('a', 'b') stays distinct from the single key 'a:b' that contains
 // the delimiter (the encoding LoadWith has always used for its row keys)
@@ -684,6 +689,22 @@ begin
       Exit(False);
   end;
   Result := PI^.PropType^.Kind in [tkInteger, tkInt64, tkQWord, tkAString];
+end;
+
+function dKeyPropIsSet(AObject: TObject; PI: PPropInfo): Boolean;
+var
+  Value: string;
+begin
+  // whether the property holds a key by the propagation's own rule: ''
+  // and '0' are "no value yet" (PropagateChildForeignKeys and its
+  // BelongsTo twin), a nil or unset nullable wrapper is no key too. A
+  // property that cannot be read at all (no getter, no field) holds
+  // nothing the propagation could leave alone - False, so a caller
+  // deciding on a write is not waved through by an unreadable property
+  if not IsReadableProp(PI) then
+    Exit(False);
+  Result := dKeyPropValue(AObject, PI^.Name, Value) and
+    (Value <> '') and (Value <> '0');
 end;
 
 function dFrameKeyComponent(const AValue: string): string;

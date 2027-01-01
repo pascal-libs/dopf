@@ -10,6 +10,41 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- The key-propagation walk refuses the properties it could neither write
+  nor read, before the save instead of from inside it (the second Claude
+  review of the PR #28): a plain write property with no setter refuses with
+  EdOpf unless it already holds a key - the propagation fills unset
+  properties only, so a read-only foreign key or reference carrying a key
+  saves on untouched, while an unset one used to take the write and die on
+  SetOrdProp's EPropertyError mid-save, after the owner row of a HasMany
+  was already out (the half-written graph the walk exists to prevent); a
+  nullable write property needs no setter of its own (the key travels
+  through the wrapper's Value) but a getter (the wrapper instance is
+  fetched through it), and refuses without one; and the READ side refuses a
+  source that cannot be read - a write-only local or foreign key made
+  GetKeyPropValue raise EPropertyError after the owner's own insert. The
+  reachability rule follows the RTL (IsWriteableProp/IsReadableProp: every
+  Get*/Set* of TypInfo raises on a ptUnknown procs slot), dKeyPropIsSet in
+  dUtils decides "already holds a key" by the propagation's own rule (''
+  and '0' and an unset wrapper are no key). Eight tests pin it: the
+  read-only foreign key refused and the same key carrying a value saving
+  through (immediate), the write-only local key refused (immediate), and in
+  the deferred mode - before anything queues - the typo'd local key, the
+  read-only reference and the nil-wrapper reference; the eighth, the test
+  gap of the review, is the BelongsTo side of the nullable write with its
+  rollback: the saved target's key lands in the OWNER's nullable wrapper
+  and its row (witnessed inside the scope, before the rollback can take it
+  back), the scope's rollback clears the wrapper (the nullable branch of
+  ClearReference), and the retry re-propagates the new key - without the
+  clear the wrapper kept the rolled-back row's key. Each fix was verified
+  by reverting it and watching its tests fail: without the write-side
+  refusal the read-only FK dies on EPropertyError and the deferred save
+  queues on with no refusal at all, without the read-side refusal the
+  write-only key dies on EPropertyError, without the wrapper clear the
+  rollback test fails on the key left in the wrapper. Tests: tests/console
+  --all --format=plain: 555 run, 0 errors, 0 failures. Under heaptrc the
+  suite leaks the same 1470 blocks - byte for byte the round-6 baseline.
+  dopfrt.lpk 4.1.22.0.
 - The key-propagation refusal covers BOTH ends of the propagation and the
   actual classes, and the write learns the nullable keys (the Claude review of
   the PR #28): the pre-graph walk now checks the property the key is READ from
