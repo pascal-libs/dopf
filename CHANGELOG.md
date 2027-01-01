@@ -10,6 +10,40 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- The key-propagation refusal covers BOTH ends of the propagation and the
+  actual classes, and the write learns the nullable keys (the Claude review of
+  the PR #28): the pre-graph walk now checks the property the key is READ from
+  as well - a HasMany/HasOne declaration's local key on the owner's class, a
+  BelongsTo declaration's foreign key on the target's - a typo'd source name
+  used to return no key, the propagation skipped and the row went out without
+  its key, the same defect a missing write property is; and the write-side
+  check runs on the ACTUAL class of every object receiving the key (each list
+  element, the HasOne value, the BelongsTo target), not the declaration's - a
+  subclass child carrying the property the declared class lacks used to be
+  refused (a property declared only on the descendant), a foreign list element
+  lacking it slipped through to an orphan row. WriteReference/ClearReference
+  write and clear the nullable wrappers through the published Value (whose
+  setter marks HasValue; the undo drops it with NullableClearWrapper) and
+  refuse with EdOpf what they cannot deliver: KeyPropSupports (in dUtils, the
+  key vocabulary next to dKeyPropValue) serves integer and AnsiString keys and
+  the wrappers over them - the string kinds dKeyPropValue reads but the
+  relation write builder maps no column for (ShortString, WideString,
+  UnicodeString) refuse instead of travelling into the object and never into
+  its row, and a nullable write property whose instance holds no wrapper
+  object refuses (the entity owns its wrappers, the lazy getter creates).
+  Eight tests pin the contract: the nullable foreign key carrying the owner
+  key into the wrapper and the row, the nil-wrapper refusal, the
+  TdNullableFloat and ShortString refusals, the typo'd local key and the
+  typo'd BelongsTo foreign key, the descendant child saving through the
+  declared-class gap, and the foreign list element refused by its own class
+  (the plain-child test pins the earlier refusal now, which leaves even the
+  owner row out). Each fix was verified by reverting it and watching its tests
+  fail: the nullable write branch alone dies on the enforced foreign key of
+  the positive test, the read-side checks alone let the typo'd sources through
+  (the BelongsTo one with no refusal at all), the declared-class walk alone
+  refuses the descendant and writes the foreign element out (NOT NULL fails
+  mid-flight). Under heaptrc the suite leaks the same 1470 blocks - byte for
+  byte the round-6 baseline. dopfrt.lpk 4.1.21.0.
 - SaveWithRelations refuses a relation whose key-propagation property is missing
   with EdOpf instead of writing the row without its key: a pre-graph walk (the
   discipline of the round-5 pending-table refusal - nothing of the call is

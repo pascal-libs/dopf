@@ -5,8 +5,8 @@ unit test_dopfrelations_save;
 interface
 
 uses
-  fpcunit, testregistry, dOpf, dOpfRelations, dSQLdbBroker, sqlite3conn,
-  sqldb, Classes, Contnrs
+  fpcunit, testregistry, dOpf, dOpfRelations, dNullable, dSQLdbBroker,
+  sqlite3conn, sqldb, Classes, Contnrs
   ;
 
 type
@@ -154,10 +154,129 @@ type
     property Name: string read FName write FName;
   end;
 
+  { TSaveNullableOrder - the HasMany target whose foreign key is a
+    nullable wrapper: the owner's key travels into the wrapper's
+    published Value, whose setter marks HasValue }
+  TSaveNullableOrder = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FPersonId: TdNullableInt;
+    FAmount: Double;
+    function GetPersonId: TdNullableInt;
+    procedure SetPersonId(AValue: TdNullableInt);
+  public
+    destructor Destroy; override;
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property PersonId: TdNullableInt read GetPersonId write SetPersonId;
+    property Amount: Double read FAmount write FAmount;
+  end;
+
+  { TSaveNullWrapOrder - the nullable foreign key whose instance holds no
+    wrapper object: the plain-field getter never creates, and the entity
+    owns its wrappers - the shape the write cannot deliver a key into }
+  TSaveNullWrapOrder = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FPersonId: TdNullableInt; // stays nil: no lazy getter
+    FAmount: Double;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property PersonId: TdNullableInt read FPersonId write FPersonId;
+    property Amount: Double read FAmount write FAmount;
+  end;
+
+  { TSaveFloatOrder - the foreign key wrapped over a kind no key reads
+    or writes: the pre-graph walk refuses the declaration }
+  TSaveFloatOrder = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FPersonId: TdNullableFloat; // stays nil: the type refusal fires first
+    FAmount: Double;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property PersonId: TdNullableFloat read FPersonId write FPersonId;
+    property Amount: Double read FAmount write FAmount;
+  end;
+
+  { TSaveShortOrder - the foreign key of a string kind the read sees and
+    the write builder maps no column for: the key would travel into the
+    object and never into its row }
+  TSaveShortOrder = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FPersonId: ShortString;
+    FAmount: Double;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property PersonId: ShortString read FPersonId write FPersonId;
+    property Amount: Double read FAmount write FAmount;
+  end;
+
+  { TSaveNullablePerson - the owner of the nullable-key tests: every
+    relation shares the orders table, each test sets one value }
+  TSaveNullablePerson = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+  end;
+
+  { TSaveBareProfile - the HasOne target WITHOUT the foreign-key
+    property: the declaration names personid, the class publishes no
+    such property }
+  TSaveBareProfile = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FBio: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Bio: string read FBio write FBio;
+  end;
+
+  { TSaveRichProfile - the descendant that DOES publish the foreign key:
+    the declaration's class knows nothing of it, the actual class of the
+    saved value carries it }
+  TSaveRichProfile = class(TSaveBareProfile)
+  private
+    FPersonId: Int64;
+  published
+    property PersonId: Int64 read FPersonId write FPersonId;
+  end;
+
+  { TSaveDeepPerson - the owner of the actual-class tests: its HasOne
+    declares the bare profile, the value the test saves is the
+    descendant }
+  TSaveDeepPerson = class(TdRelationalEntity)
+  private
+    FId: Int64;
+    FName: string;
+  public
+    procedure ConfigureRelations({%H-}ARelations: TdRelationList); override;
+  published
+    property Id: Int64 read FId write FId;
+    property Name: string read FName write FName;
+  end;
+
   TSavePersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSavePerson>;
   TSavePersonEntityOpf = specialize TdGRelationalEntityOpf<TdSQLdbConnector, TdSQLdbQuery, TSavePerson>;
   TSaveOrderOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSaveOrder>;
   TBarePersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSaveBarePerson>;
+  TNullablePersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSaveNullablePerson>;
+  TDeepPersonOpf = specialize TdGRelationalOpf<TdSQLdbConnector, TdSQLdbQuery, TSaveDeepPerson>;
 
   { TTestSaveWithRelations - SaveWithRelations writes the whole graph the
     loaded relation values describe: the children by their own key
@@ -196,6 +315,14 @@ type
     procedure TestMissingChildKeyPropertyRefuses;
     procedure TestMissingOwnerReferenceRefuses;
     procedure TestNilRelationValueSkipsKeyCheck;
+    procedure TestNullableForeignKeyCarriesOwnerKey;
+    procedure TestNilWrapperForeignKeyRefuses;
+    procedure TestWrappedFloatKeyRefuses;
+    procedure TestShortStringKeyRefuses;
+    procedure TestMissingOwnerLocalKeyRefuses;
+    procedure TestMissingTargetKeySourceRefuses;
+    procedure TestDescendantChildKeepsPropagation;
+    procedure TestForeignElementRefuses;
     procedure TestCascadeDeletesChildrenRecursively;
     procedure TestCascadeSparesReferencedRows;
     procedure TestCascadeRefusesOwnerWithoutKey;
@@ -218,6 +345,10 @@ begin
   // the company the person works for: a cascade of the person leaves it
   // alive (a BelongsTo target is referenced, not owned)
   BelongsTo('Company', TSaveCompany, 'company', 'id', 'companyid');
+  // the BelongsTo whose saved target would be read by 'idx': the company
+  // class publishes no such property, the key would come back empty and
+  // the propagation would skip - the walk refuses the unreadable source
+  BelongsTo('Company2', TSaveCompany, 'company', 'idx', 'companyid');
 end;
 
 { TSaveOrder }
@@ -291,6 +422,100 @@ begin
   // publishes neither: the save refuses instead of writing a company
   // row whose key has nowhere to go
   BelongsTo('Company', TSaveCompany, 'company', 'id', 'companyid');
+  // the HasMany whose local key names 'idx': the owner class publishes
+  // no such property, the read would come back empty and the children
+  // would go out without their owner key - the walk refuses the
+  // unreadable source
+  HasMany('ExtraOrders', TSaveBareOrder, 'orders', 'personid', 'idx');
+end;
+
+{ TSaveNullableOrder }
+
+procedure TSaveNullableOrder.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the nullable person names this relation from
+  // its side
+end;
+
+function TSaveNullableOrder.GetPersonId: TdNullableInt;
+begin
+  // the lazy getter of the ownership contract: the entity creates its
+  // wrapper on first access
+  if FPersonId = nil then
+    FPersonId := TdNullableInt.Create;
+  Result := FPersonId;
+end;
+
+procedure TSaveNullableOrder.SetPersonId(AValue: TdNullableInt);
+begin
+  if FPersonId = AValue then
+    Exit; // assigning the current wrapper back must not free it
+  FPersonId.Free;
+  FPersonId := AValue;
+end;
+
+destructor TSaveNullableOrder.Destroy;
+begin
+  FPersonId.Free; // the entity owns its wrapper
+  inherited Destroy;
+end;
+
+{ TSaveNullWrapOrder }
+
+procedure TSaveNullWrapOrder.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the nullable person names this relation from
+  // its side
+end;
+
+{ TSaveFloatOrder }
+
+procedure TSaveFloatOrder.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the nullable person names this relation from
+  // its side
+end;
+
+{ TSaveShortOrder }
+
+procedure TSaveShortOrder.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the nullable person names this relation from
+  // its side
+end;
+
+{ TSaveNullablePerson }
+
+procedure TSaveNullablePerson.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // four shapes of the same HasMany over one table: the nullable
+  // foreign key that receives the key, the one whose instance holds no
+  // wrapper, the one wrapped over an unmappable kind and the one of a
+  // string kind no column carries - each test sets one value
+  HasMany('Orders', TSaveNullableOrder, 'orders', 'personid', 'id');
+  HasMany('NullOrders', TSaveNullWrapOrder, 'orders', 'personid', 'id');
+  HasMany('FloatOrders', TSaveFloatOrder, 'orders', 'personid', 'id');
+  HasMany('ShortOrders', TSaveShortOrder, 'orders', 'personid', 'id');
+end;
+
+{ TSaveBareProfile }
+
+procedure TSaveBareProfile.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // nothing to declare: the deep person names this relation from its
+  // side
+end;
+
+{ TSaveRichProfile - publishes PersonId over the bare profile }
+
+{ TSaveDeepPerson }
+
+procedure TSaveDeepPerson.ConfigureRelations(ARelations: TdRelationList);
+begin
+  // the HasOne declared over the bare profile: the declared class
+  // publishes no personid, the descendant the test saves does - the
+  // declared-class check used to refuse exactly this save
+  HasOne('Profile', TSaveBareProfile, 'profiles', 'personid', 'id');
 end;
 
 { TTestSaveWithRelations }
@@ -678,6 +903,11 @@ var
   Orders: TObjectList;
   Thing: TPlainThing;
 begin
+  // the plain child publishes no foreign-key property, so the actual-
+  // class key walk refuses it now - by its own class, before anything
+  // of the call runs. The save walk's relational refusal used to come
+  // first here and fired mid-walk, with the owner row already written;
+  // this refusal leaves even the owner out
   Person := TSavePerson.Create;
   try
     Person.Name := 'Plain Child';
@@ -691,9 +921,15 @@ begin
       Fail('a plain target must be refused');
     except
       on E: EdOpf do
-        AssertTrue('Expected the relational refusal, got: ' + E.Message,
-          Pos('relational', E.Message) > 0);
+        AssertTrue('Expected the plain-child refusal, got: ' + E.Message,
+          (Pos('TPlainThing', E.Message) > 0) and
+          (Pos('personid', E.Message) > 0) and
+          (Pos('Orders', E.Message) > 0));
     end;
+    AssertEquals('The owner row was never written', 0,
+      Scalar('select count(*) from person'));
+    AssertEquals('The child row was never written', 0,
+      Scalar('select count(*) from orders'));
   finally
     Person.Free;
   end;
@@ -805,6 +1041,318 @@ begin
     end;
   finally
     Opf.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestNullableForeignKeyCarriesOwnerKey;
+var
+  Opf: TNullablePersonOpf;
+  Person: TSaveNullablePerson;
+  Orders: TObjectList;
+  Order: TSaveNullableOrder;
+begin
+  // the review's nullable shape: the foreign key is a nullable wrapper,
+  // the kind the write used to skip silently (the check passed, the
+  // case in WriteReference did not). The propagation writes through the
+  // wrapper's published Value, whose setter marks HasValue - the row
+  // carries the owner key like a plain integer key would
+  Opf := TNullablePersonOpf.Create(FCon, 'person');
+  try
+    Person := TSaveNullablePerson.Create;
+    try
+      Person.Name := 'Nullable Child';
+      Orders := TObjectList.Create(True);
+      Order := TSaveNullableOrder.Create;
+      Order.Amount := 7.5;
+      Orders.Add(Order);
+      Person.SetRelationValue('Orders', Orders);
+      Opf.SaveWithRelations(Person);
+      AssertTrue('The owner row carries its generated key', Person.Id > 0);
+      AssertEquals('One order row', 1, Scalar('select count(*) from orders'));
+      AssertEquals('The nullable foreign key carries the owner key',
+        Person.Id, Scalar('select personid from orders where amount = 7.5'));
+      AssertTrue('The wrapper marks the value', Order.PersonId.HasValue);
+      AssertEquals('The wrapper carries the key', Person.Id,
+        Order.PersonId.Value);
+    finally
+      Person.Free;
+    end;
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestNilWrapperForeignKeyRefuses;
+var
+  Opf: TNullablePersonOpf;
+  Person: TSaveNullablePerson;
+  Orders: TObjectList;
+  Order: TSaveNullWrapOrder;
+begin
+  // the nullable wrapper the instance never provides: the write has
+  // nothing to write through, and the pre-graph walk refuses the save
+  // instead of letting the row go out without its key - the entity owns
+  // its wrappers, the lazy getter creates
+  Opf := TNullablePersonOpf.Create(FCon, 'person');
+  try
+    Person := TSaveNullablePerson.Create;
+    try
+      Person.Name := 'Nil Wrapper';
+      Orders := TObjectList.Create(True);
+      Order := TSaveNullWrapOrder.Create;
+      Order.Amount := 8.5;
+      Orders.Add(Order);
+      Person.SetRelationValue('NullOrders', Orders);
+      try
+        Opf.SaveWithRelations(Person);
+        Fail('a nil wrapper must be refused');
+      except
+        on E: EdOpf do
+          AssertTrue('Expected the nil-wrapper refusal, got: ' + E.Message,
+            (Pos('TSaveNullWrapOrder', E.Message) > 0) and
+            (Pos('personid', E.Message) > 0) and
+            (Pos('NullOrders', E.Message) > 0) and
+            (Pos('wrapper', E.Message) > 0));
+      end;
+      AssertEquals('The owner row was never written', 0,
+        Scalar('select count(*) from person'));
+      AssertEquals('The child row was never written', 0,
+        Scalar('select count(*) from orders'));
+    finally
+      Person.Free;
+    end;
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestWrappedFloatKeyRefuses;
+var
+  Opf: TNullablePersonOpf;
+  Person: TSaveNullablePerson;
+  Orders: TObjectList;
+  Order: TSaveFloatOrder;
+begin
+  // the wrapper over a kind no key reads or writes: the check passed
+  // the property's presence and the write used to skip it silently -
+  // the walk refuses the declaration, naming the type
+  Opf := TNullablePersonOpf.Create(FCon, 'person');
+  try
+    Person := TSaveNullablePerson.Create;
+    try
+      Person.Name := 'Float Key';
+      Orders := TObjectList.Create(True);
+      Order := TSaveFloatOrder.Create;
+      Order.Amount := 9.5;
+      Orders.Add(Order);
+      Person.SetRelationValue('FloatOrders', Orders);
+      try
+        Opf.SaveWithRelations(Person);
+        Fail('an unmappable wrapper kind must be refused');
+      except
+        on E: EdOpf do
+          AssertTrue('Expected the float-wrapper refusal, got: ' + E.Message,
+            (Pos('TSaveFloatOrder', E.Message) > 0) and
+            (Pos('TdNullableFloat', E.Message) > 0) and
+            (Pos('FloatOrders', E.Message) > 0));
+      end;
+      AssertEquals('The owner row was never written', 0,
+        Scalar('select count(*) from person'));
+      AssertEquals('The child row was never written', 0,
+        Scalar('select count(*) from orders'));
+    finally
+      Person.Free;
+    end;
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestShortStringKeyRefuses;
+var
+  Opf: TNullablePersonOpf;
+  Person: TSaveNullablePerson;
+  Orders: TObjectList;
+  Order: TSaveShortOrder;
+begin
+  // the string kind the read speaks and the write builder maps no
+  // column for: the key would travel into the object and never into its
+  // row - the walk refuses the declaration, naming the type
+  Opf := TNullablePersonOpf.Create(FCon, 'person');
+  try
+    Person := TSaveNullablePerson.Create;
+    try
+      Person.Name := 'Short Key';
+      Orders := TObjectList.Create(True);
+      Order := TSaveShortOrder.Create;
+      Order.Amount := 10.5;
+      Orders.Add(Order);
+      Person.SetRelationValue('ShortOrders', Orders);
+      try
+        Opf.SaveWithRelations(Person);
+        Fail('an unmappable string kind must be refused');
+      except
+        on E: EdOpf do
+          AssertTrue('Expected the ShortString refusal, got: ' + E.Message,
+            (Pos('TSaveShortOrder', E.Message) > 0) and
+            (Pos('ShortString', E.Message) > 0) and
+            (Pos('ShortOrders', E.Message) > 0));
+      end;
+      AssertEquals('The owner row was never written', 0,
+        Scalar('select count(*) from person'));
+      AssertEquals('The child row was never written', 0,
+        Scalar('select count(*) from orders'));
+    finally
+      Person.Free;
+    end;
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestMissingOwnerLocalKeyRefuses;
+var
+  Opf: TBarePersonOpf;
+  Person: TSaveBarePerson;
+  Orders: TObjectList;
+  Order: TSaveBareOrder;
+begin
+  // the local key the read takes the owner's key by: a typo'd
+  // declaration returns no key, the propagation used to skip and the
+  // children went out without their owner key - the walk refuses the
+  // unreadable source before its first SQL
+  Opf := TBarePersonOpf.Create(FCon, 'person');
+  try
+    Person := TSaveBarePerson.Create;
+    try
+      Person.Name := 'Bare Source';
+      Orders := TObjectList.Create(True);
+      Order := TSaveBareOrder.Create;
+      Order.Amount := 11.5;
+      Orders.Add(Order);
+      Person.SetRelationValue('ExtraOrders', Orders);
+      try
+        Opf.SaveWithRelations(Person);
+        Fail('an unreadable local key must be refused');
+      except
+        on E: EdOpf do
+          AssertTrue('Expected the local-key refusal, got: ' + E.Message,
+            (Pos('TSaveBarePerson', E.Message) > 0) and
+            (Pos('idx', E.Message) > 0) and
+            (Pos('ExtraOrders', E.Message) > 0));
+      end;
+      AssertEquals('The owner row was never written', 0,
+        Scalar('select count(*) from person'));
+      AssertEquals('The child row was never written', 0,
+        Scalar('select count(*) from orders'));
+    finally
+      Person.Free;
+    end;
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestMissingTargetKeySourceRefuses;
+var
+  Person: TSavePerson;
+  Company: TSaveCompany;
+begin
+  // the BelongsTo's foreign key names the property the saved target's
+  // key is read by: a typo'd declaration returns no key and the owner
+  // kept no reference - the walk refuses the unreadable source before
+  // the target's insert
+  Person := TSavePerson.Create;
+  try
+    Person.Name := 'Bare Target Source';
+    Company := TSaveCompany.Create;
+    Company.Name := 'ACME';
+    Person.SetRelationValue('Company2', Company);
+    try
+      FOpf.SaveWithRelations(Person);
+      Fail('an unreadable target key must be refused');
+    except
+      on E: EdOpf do
+        AssertTrue('Expected the target-key refusal, got: ' + E.Message,
+          (Pos('TSaveCompany', E.Message) > 0) and
+          (Pos('idx', E.Message) > 0) and
+          (Pos('Company2', E.Message) > 0));
+    end;
+    AssertEquals('The company row was never written', 0,
+      Scalar('select count(*) from company'));
+    AssertEquals('The owner row was never written', 0,
+      Scalar('select count(*) from person'));
+  finally
+    Person.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestDescendantChildKeepsPropagation;
+var
+  Opf: TDeepPersonOpf;
+  Person: TSaveDeepPerson;
+  Profile: TSaveRichProfile;
+begin
+  // the declaration's class knows nothing of the foreign key, the
+  // descendant the value holds carries it: the walk checks the actual
+  // class, so the save goes through - the declared-class check used to
+  // refuse exactly this shape
+  Opf := TDeepPersonOpf.Create(FCon, 'person');
+  try
+    Person := TSaveDeepPerson.Create;
+    try
+      Person.Name := 'Deep Owner';
+      Profile := TSaveRichProfile.Create;
+      Profile.Bio := 'rich bio';
+      Person.SetRelationValue('Profile', Profile);
+      Opf.SaveWithRelations(Person);
+      AssertTrue('The owner row carries its generated key', Person.Id > 0);
+      AssertEquals('One profile row', 1,
+        Scalar('select count(*) from profiles'));
+      AssertEquals('The descendant carries the owner key', Person.Id,
+        Scalar('select personid from profiles where bio = ''rich bio'''));
+    finally
+      Person.Free;
+    end;
+  finally
+    Opf.Free;
+  end;
+end;
+
+procedure TTestSaveWithRelations.TestForeignElementRefuses;
+var
+  Person: TSavePerson;
+  Orders: TObjectList;
+  Order: TSaveBareOrder;
+begin
+  // the declared class carries the foreign key, the element inside the
+  // list does not: the walk refuses by the element's own class - the
+  // declared-class check passed this shape and the row went out without
+  // its key
+  Person := TSavePerson.Create;
+  try
+    Person.Name := 'Foreign Element';
+    Orders := TObjectList.Create(True);
+    Order := TSaveBareOrder.Create;
+    Order.Amount := 12.5;
+    Orders.Add(Order);
+    Person.SetRelationValue('Orders', Orders);
+    try
+      FOpf.SaveWithRelations(Person);
+      Fail('a foreign element must be refused');
+    except
+      on E: EdOpf do
+        AssertTrue('Expected the foreign-element refusal, got: ' + E.Message,
+          (Pos('TSaveBareOrder', E.Message) > 0) and
+          (Pos('personid', E.Message) > 0) and
+          (Pos('Orders', E.Message) > 0));
+    end;
+    AssertEquals('The owner row was never written', 0,
+      Scalar('select count(*) from person'));
+    AssertEquals('The child row was never written', 0,
+      Scalar('select count(*) from orders'));
+  finally
+    Person.Free;
   end;
 end;
 

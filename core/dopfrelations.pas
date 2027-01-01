@@ -723,19 +723,31 @@ type
     // The key-propagation contract of the whole graph a save is about to
     // write, checked BEFORE anything of the call is declared, queued or
     // run: every relation the call actually saves (its value is set - a
-    // nil value carries no intent and is never refused) must have the
-    // property its propagation writes the key into. A HasMany/HasOne
-    // declaration's foreign key names the target class's property, a
-    // BelongsTo declaration's local key the owner's reference property;
-    // a class publishing no property of that name used to be skipped by
-    // the propagation's silent exit, and the row went out without the
-    // key - with enforced foreign keys the INSERT failed, without them
-    // an orphan row. BelongsToMany joins are not checked: their link
-    // sync writes link rows, no property carries a key. AOwnerClass is
-    // the class of the entity the call saves - the owner whose reference
-    // property the BelongsTo propagation writes into
+    // nil value carries no intent and is never refused) must carry a
+    // key-capable property on BOTH ends of its propagation. A
+    // HasMany/HasOne declaration's foreign key names the target's
+    // property the key is written into and its local key the owner's
+    // property the key is read from, a BelongsTo declaration the other
+    // way round; a property missing at either end used to be skipped by
+    // the propagation (a missing write property by its silent exit, a
+    // missing read one by the empty key the read returns), and the row
+    // went out without the key - with enforced foreign keys the INSERT
+    // failed, without them an orphan row. The check runs on the ACTUAL
+    // classes (each list element, the HasOne value, the BelongsTo
+    // target), not the declaration's: a subclass child carrying the
+    // property the declared class lacks must save, a foreign element
+    // lacking it must refuse. The key vocabulary is the one both ends
+    // speak - the integer and AnsiString keys, and the nullable wrappers
+    // over them; a property of any other kind refuses (the write would
+    // leave the row without its key), and a nullable write property
+    // whose instance holds no wrapper object refuses with it (the
+    // entity owns its wrappers, the lazy getter creates). BelongsToMany
+    // joins are not checked: their link sync writes link rows, no
+    // property carries a key. AOwner is the entity the call saves - the
+    // owner whose reference property the BelongsTo propagation writes
+    // into
     procedure CheckPropagationProperties(ARelEntity: IdRelationalEntity;
-      AOwnerClass: TClass);
+      AOwner: TObject);
     // Saves one related entity of ARelation: the insert-or-update decision
     // by the child's first metadata key ('' or '0' is a new row, the rule
     // of Save), immediate through a fresh target, deferred through an
@@ -1930,15 +1942,62 @@ procedure TdKeyPropagationContext.WriteReference(AEntity: TObject;
   const APropName, AValue: string);
 var
   PI: PPropInfo;
+  W: TObject;
+  VI: PPropInfo;
 begin
   PI := GetPropInfo(PTypeInfo(AEntity.ClassInfo), APropName);
+  // the silent exit stays a guard: the pre-graph walk refuses a missing
+  // key property before anything of the call runs, so no write reaches
+  // this line without it
   if PI = nil then
     Exit;
+  if IsNullableProp(PI) then
+  begin
+    // a nullable foreign key receives the key through the wrapper's
+    // published Value property, whose setter marks HasValue - the same
+    // write-through SetKeyPropValue does for the generated keys. The
+    // entity owns its wrappers: an instance the getter never provides
+    // cannot carry the key, and the write refuses instead of leaving
+    // the row without it
+    W := GetNullableWrapper(AEntity, PI);
+    if W = nil then
+      raise EdOpf.CreateFmt(
+        'Key propagation: the "%s" property of "%s" is a nullable ' +
+        'wrapper, but the instance holds no wrapper object to write ' +
+        'through - the entity owns its wrappers, the lazy getter ' +
+        'creates; the row would go out without its key.',
+        [APropName, AEntity.ClassName]);
+    VI := GetPropInfo(W, 'Value');
+    if VI = nil then
+      raise EdOpf.CreateFmt(
+        'Key propagation: the "%s" property of "%s" wraps a class ' +
+        'that publishes no Value property - no key to write through.',
+        [APropName, AEntity.ClassName]);
+    case VI^.PropType^.Kind of
+      tkInteger, tkInt64, tkQWord:
+        SetOrdProp(W, VI, StrToInt64Def(AValue, 0));
+      tkAString:
+        SetStrProp(W, VI, AValue);
+    else
+      raise EdOpf.CreateFmt(
+        'Key propagation: the "%s" property of "%s" wraps %s, a kind ' +
+        'no key reads or writes - the propagation serves the integer ' +
+        'and AnsiString keys, and the nullable wrappers over them.',
+        [APropName, AEntity.ClassName, VI^.PropType^.Name]);
+    end;
+    Exit;
+  end;
   case PI^.PropType^.Kind of
     tkInteger, tkInt64, tkQWord:
       SetOrdProp(AEntity, PI, StrToInt64Def(AValue, 0));
-    tkAString, tkLString, tkUString:
+    tkAString:
       SetStrProp(AEntity, PI, AValue);
+  else
+    raise EdOpf.CreateFmt(
+      'Key propagation: the "%s" property of "%s" has type %s, which ' +
+      'the propagation cannot write - it serves the integer and ' +
+      'AnsiString keys, and the nullable wrappers over them.',
+      [APropName, AEntity.ClassName, PI^.PropType^.Name]);
   end;
 end;
 
@@ -1946,15 +2005,36 @@ procedure TdKeyPropagationContext.ClearReference(AEntity: TObject;
   const APropName: string);
 var
   PI: PPropInfo;
+  W: TObject;
 begin
   PI := GetPropInfo(PTypeInfo(AEntity.ClassInfo), APropName);
+  // the same guard as the write's: the undo only clears what a fill
+  // wrote, and a fill never ran without the property
   if PI = nil then
     Exit;
+  if IsNullableProp(PI) then
+  begin
+    // the undo of a fill drops the wrapper's value the same way the
+    // mapping clears a NULL column: value zeroed, HasValue False. A nil
+    // wrapper has nothing to clear - a fill never happened on one, the
+    // write refuses a wrapper the instance does not provide
+    W := GetNullableWrapper(AEntity, PI);
+    if W = nil then
+      Exit;
+    NullableClearWrapper(W);
+    Exit;
+  end;
   case PI^.PropType^.Kind of
     tkInteger, tkInt64, tkQWord:
       SetOrdProp(AEntity, PI, 0);
-    tkAString, tkLString, tkUString:
+    tkAString:
       SetStrProp(AEntity, PI, '');
+  else
+    raise EdOpf.CreateFmt(
+      'Key propagation: the "%s" property of "%s" has type %s, which ' +
+      'the propagation cannot clear - it serves the integer and ' +
+      'AnsiString keys, and the nullable wrappers over them.',
+      [APropName, AEntity.ClassName, PI^.PropType^.Name]);
   end;
 end;
 
@@ -3957,7 +4037,7 @@ begin
   // everything else of this call, the first SQL included: the BelongsTo
   // targets of the walk below save before the owner, and a refusal
   // arriving after their inserts would leave rows behind
-  CheckPropagationProperties(RelEntity, AEntity.ClassType);
+  CheckPropagationProperties(RelEntity, AEntity);
 
   // The pending-table rule of the whole graph holds BEFORE anything of
   // this call is queued: the refusal a child's second relation would
@@ -4184,65 +4264,142 @@ begin
 end;
 
 procedure TdGRelationalOpf.CheckPropagationProperties(
-  ARelEntity: IdRelationalEntity; AOwnerClass: TClass);
+  ARelEntity: IdRelationalEntity; AOwner: TObject);
 var
   RelInfo: TdRelationInfo;
   RelObj: TObject;
-  I: Integer;
+  I, J: Integer;
+
+  // The key the propagation READS: the holder class must publish a
+  // property of the declaration's name, of a kind dKeyPropValue reads -
+  // the key vocabulary. An unset value is no refusal here: '' and '0'
+  // and a nil wrapper are the legitimate no-key states, the read
+  // decides at the statement
+  procedure RequireReadableKey(AHolderClass: TClass;
+    const APropName, AConsequence: string);
+  var
+    PI: PPropInfo;
+  begin
+    PI := GetPropInfo(PTypeInfo(AHolderClass.ClassInfo), APropName);
+    if PI = nil then
+      raise EdOpf.CreateFmt(
+        'SaveWithRelations: relation "%s" reads a key by the "%s" ' +
+        'property, but "%s" publishes no property of that name - %s; ' +
+        'publish the property the declaration names (the name match ' +
+        'ignores case).',
+        [RelInfo.PropertyName, APropName, AHolderClass.ClassName,
+         AConsequence]);
+    if not KeyPropSupports(PI) then
+      raise EdOpf.CreateFmt(
+        'SaveWithRelations: relation "%s" reads a key by the "%s" ' +
+        'property of "%s", but the property''s type (%s) carries no ' +
+        'key - the propagation serves the integer and AnsiString ' +
+        'keys, and the nullable wrappers over them; %s.',
+        [RelInfo.PropertyName, APropName, AHolderClass.ClassName,
+         PI^.PropType^.Name, AConsequence]);
+  end;
+
+  // The property the propagation WRITES the key into: the actual class
+  // of the object receiving the key must publish it (the declaration's
+  // class would refuse a subclass child that carries the property and
+  // pass a foreign list element that does not), of a kind WriteReference
+  // delivers, and for a nullable wrapper the instance must provide the
+  // wrapper object to write through
+  procedure RequireWritableKey(AInstance: TObject;
+    const APropName, AConsequence: string);
+  var
+    PI: PPropInfo;
+    W: TObject;
+  begin
+    PI := GetPropInfo(PTypeInfo(AInstance.ClassInfo), APropName);
+    if PI = nil then
+      raise EdOpf.CreateFmt(
+        'SaveWithRelations: relation "%s" writes a key into the "%s" ' +
+        'property, but "%s" publishes no property of that name - %s; ' +
+        'publish the property the declaration names (the name match ' +
+        'ignores case).',
+        [RelInfo.PropertyName, APropName, AInstance.ClassName,
+         AConsequence]);
+    if not KeyPropSupports(PI) then
+      raise EdOpf.CreateFmt(
+        'SaveWithRelations: relation "%s" writes a key into the "%s" ' +
+        'property of "%s", but the property''s type (%s) carries no ' +
+        'key the propagation writes - it serves the integer and ' +
+        'AnsiString keys, and the nullable wrappers over them; %s.',
+        [RelInfo.PropertyName, APropName, AInstance.ClassName,
+         PI^.PropType^.Name, AConsequence]);
+    if IsNullableProp(PI) then
+    begin
+      W := GetNullableWrapper(AInstance, PI);
+      if W = nil then
+        raise EdOpf.CreateFmt(
+          'SaveWithRelations: relation "%s" writes a key into the ' +
+          '"%s" nullable property of "%s", but the instance holds no ' +
+          'wrapper object to write through - the entity owns its ' +
+          'wrappers, the lazy getter creates; %s.',
+          [RelInfo.PropertyName, APropName, AInstance.ClassName,
+           AConsequence]);
+    end;
+  end;
+
 begin
   // the walk mirrors the save walk's children - the BelongsTo targets
-  // first, then the HasOne/HasMany values - and refuses on the property
-  // the propagation would write into, before the first SQL. GetPropInfo
-  // matches the name ignoring case, so only a property missing
-  // altogether refuses: a deliberately assigned key never saves a
-  // declaration whose property is absent
-  for I := 0 to ARelEntity.GetRelations.Count - 1 do
+  // first, then the HasOne/HasMany values - and refuses on both ends of
+  // the propagation before the first SQL: the property the key is READ
+  // by (a typo'd local or foreign key would return no key, the
+  // propagation would skip and the row go out without it, the same
+  // defect a missing write property is) and the property the key is
+  // WRITTEN into. GetPropInfo matches the name ignoring case, so only
+  // a property missing altogether refuses: a deliberately assigned key
+  // never saves a declaration whose property is absent
+  for I := 0 to Pred(ARelEntity.GetRelations.Count) do
   begin
     RelInfo := ARelEntity.GetRelations[I];
+    // one fetch for every relation type: a nil relation value carries
+    // no intent - nothing saves and nothing propagates, the rule the
+    // walk keeps
+    RelObj := ARelEntity.GetRelationValue(RelInfo.PropertyName);
+    if RelObj = nil then
+      Continue;
     case RelInfo.RelationType of
       rtManyToOne:
-        // the saved target hands its key into the owner's reference
-        // property (PropagateOwnerReferences): the owner class must
-        // publish it. A target that is not set saves nothing
-        if ARelEntity.GetRelationValue(RelInfo.PropertyName) <> nil then
-          if GetPropInfo(PTypeInfo(AOwnerClass.ClassInfo),
-              RelInfo.LocalKey) = nil then
-            raise EdOpf.CreateFmt(
-              'SaveWithRelations: relation "%s" writes its saved ' +
-              'target''s key into the owner''s "%s" property, but "%s" ' +
-              'publishes no property of that name - the owner row would ' +
-              'be written without the reference; publish the property ' +
-              'the declaration''s local key names (the name match ' +
-              'ignores case).',
-              [RelInfo.PropertyName, RelInfo.LocalKey,
-               AOwnerClass.ClassName]);
-      rtOneToOne, rtOneToMany:
         begin
-          RelObj := ARelEntity.GetRelationValue(RelInfo.PropertyName);
-          if RelObj = nil then
-            Continue;
+          // the saved target's key is read by its own foreign-key
+          // property (PropagateOwnerReferences), then lands in the
+          // owner's reference property the declaration's local key
+          // names - AOwner is that owner itself
+          RequireReadableKey(RelObj.ClassType, RelInfo.ForeignKey,
+            'the owner would keep no reference to the saved target');
+          RequireWritableKey(AOwner, RelInfo.LocalKey,
+            'the owner row would keep no reference');
+        end;
+      rtOneToOne:
+        begin
+          // the owner's key is read by the local key, then lands in
+          // the HasOne value's foreign-key property
+          RequireReadableKey(AOwner.ClassType, RelInfo.LocalKey,
+            'the row would be written without its owner key');
+          RequireWritableKey(RelObj, RelInfo.ForeignKey,
+            'the row would be written without its owner key');
+        end;
+      rtOneToMany:
+        begin
           // a to-many value that is no object list is the save walk's
           // own refusal (with the owner already written) - not this
           // one's; an empty list saves no child, nothing to check
-          if (RelInfo.RelationType = rtOneToMany) and
-            ((not (RelObj is TObjectList)) or
-             (TObjectList(RelObj).Count = 0)) then
+          if not (RelObj is TObjectList) then
             Continue;
-          // the owner's key travels into the child's foreign-key
-          // property (PropagateChildForeignKeys): the target class must
-          // publish it - the published properties are inherited, so the
-          // declaration's class carries the check for a subclass child
-          if GetPropInfo(PTypeInfo(RelInfo.TargetClass.ClassInfo),
-              RelInfo.ForeignKey) = nil then
-            raise EdOpf.CreateFmt(
-              'SaveWithRelations: relation "%s" writes the owner''s key ' +
-              'into the "%s" property of its "%s" targets, but the ' +
-              'class publishes no property of that name - the row would ' +
-              'be written without its owner key; publish the property ' +
-              'the declaration''s foreign key names (the name match ' +
-              'ignores case).',
-              [RelInfo.PropertyName, RelInfo.ForeignKey,
-               RelInfo.TargetClass.ClassName]);
+          if TObjectList(RelObj).Count = 0 then
+            Continue;
+          RequireReadableKey(AOwner.ClassType, RelInfo.LocalKey,
+            'the children would be written without their owner key');
+          // each child by its own class: the elements of one list may
+          // carry subclasses the declaration's class knows nothing of
+          for J := 0 to Pred(TObjectList(RelObj).Count) do
+            if TObjectList(RelObj)[J] <> nil then
+              RequireWritableKey(TObjectList(RelObj)[J],
+                RelInfo.ForeignKey,
+                'the row would be written without its owner key');
         end;
     end;
   end;

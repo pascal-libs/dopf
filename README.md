@@ -356,19 +356,31 @@ Loading:
   whose reference is already set saves the new target and leaves the owner pointing
   at the old one. The key itself travels through the child's published property
   whose name is the declaration's foreign key — the same string the loads join
-  the target's column by — so the target class must publish that property, and
-  under the name convention (a column spells its property lowercased) the key
-  lands in exactly the column the declaration names; the BelongsTo side mirrors
-  it, the target's key landing in the owner's property the declaration's local
-  key names. A class publishing no property of that name refuses the save with
-  `EdOpf` before anything is written or queued: the walk that precedes every
-  `SaveWithRelations` checks every relation the call actually saves — a relation
-  whose value is nil carries no intent and is never checked, an empty to-many
-  list saves no child and is not checked, and the BelongsToMany joins are never
-  checked (their link sync writes link rows rather than keys into properties) —
-  for the property its propagation writes into, the declaration's foreign key on
-  the target class and its local key on the owner's, and the refusal names the
-  class, the property and the relation. The name match ignores case — spell the
+  the target's column by — and under the name convention (a column spells its
+  property lowercased) the key lands in exactly the column the declaration
+  names; the BelongsTo side mirrors it, the target's key landing in the
+  owner's property the declaration's local key names. Both ends of the
+  propagation are checked before anything is written or queued: the walk that
+  precedes every `SaveWithRelations` checks every relation the call actually
+  saves — a relation whose value is nil carries no intent and is never
+  checked, an empty to-many list saves no child and is not checked, and the
+  BelongsToMany joins are never checked (their link sync writes link rows
+  rather than keys into properties) — for the property the key is written
+  into AND for the property the key is read from (a typo'd local or foreign
+  key would return no key, the propagation would skip and the row go out
+  without it). Each end is checked by the ACTUAL class of the object holding
+  it — every list element, the HasOne value, the BelongsTo target, the owner
+  itself — not the declaration's: a subclass child carrying the property the
+  declared class lacks saves, a foreign element lacking it refuses. The key
+  vocabulary is the one both ends speak: integer and AnsiString keys, and the
+  nullable wrappers over them (the key travels through the wrapper's
+  published Value, whose setter marks HasValue — the row carries it like a
+  plain key would); a property of any other kind refuses the save with
+  `EdOpf` before anything is written or queued — the write would leave the
+  row without its key — and a nullable write property whose instance holds
+  no wrapper object refuses with it: the entity owns its wrappers, the lazy
+  getter creates. Every refusal names the class, the property and the
+  relation. The name match ignores case — spell the
   property like the column (the test fixture declares `personid` over the
   property `PersonId`). Children absent from
   a loaded list are never deleted. A BelongsToMany relation syncs its link table to
