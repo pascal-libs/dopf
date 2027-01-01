@@ -47,6 +47,13 @@ procedure dSetParams(AObject: TObject; AParams: TParams;
 // True when the property is a nullable wrapper (dNullable): a published
 // property whose class inherits TdNullableValue
 function IsNullableProp(PI: PPropInfo): Boolean;
+// The property's wrapper instance: the entity's wrapper getter may create
+// the instance on first access; nil means the entity holds no wrapper,
+// which the mapping treats as NULL
+function GetNullableWrapper(AObject: TObject; PI: PPropInfo): TObject;
+// Drops the wrapper's value: the stored value is zeroed and HasValue goes
+// False, so the wrapper reads back deterministic after the clear
+procedure NullableClearWrapper(AWrapper: TObject);
 
 type
   // The SQL dialects the DDL rendering and the migrator speak; the
@@ -132,6 +139,18 @@ function dKeyPropValue(AObject: TObject; const APropName: string;
   out AValue: string): Boolean;
 procedure SetKeyPropValue(AObject: TObject; const APropName: string;
   const AValue: Int64);
+// The key vocabulary of the key helpers, read and write alike: the plain
+// integer keys, AnsiString keys, and the nullable wrappers over them -
+// what dKeyPropValue reads and the relation write builder carries as a
+// column. Everything else is no key: dKeyPropValue reads a couple of
+// string kinds the write builder maps no column for, so a ShortString or
+// UnicodeString key would travel into the object and never into its row
+function KeyPropSupports(PI: PPropInfo): Boolean;
+// Whether a key property already holds a key, by the propagation's own
+// rule: '' and '0' are "no value yet", a nil or unset nullable wrapper is
+// no key. False for a property that cannot be read at all (no getter, no
+// field) - nothing there a write decision could leave alone
+function dKeyPropIsSet(AObject: TObject; PI: PPropInfo): Boolean;
 // Frames one identity-map key component: length-prefixed, so a composite
 // key ('a', 'b') stays distinct from the single key 'a:b' that contains
 // the delimiter (the encoding LoadWith has always used for its row keys)
@@ -656,6 +675,36 @@ begin
     tkInteger, tkInt64, tkQWord:
       SetInt64Prop(AObject, PropInfo, AValue);
   end;
+end;
+
+function KeyPropSupports(PI: PPropInfo): Boolean;
+begin
+  if IsNullableProp(PI) then
+  begin
+    // the declared property type tells: a wrapper instance the entity
+    // never created is NULL, not a different key kind
+    PI := GetPropInfo(PTypeInfo(GetTypeData(PI^.PropType)^.ClassType.ClassInfo),
+      'Value');
+    if PI = nil then
+      Exit(False);
+  end;
+  Result := PI^.PropType^.Kind in [tkInteger, tkInt64, tkQWord, tkAString];
+end;
+
+function dKeyPropIsSet(AObject: TObject; PI: PPropInfo): Boolean;
+var
+  Value: string;
+begin
+  // whether the property holds a key by the propagation's own rule: ''
+  // and '0' are "no value yet" (PropagateChildForeignKeys and its
+  // BelongsTo twin), a nil or unset nullable wrapper is no key too. A
+  // property that cannot be read at all (no getter, no field) holds
+  // nothing the propagation could leave alone - False, so a caller
+  // deciding on a write is not waved through by an unreadable property
+  if not IsReadableProp(PI) then
+    Exit(False);
+  Result := dKeyPropValue(AObject, PI^.Name, Value) and
+    (Value <> '') and (Value <> '0');
 end;
 
 function dFrameKeyComponent(const AValue: string): string;

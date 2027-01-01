@@ -10,6 +10,122 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- The key-propagation walk refuses a write-only key receiver before the
+  save (the third Claude review of the PR #28): the propagation READS a
+  write property before it writes it - the unset check of
+  PropagateChildForeignKeys and PropagateOwnerReferences decides whether a
+  write goes to it at all - so a plain receiver publishing a setter but no
+  getter passed the write-side check (IsWriteableProp alone) and died on
+  GetKeyPropValue's EPropertyError mid-save, after the owner row was
+  already out. The read check (IsReadableProp) now runs before the
+  nullable/plain split of RequireWritableKey, for every receiver: a
+  nullable wrapper is fetched through the same getter, a plain key is read
+  by the same unset check. dKeyPropIsSet already answered False for an
+  unreadable property, so the read-only branch let it through as "unset" -
+  the same fall. One test pins it: a HasMany target whose foreign key
+  publishes a setter but no getter refuses with EdOpf before the first SQL,
+  naming the class, the property and the relation; verified by narrowing
+  the check back to the nullable branch and watching the test die on
+  EPropertyError "Cannot read property". Tests: tests/console --all
+  --format=plain: 556 run, 0 errors, 0 failures. Under heaptrc the suite
+  leaks the same 1470 blocks - byte for byte the round-6 baseline.
+  dopfrt.lpk 4.1.23.0.
+- The key-propagation walk refuses the properties it could neither write
+  nor read, before the save instead of from inside it (the second Claude
+  review of the PR #28): a plain write property with no setter refuses with
+  EdOpf unless it already holds a key - the propagation fills unset
+  properties only, so a read-only foreign key or reference carrying a key
+  saves on untouched, while an unset one used to take the write and die on
+  SetOrdProp's EPropertyError mid-save, after the owner row of a HasMany
+  was already out (the half-written graph the walk exists to prevent); a
+  nullable write property needs no setter of its own (the key travels
+  through the wrapper's Value) but a getter (the wrapper instance is
+  fetched through it), and refuses without one; and the READ side refuses a
+  source that cannot be read - a write-only local or foreign key made
+  GetKeyPropValue raise EPropertyError after the owner's own insert. The
+  reachability rule follows the RTL (IsWriteableProp/IsReadableProp: every
+  Get*/Set* of TypInfo raises on a ptUnknown procs slot), dKeyPropIsSet in
+  dUtils decides "already holds a key" by the propagation's own rule (''
+  and '0' and an unset wrapper are no key). Eight tests pin it: the
+  read-only foreign key refused and the same key carrying a value saving
+  through (immediate), the write-only local key refused (immediate), and in
+  the deferred mode - before anything queues - the typo'd local key, the
+  read-only reference and the nil-wrapper reference; the eighth, the test
+  gap of the review, is the BelongsTo side of the nullable write with its
+  rollback: the saved target's key lands in the OWNER's nullable wrapper
+  and its row (witnessed inside the scope, before the rollback can take it
+  back), the scope's rollback clears the wrapper (the nullable branch of
+  ClearReference), and the retry re-propagates the new key - without the
+  clear the wrapper kept the rolled-back row's key. Each fix was verified
+  by reverting it and watching its tests fail: without the write-side
+  refusal the read-only FK dies on EPropertyError and the deferred save
+  queues on with no refusal at all, without the read-side refusal the
+  write-only key dies on EPropertyError, without the wrapper clear the
+  rollback test fails on the key left in the wrapper. Tests: tests/console
+  --all --format=plain: 555 run, 0 errors, 0 failures. Under heaptrc the
+  suite leaks the same 1470 blocks - byte for byte the round-6 baseline.
+  dopfrt.lpk 4.1.22.0.
+- The key-propagation refusal covers BOTH ends of the propagation and the
+  actual classes, and the write learns the nullable keys (the Claude review of
+  the PR #28): the pre-graph walk now checks the property the key is READ from
+  as well - a HasMany/HasOne declaration's local key on the owner's class, a
+  BelongsTo declaration's foreign key on the target's - a typo'd source name
+  used to return no key, the propagation skipped and the row went out without
+  its key, the same defect a missing write property is; and the write-side
+  check runs on the ACTUAL class of every object receiving the key (each list
+  element, the HasOne value, the BelongsTo target), not the declaration's - a
+  subclass child carrying the property the declared class lacks used to be
+  refused (a property declared only on the descendant), a foreign list element
+  lacking it slipped through to an orphan row. WriteReference/ClearReference
+  write and clear the nullable wrappers through the published Value (whose
+  setter marks HasValue; the undo drops it with NullableClearWrapper) and
+  refuse with EdOpf what they cannot deliver: KeyPropSupports (in dUtils, the
+  key vocabulary next to dKeyPropValue) serves integer and AnsiString keys and
+  the wrappers over them - the string kinds dKeyPropValue reads but the
+  relation write builder maps no column for (ShortString, WideString,
+  UnicodeString) refuse instead of travelling into the object and never into
+  its row, and a nullable write property whose instance holds no wrapper
+  object refuses (the entity owns its wrappers, the lazy getter creates).
+  Eight tests pin the contract: the nullable foreign key carrying the owner
+  key into the wrapper and the row, the nil-wrapper refusal, the
+  TdNullableFloat and ShortString refusals, the typo'd local key and the
+  typo'd BelongsTo foreign key, the descendant child saving through the
+  declared-class gap, and the foreign list element refused by its own class
+  (the plain-child test pins the earlier refusal now, which leaves even the
+  owner row out). Each fix was verified by reverting it and watching its tests
+  fail: the nullable write branch alone dies on the enforced foreign key of
+  the positive test, the read-side checks alone let the typo'd sources through
+  (the BelongsTo one with no refusal at all), the declared-class walk alone
+  refuses the descendant and writes the foreign element out (NOT NULL fails
+  mid-flight). Under heaptrc the suite leaks the same 1470 blocks - byte for
+  byte the round-6 baseline. dopfrt.lpk 4.1.21.0.
+- SaveWithRelations refuses a relation whose key-propagation property is missing
+  with EdOpf instead of writing the row without its key: a pre-graph walk (the
+  discipline of the round-5 pending-table refusal - nothing of the call is
+  declared, queued or run before it) checks every relation the call actually
+  saves for the property its propagation writes into - a HasMany/HasOne
+  declaration's foreign key on the target class, a BelongsTo declaration's local
+  key on the owner's class - and the refusal names the class, the property and
+  the relation. The missing property used to exit the propagation silently, so
+  the child row went out without its owner key (with enforced foreign keys the
+  INSERT failed, without them an orphan row) - the declaration/property contract
+  the README recorded but nothing enforced. The name match ignores case
+  (GetPropInfo), a deliberately assigned key never saves a declaration whose
+  property is absent, a nil relation value carries no intent and is never
+  refused, an empty to-many list saves no child and is not checked, the
+  BelongsToMany joins are not checked (their link sync writes link rows, no
+  property carries a key), and the silent exit in
+  TdKeyPropagationContext.WriteReference/ClearReference stays as a guard - the
+  pre-graph walk leaves a missing property no way to reach it. Four tests pin
+  the refusal: a HasMany target without the foreign-key property (immediate,
+  nothing written), a BelongsTo owner without the reference property (immediate,
+  the company row the walk would save first never goes out), the same refusal in
+  the deferred mode before anything queues (the Flush runs nothing of the
+  refused call), and the nil relation value saving through. Each fix was
+  verified by reverting it and watching its test fail (the reverted nil-gate
+  dies on the Company refusal of the nil-value save). Under heaptrc the suite
+  leaks the same 1470 blocks - byte for byte the round-6 baseline; the
+  pre-graph walk raises before any allocation. dopfrt.lpk 4.1.20.0.
 - The relations demo shows the transaction wrapper its README section prescribes:
   `demos/relations` fills the order_items table (which stayed empty before), enables
   the enforced foreign keys as a connect-time param, and runs the cascaded delete of
