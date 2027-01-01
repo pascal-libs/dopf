@@ -10,6 +10,11 @@ the commit dates; merge commits are folded into their branches' content.
 
 ## Unreleased
 
+- The CI matrix legs are paired through `include:`: the two plain lists
+  multiplied into a four-leg cross product and made the old ubuntu-22.04
+  toolchain a required leg. Both of its shapes passed in every run, but
+  the shape the file documents - ubuntu-latest gates, ubuntu-22.04 allowed
+  to fail - is now the shape that runs: two legs, one gate, one signal.
 - The key-propagation walk refuses a write-only key receiver before the
   save (the third Claude review of the PR #28): the propagation READS a
   write property before it writes it - the unset check of

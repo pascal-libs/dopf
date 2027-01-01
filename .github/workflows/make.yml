@@ -28,11 +28,14 @@ jobs:
         # repository, so the images are the version matrix: ubuntu-latest
         # is the newest LTS the runners provide and the leg a release gate;
         # ubuntu-22.04 carries an older apt toolchain and runs as an
-        # experimental, allowed-to-fail compatibility signal.
-        os:
-          - ubuntu-latest
-          - ubuntu-22.04
-        experimental: [false, true]
+        # experimental, allowed-to-fail compatibility signal. The pairs are
+        # listed through include: two plain lists would multiply into a
+        # four-leg cross product and make the old toolchain a required leg.
+        include:
+          - os: ubuntu-latest
+            experimental: false
+          - os: ubuntu-22.04
+            experimental: true
     steps:
     - name: Checkout
       uses: actions/checkout@v7
